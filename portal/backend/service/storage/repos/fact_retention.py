@@ -76,6 +76,12 @@ RETENTION_PARTITION_TREE_QUERY = text("""
     FROM pg_partition_tree('market.fact_versions'::regclass) AS tree
     LIMIT :limit
 """)
+COLD_RETIREMENT_ORDER_BLOCKER = "cold_fact_retirement_requires_oldest_day"
+_COLD_RETIREMENT_ORDER_QUERY = text("""
+    SELECT (SELECT storage_day FROM market.fact_header_partitions ORDER BY storage_day LIMIT 1)
+               AS oldest_header_day,
+           market.fact_header_legacy_end_day() IS NOT NULL AS legacy_header_present
+""")
 RETENTION_PROGRESS_QUERY = text("""
     SELECT storage_day,state,expected_rows,manifest_set_hash FROM market.fact_retention_partitions
     WHERE state <> 'reclaimed' ORDER BY storage_day LIMIT :limit
@@ -150,6 +156,10 @@ class PostgresCanonicalFactRetentionRepository:
                 raise RuntimeError("canonical_retention_inventory_budget_exceeded: no partial storage total is reported")
             sizes["canonical_header_bytes"] = sum(int(row["bytes"]) for row in headers)
             cold_layout = cold_layout_active(session)
+            # Use the global header registry, not the cursor-filtered payload
+            # candidates. The writer still rechecks ordering under its fence.
+            if cold_layout:
+                sizes.update(query(_COLD_RETIREMENT_ORDER_QUERY).mappings().one())
             progress_query = _COLD_RETENTION_PROGRESS_QUERY if cold_layout else RETENTION_PROGRESS_QUERY
             partitions = [dict(row) for row in query(progress_query, {
                 "limit": policy.max_inventory_partitions + 1,
@@ -206,6 +216,9 @@ class PostgresCanonicalFactRetentionRepository:
     @staticmethod
     def _build_plan(*, policy, inventory, filesystem):
         today = inventory["database_day"]
+        cold_layout = inventory.get("cold_layout", False)
+        oldest_header_day = inventory["oldest_header_day"] if cold_layout else None
+        legacy_header_present = cold_layout and inventory["legacy_header_present"]
         hot_budget = policy.hot_payload_budget_bytes
         hot_excess = max(0, inventory["hot_payload_bytes"] - hot_budget) if hot_budget is not None else None
         hot_pressure = hot_budget is not None and inventory["hot_payload_bytes"] >= hot_budget
@@ -243,6 +256,9 @@ class PostgresCanonicalFactRetentionRepository:
                 action = "restart_verification" if stale else "reclaim_partition"
             else:
                 raise RuntimeError(f"canonical_retention_progress_invalid: storage_day={day} state={row['state']}")
+            if action == "reclaim_partition" and (
+                    legacy_header_present or (oldest_header_day is not None and day > oldest_header_day)):
+                blockers.append(COLD_RETIREMENT_ORDER_BLOCKER)
             # Lack of HDD headroom blocks publication, not byte-preserving
             # reclamation of an already verified copy. Every action still
             # requires an available writable archive mount before execution.
@@ -274,7 +290,8 @@ class PostgresCanonicalFactRetentionRepository:
             "schema_version": "market.canonical_retention_plan.v1",
             "database_day": today.isoformat(), "policy": policy.to_dict(),
             "execution_available": True,
-            "cold_layout": inventory.get("cold_layout", False),
+            "cold_layout": cold_layout,
+            "oldest_header_day": oldest_header_day.isoformat() if oldest_header_day else None,
             "execution_enabled": policy.execution_enabled,
             "execution_blockers": [] if policy.execution_enabled else ["canonical_retention_execution_disabled"],
             "inventory": {name: inventory[name] for name in (

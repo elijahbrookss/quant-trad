@@ -1412,3 +1412,64 @@ def test_progress_observer_failure_cannot_change_retention_semantics(tmp_path, m
                           progress=lambda _: (_ for _ in ()).throw(RuntimeError("observer failed")))
     assert result["failure_count"] == 0
     assert result["outcomes"][0]["status"] == "page_acknowledged"
+
+
+@pytest.mark.parametrize("hot_pressure", [False, True])
+@pytest.mark.parametrize("oldest_also_due", [False, True])
+def test_due_younger_cold_retirement_retry_resumes_oldest_verification(
+        tmp_path, monkeypatch, hot_pressure, oldest_also_due):
+    from tests.test_market_data.test_fact_retention_plan import _filesystem, _inventory, _row
+
+    oldest = _row(age=33, state="sealed", archived_rows=2, page_count=2)
+    younger = _row(age=32, state="verified")
+    oldest_day, younger_day = oldest["storage_day"], younger["storage_day"]
+    header_days = [oldest_day, younger_day]
+    cursors = []
+
+    def plan(*, after_storage_day, policy, **_):
+        cursors.append(after_storage_day)
+        rows = [row for row in (oldest, younger) if row["storage_day"] in header_days
+                and (after_storage_day is None or row["storage_day"] > after_storage_day)]
+        return module.canonical_fact_retention_repository._build_plan(
+            policy=policy, filesystem=_filesystem(),
+            inventory={**_inventory(rows), "cold_layout": True,
+                       "oldest_header_day": header_days[0], "legacy_header_present": False},
+        )
+
+    executor = CanonicalFactRetentionExecutor(repository=SimpleNamespace(plan=plan, database=object()))
+    policy = CanonicalFactRetentionPolicy(
+        execution_enabled=True, max_steps_per_run=1,
+        hot_payload_budget_bytes=1 if hot_pressure else None,
+    )
+    clock = [1000.0]
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", lambda *args, **kwargs: None)
+    executor._schedule_retry(day=younger_day, reason="previous_out_of_order_attempt",
+                             policy=policy, now=0.0)
+    if oldest_also_due:
+        executor._schedule_retry(day=oldest_day, reason="partition_followthrough",
+                                 policy=policy, now=1.0, count_attempt=False)
+
+    def step(**kwargs):
+        action = kwargs["item"]
+        assert action["storage_day"] == header_days[0].isoformat()
+        if action["action"] == "verify_page":
+            oldest.update(verified_page_count=2)
+            return {"status": "page_verified"}
+        if action["action"] == "verify_partition":
+            oldest.update(state="verified")
+            return {"status": "partition_verified"}
+        assert action["action"] == "reclaim_partition"
+        header_days.pop(0)
+        return {"status": "partition_reclaimed"}
+
+    monkeypatch.setattr(executor, "_execute_step", step)
+    for status in ("page_verified", "partition_verified", "partition_reclaimed", "partition_reclaimed"):
+        result = executor.run(policy=policy, storage_root=tmp_path, execute=True)
+        assert [outcome["status"] for outcome in result["outcomes"]] == [status]
+        if status == "page_verified":
+            assert cursors == [oldest_day, oldest_day - timedelta(days=1)]
+            retries = {row["storage_day"]: row for row in result["retry_schedule"]}
+            assert retries[younger_day.isoformat()]["attempt_count"] == 1
+        clock[0] += 1000.0
+    assert header_days == []

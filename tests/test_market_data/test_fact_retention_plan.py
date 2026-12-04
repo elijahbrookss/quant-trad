@@ -205,3 +205,27 @@ def test_publication_headroom_includes_encoder_and_atomic_publication_temporary(
                  filesystem=_filesystem(available_bytes=1399))
     assert plan["actions"][0]["blockers"] == ["archive_publication_headroom_insufficient"]
     assert plan["actions"][1]["eligible"] is True
+
+
+@pytest.mark.parametrize("hot_pressure", [False, True])
+@pytest.mark.parametrize("legacy_present", [False, True])
+def test_cold_reclamation_respects_global_header_order_outside_the_candidate_page(
+        hot_pressure, legacy_present):
+    oldest = _row(age=33, state="verified")
+    younger = _row(age=32, state="verified")
+    inventory = {
+        **_inventory([younger]), "cold_layout": True,
+        "oldest_header_day": oldest["storage_day"], "legacy_header_present": legacy_present,
+    }
+    policy = CanonicalFactRetentionPolicy(hot_payload_budget_bytes=1 if hot_pressure else None)
+    build = PostgresCanonicalFactRetentionRepository._build_plan
+    result = build(policy=policy, inventory=inventory, filesystem=_filesystem())
+    assert result["actions"][0]["action"] == "reclaim_partition"
+    assert result["actions"][0]["eligible"] is False
+    assert result["actions"][0]["blockers"] == ["cold_fact_retirement_requires_oldest_day"]
+    assert result["metadata_eligible_reclaim_bytes"] == 0
+
+    inventory["partitions"] = [oldest, younger]
+    result = build(policy=policy, inventory=inventory, filesystem=_filesystem())
+    assert [row["eligible"] for row in result["actions"]] == [not legacy_present, False]
+    assert result["metadata_eligible_reclaim_bytes"] == (0 if legacy_present else 4096)

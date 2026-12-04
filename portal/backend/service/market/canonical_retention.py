@@ -24,7 +24,8 @@ from ..storage.repos.fact_archival import (
 )
 from ..storage.repos.fact_reclamation import FactReclamationLimits, PostgresCanonicalFactReclamationRepository
 from ..storage.repos.fact_retention import (
-    archive_admission_blockers, canonical_fact_retention_repository, require_hot_window_elapsed,
+    COLD_RETIREMENT_ORDER_BLOCKER, archive_admission_blockers, canonical_fact_retention_repository,
+    require_hot_window_elapsed,
 )
 from ..storage.repos.market_lifecycle import MarketStorageLifecycleBusyError
 from ..storage.cold_stage_pressure import ColdStagePressure
@@ -746,7 +747,10 @@ class CanonicalFactRetentionExecutor:
             outcomes.append({**cleanup, "action": "prune_cold_identities"})
             return True
 
-        for _ in range(policy.max_steps_per_run):
+        remaining_steps = policy.max_steps_per_run
+        rewound_for_retirement = False
+        while remaining_steps:
+            remaining_steps -= 1
             planning_started = perf_counter()
             planning_outcome = "failed"
             try:
@@ -801,10 +805,28 @@ class CanonicalFactRetentionExecutor:
                     # A changed fresh plan cannot be bypassed. Delay another
                     # attempt and continue unrelated eligible work this run.
                     retry_attempted = True
+                    retirement_order_blocked = COLD_RETIREMENT_ORDER_BLOCKER in retry_plan_item["blockers"]
                     self._schedule_retry(
-                        day=retry_day, reason="fresh_plan_not_eligible", policy=policy,
-                        now=monotonic(), count_attempt=False,
+                        day=retry_day,
+                        reason=COLD_RETIREMENT_ORDER_BLOCKER if retirement_order_blocked else "fresh_plan_not_eligible",
+                        policy=policy, now=monotonic(), count_attempt=False,
                     )
+                    oldest = plan.get("oldest_header_day")
+                    if not rewound_for_retirement and oldest and retirement_order_blocked:
+                        oldest_day = date.fromisoformat(oldest)
+                        if cursor is not None and oldest_day <= cursor:
+                            # The exact retry scan skipped the day that can
+                            # unblock retirement. Replan once without spending
+                            # a work step; the elapsed-time limit still applies.
+                            rewound_for_retirement = True
+                            cursor = oldest_day - timedelta(days=1)
+                            oldest_retry = self._retry_states.get(oldest_day)
+                            if oldest_retry is not None and oldest_retry.next_eligible_at <= started:
+                                retry_day, retry_attempted = oldest_day, False
+                            else:
+                                retry_day = None
+                            remaining_steps += 1
+                            continue
             if item is None and not explicit_cursor:
                 candidates = [
                     candidate for candidate in candidates

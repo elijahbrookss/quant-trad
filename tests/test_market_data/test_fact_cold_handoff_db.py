@@ -161,3 +161,47 @@ def test_recurring_handoff_requires_an_unchanged_cold_only_dependency(storage, t
     assert _physical(storage, derived_day)["header_rows"] == 0
     assert reclaim(derived_day) == "already_reclaimed"
     assert storage.repo.read_dataset_fact_revisions(dataset_id=frozen.dataset_id, series_id=derived_series) == before
+
+
+def test_cold_plan_uses_header_outside_cursor_and_writer_enforces_order(storage, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from core.market_storage_lifecycle import CanonicalFactRetentionPolicy
+    from portal.backend.service.storage.repos.fact_retention import PostgresCanonicalFactRetentionRepository
+
+    older, younger = (storage.today - timedelta(days=days) for days in (33, 32))
+    for day in (older, younger):
+        _placement(monkeypatch, day)
+        _ingest(storage, replace(storage.fact, observation_key=f"retirement-order-{day}"))
+
+    store = FilesystemRawArchiveObjectStore(tmp_path / "objects")
+    archive = PostgresCanonicalFactArchiveRepository(
+        database=storage.database, object_store=store, temporary_directory=tmp_path / "staging",
+    )
+    archive.seal_partition(older)
+    _archive_day(archive, younger)
+    with storage.database.session() as session:
+        identity = session.scalar(text("""
+            SELECT control.system_identifier::text || '/' || db.oid::text
+            FROM pg_control_system() AS control CROSS JOIN pg_database AS db
+            WHERE db.datname=current_database()
+        """))
+        _configure_fixture_catalog(session.connection(), identity, store.root)
+        prepare_cold_dependency_bindings(session.connection())
+        session.execute(text("UPDATE market.fact_storage_state SET layout_version=:layout"),
+                        {"layout": COLD_HISTORY_LAYOUT_VERSION})
+
+    planner = PostgresCanonicalFactRetentionRepository(database=storage.database)
+    policy = CanonicalFactRetentionPolicy(max_candidate_partitions=1, archive_min_free_bytes=0,
+                                          hot_payload_budget_bytes=1)
+    plan = planner.plan(policy=policy, storage_root=tmp_path, after_storage_day=older)
+    assert plan["cold_layout"] and plan["oldest_header_day"] == older.isoformat()
+    assert plan["actions"][0]["storage_day"] == younger.isoformat()
+    assert plan["actions"][0]["action"] == "reclaim_partition"
+    assert plan["actions"][0]["blockers"] == ["cold_fact_retirement_requires_oldest_day"]
+    assert plan["metadata_eligible_reclaim_bytes"] == 0
+
+    reclaimer = PostgresCanonicalFactReclamationRepository(archive_repository=archive, enabled=True)
+    with pytest.raises(RuntimeError, match="cold_fact_retirement_requires_oldest_day"):
+        reclaimer.reclaim_partition(younger, eligible_before=storage.today, execute=True)
+    assert _physical(storage, younger)["header_rows"] == 1

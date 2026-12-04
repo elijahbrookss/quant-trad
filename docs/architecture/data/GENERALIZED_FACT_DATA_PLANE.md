@@ -504,6 +504,14 @@ executor withdraws the old admission and resumes current verification. All eligi
 `requires_execution_recheck`: it does not replace fresh bytes, complete lineage,
 pin checks, mount admission, or the final physical-relation gate.
 
+In the authoritative cold layout, the planner admits physical reclamation only
+for the oldest remaining dated header and only after legacy headers are gone.
+The header registry is read independently of the candidate cursor; a newer
+day can still archive and verify. If a queued retirement points beyond the
+oldest header, the executor defers it without counting a failed attempt and
+replans once from the older day, within the original run deadline. The
+reclaimer still checks ordering under its write fence.
+
 Planning reads a PostgreSQL read-only transaction and filesystem metadata. It
 does not create directories, publish/read archive objects, seal progress, acquire
 the lifecycle mutation fence, or delete data. Database UTC time owns the cutoff.
