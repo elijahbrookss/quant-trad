@@ -266,5 +266,21 @@ def test_batched_final_catalogs_keep_multipage_history_and_late_mutation_refusal
     catalogs = [q for q in statements if "AS logical_count" in q and "AS hinted_count" in q]
     receipts = [q for q in statements if "FROM market.fact_archive_verifications" in q]
     assert len(receipts) == (0 if mutate_last_page else 1)
-    assert len(catalogs) == (0 if mutate_last_page else 8)
+    # All 17 active generations must be covered by one current marker read
+    # after the catalog and marker locks, before any destructive statement.
+    assert not catalogs
+    locks = [i for i, q in enumerate(statements) if "LOCK TABLE market.fact_archive_catalog_checks" in q]
+    markers = [i for i, q in enumerate(statements) if "SELECT manifest_id,binding FROM market.fact_archive_catalog_checks" in q]
+    drops = [i for i, q in enumerate(statements) if "DROP TABLE market." in q]
+    assert len(locks) == len(markers) == 1 and locks[0] < markers[0]
+    if mutate_last_page:
+        assert not drops
+    else:
+        assert drops and markers[0] < min(drops)
+        with storage.database.session() as session:
+            assert session.scalar(text("""
+                SELECT count(*) FROM market.fact_archive_catalog_checks checks
+                JOIN market.fact_archive_manifests pages ON pages.id=checks.manifest_id
+                WHERE pages.storage_day=:day
+            """), {"day": day}) == 0
     assert storage.repo.read_dataset_fact_revisions(dataset_id=frozen.dataset_id, series_id=storage.series_id) == revisions
