@@ -207,11 +207,12 @@ def test_staging_is_bounded_source_complete_and_resumes_after_unacknowledged_pub
         advance(proof, ordinal)
         raise TimeoutError
 
-    with monkeypatch.context() as patch:
-        patch.setattr(SourceVerification, "advance", stop_after_first)
-        with pytest.raises(TimeoutError):
-            archive.verify_partition(day, expected_page_count=2)
-    assert archive.inspect_partition(day)["state"] == "sealed"
+    with storage.database.session() as session:
+        ids = list(session.execute(text(
+            "SELECT id FROM market.fact_archive_manifests WHERE storage_day=:day ORDER BY page_ordinal"
+        ), {"day": day}).scalars())
+        session.execute(text("DELETE FROM market.fact_archive_catalog_checks WHERE manifest_id=ANY(:ids)"),
+                        {"ids": ids})
     visited = []
     original = archive._page_catalogs
 
@@ -219,16 +220,35 @@ def test_staging_is_bounded_source_complete_and_resumes_after_unacknowledged_pub
         visited.append(manifest_id)
         return original(session, manifest_id, **kwargs)
 
-    # Resumed whole-partition verification rehashes bytes without decoding all
-    # canonical rows again; the immutable page receipts carry that deep proof.
     with monkeypatch.context() as patch:
-        patch.setattr(fact_archival, "read_canonical_fact_archive", lambda *_, **__: pytest.fail("unexpected page re-decode"))
         patch.setattr(archive, "_page_catalogs", track)
+        for completed in (1, 2):
+            with monkeypatch.context() as interrupt:
+                interrupt.setattr(SourceVerification, "advance", stop_after_first)
+                with pytest.raises(TimeoutError):
+                    archive.verify_partition(day, expected_page_count=2)
+            assert archive.inspect_partition(day)["state"] == "sealed"
+            assert visited == ids[:completed]
+        patch.setattr(fact_archival, "read_canonical_fact_archive", lambda *_, **__: pytest.fail("unexpected page re-decode"))
         verified = archive.verify_partition(day, expected_page_count=2)
-    with storage.database.session() as session:
-        assert visited == list(session.execute(text(
-            "SELECT id FROM market.fact_archive_manifests WHERE storage_day=:day ORDER BY page_ordinal DESC"
-        ), {"day": day}).scalars())
+        assert visited == ids
+        # A committed change to one scope invalidates that page only. Restore
+        # the original value before rechecking so the receipt can match again.
+        with storage.database.session() as session:
+            session.execute(text("ALTER TABLE market.fact_archive_series DISABLE TRIGGER trg_reject_mutation_fact_archive_series"))
+            session.execute(text("UPDATE market.fact_archive_series SET row_count=row_count+1 WHERE manifest_id=:id"), {"id": ids[1]})
+            session.execute(text("ALTER TABLE market.fact_archive_series ENABLE ALWAYS TRIGGER trg_reject_mutation_fact_archive_series"))
+            assert session.execute(text("SELECT manifest_id FROM market.fact_archive_catalog_checks WHERE binding IS NULL AND manifest_id=ANY(:ids)"),
+                                   {"ids": ids}).scalars().all() == ids[1:]
+        with pytest.raises(RuntimeError, match="verification_missing_or_stale"):
+            archive.verify_partition(day)
+        assert visited == ids + ids[1:]
+        with storage.database.session() as session:
+            session.execute(text("ALTER TABLE market.fact_archive_series DISABLE TRIGGER trg_reject_mutation_fact_archive_series"))
+            session.execute(text("UPDATE market.fact_archive_series SET row_count=row_count-1 WHERE manifest_id=:id"), {"id": ids[1]})
+            session.execute(text("ALTER TABLE market.fact_archive_series ENABLE ALWAYS TRIGGER trg_reject_mutation_fact_archive_series"))
+        assert archive.verify_partition(day) == verified
+        assert visited == ids + ids[1:] * 2
     assert verified["row_count"] == 3 and verified["page_count"] == verified["verified_objects"] == 2
     assert archive.verify_partition(day) == verified
     assert archive.inspect_partition(day)["state"] == "verified"

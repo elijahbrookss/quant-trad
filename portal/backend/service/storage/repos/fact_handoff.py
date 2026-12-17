@@ -213,6 +213,8 @@ class FactHandoffProof:
         self.relations = {}
         self.pages = {}
         self.catalogs = {}
+        self.catalog_proof = None
+        self.certified_counts = {}
         self.generations = {}
         self.source_batches = {}
         self.source_commitments = {}
@@ -224,7 +226,7 @@ class FactHandoffProof:
         self.canonical_cold_sources = {}
         self.targets = set()
         self.retained_bytes = sum(sys.getsizeof(value) for value in (
-            self.relations, self.pages, self.catalogs, self.generations,
+            self.relations, self.pages, self.catalogs, self.generations, self.certified_counts,
             self.source_batches, self.source_commitments, self.relation_kinds,
             self.header_days, self.hot_days, self.cold_days,
             self.cold_manifests, self.canonical_cold_sources, self.targets))
@@ -333,6 +335,10 @@ class FactHandoffProof:
         # Physical fields are deliberately excluded from historical receipt hashing.
         self.retained_bytes += sys.getsizeof(physical) + sum(sys.getsizeof(key) for key in physical)
         self._assign(self.catalogs, identity, physical)
+        if not physical:
+            if generation is None:
+                raise RuntimeError("canonical_handoff_catalog_scope_invalid")
+            self._assign(self.certified_counts, identity, self._keep(len(catalogs["canonical_dependencies"])))
         for row in catalogs["dependencies"]:
             pair = (row["target_kind"], row["target_id"])
             if pair not in self.targets:
@@ -441,6 +447,12 @@ class FactHandoffProof:
         batches.append(self._keep((packed, digest)))
         self.retained_bytes += sys.getsizeof(batches) - before
         self._keep(None)
+
+    def bind_catalog_proof(self, proof):
+        if self.bound is not None or set(proof.checked) != set(self.certified_counts):
+            raise RuntimeError("canonical_handoff_catalog_scope_invalid")
+        self._keep((proof.guard, proof.checked))
+        self.catalog_proof = proof
 
     def bind(self, day, relation_oid, evidence, limits):
         if (self.bound is not None or len(self.pages) != evidence["page_count"]
@@ -596,6 +608,10 @@ class FactHandoffProof:
             "market.fact_archive_manifests", "market.fact_archive_active_generations",
         ):
             session.execute(text(f"LOCK TABLE ONLY {relation} IN SHARE MODE NOWAIT"))
+        if self.certified_counts:
+            if self.catalog_proof is None or set(self.certified_counts) != set(self.catalog_proof.checked):
+                raise RuntimeError("canonical_handoff_catalog_scope_invalid")
+            self.catalog_proof.assert_current(session, self.check_budget)
         if self.canonical_cold_sources:
             from portal.backend.db.cold_history_models import assert_cold_history_immutability
 
@@ -801,9 +817,10 @@ class FactHandoffProof:
         if self.bound is None or self.admitted or self.authority_prepared:
             raise RuntimeError("canonical_handoff_preparation_scope_invalid")
         for manifest_id, commitment in self.source_commitments.items():
-            witness = self.catalogs[manifest_id]["canonical_dependencies"]
+            expected_count = (self.certified_counts[manifest_id] if manifest_id in self.certified_counts
+                              else self.catalogs[manifest_id]["canonical_dependencies"].count)
             cold_count = sum(len(data) // 6 for data, _ in self.canonical_cold_sources.get(manifest_id, ()))
-            if (sum(batch.header_count for batch in commitment.batches) + cold_count != witness.count
+            if (sum(batch.header_count for batch in commitment.batches) + cold_count != expected_count
                     or any(batch.cold_count > batch.header_count for batch in commitment.batches)
                     or not re.fullmatch(r"[0-9a-f]{64}", commitment.placement_hash)):
                 raise RuntimeError("canonical_handoff_source_commitment_invalid")

@@ -1568,17 +1568,20 @@ class PostgresCanonicalFactArchiveRepository:
                 "canonical_dependencies": canonical_dependencies,
             }}
 
-    def _page_catalogs(self, session, manifest_id, *, handoff=None):
-        catalogs = {}
-        physical = {}
-        # Explicit projections define the versioned proof. Fetch one extra row
-        # to reject excess metadata without transferring an unbounded catalog.
-        limits = {
+    def _catalog_limits(self):
+        return {
             "series": self.limits.max_rows,
             "aliases": self.limits.max_rows,
             "dependencies": self.max_dependency_objects,
             "canonical_dependencies": self.max_raw_mapping_rows,
         }
+
+    def _page_catalogs(self, session, manifest_id, *, handoff=None):
+        catalogs = {}
+        physical = {}
+        # Explicit projections define the versioned proof. Fetch one extra row
+        # to reject excess metadata without transferring an unbounded catalog.
+        limits = self._catalog_limits()
         active_generation = session.execute(text(
             "SELECT manifest_id,preparation_id,generation,catalog_commitment "
             "FROM market.fact_archive_active_generations WHERE manifest_id=:id"
@@ -1890,12 +1893,15 @@ class PostgresCanonicalFactArchiveRepository:
         day = partition["storage_day"]
         check_budget = check_budget or self.check_budget
         final_handoff = handoff is not None and objects is None
+        catalog_verification = None
         source_verification = None
         if objects is not None and (save_progress or handoff is not None):
             from .source_verification import SourceVerification
             source_verification = SourceVerification(
                 self.temporary_directory, day, FACT_ARCHIVE_VERIFIER_VERSION, check_budget or self._check_budget,
             )
+            from .catalog_verification import CatalogVerification
+            catalog_verification = CatalogVerification(self, session, partition, source_verification)
         if final_handoff:
             final_started = perf_counter()
             handoff.admit(session, partition, limits, check_budget=check_budget)
@@ -1944,7 +1950,9 @@ class PostgresCanonicalFactArchiveRepository:
             verified_generations = _verified_generation_bindings(
                 session, [page["id"] for page in pages],
             )
-            if final_handoff:
+            if catalog_verification is not None:
+                catalog_verification.begin_batch(session, verified_generations)
+            if final_handoff or catalog_verification is not None:
                 # Same bounded metadata page, same final transaction. Read
                 # receipts once per batch rather than once per manifest.
                 receipts = session.execute(text("""
@@ -1956,6 +1964,7 @@ class PostgresCanonicalFactArchiveRepository:
                 receipt_by_id = {row["manifest_id"]: row for row in receipts}
                 if len(receipts) != len(pages) or set(receipt_by_id) != {page["id"] for page in pages}:
                     raise RuntimeError("canonical_archive_verification_missing_or_stale: handoff receipt scope")
+            if final_handoff:
                 handoff.verify_catalog_batch(session,
                     [(page, receipt_by_id[page["id"]]) for page in pages], check_budget)
                 logger.info("canonical_reclaim_handoff_progress | storage_day=%s stage=catalogs_current first_page=%s pages=%s seconds=%s",
@@ -1970,7 +1979,16 @@ class PostgresCanonicalFactArchiveRepository:
                     suffix_first = manifest.first_cursor
                 if page["page_ordinal"] != ordinal or manifest.first_cursor <= last_cursor:
                     raise RuntimeError(f"canonical_archive_partition_page_order_invalid: storage_day={day} page_ordinal={page['page_ordinal']}")
-                if final_handoff:
+                receipt = (receipt_by_id[manifest.manifest_id] if final_handoff or catalog_verification is not None else session.execute(text("""
+                    SELECT manifest_id, verifier_version, manifest_hash, catalog_hash, verification_hash
+                    FROM market.fact_archive_verifications WHERE manifest_id=:id AND verifier_version=:version
+                """), {"id": manifest.manifest_id, "version": FACT_ARCHIVE_VERIFIER_VERSION}).mappings().one_or_none())
+                generation = verified_generations[manifest.manifest_id]
+                certified = catalog_verification is not None and generation is not None
+                if certified:
+                    catalogs = catalog_verification.page(page, generation, receipt)
+                    physical = {}
+                elif final_handoff:
                     catalogs = None
                 elif handoff is not None:
                     catalogs, physical, generation = self._page_catalogs(
@@ -1983,15 +2001,11 @@ class PostgresCanonicalFactArchiveRepository:
                         )
                 else:
                     catalogs = self._page_catalogs(session, manifest.manifest_id)
-                receipt = (receipt_by_id[manifest.manifest_id] if final_handoff else session.execute(text("""
-                    SELECT manifest_id, verifier_version, manifest_hash, catalog_hash, verification_hash
-                    FROM market.fact_archive_verifications WHERE manifest_id=:id AND verifier_version=:version
-                """), {"id": manifest.manifest_id, "version": FACT_ARCHIVE_VERIFIER_VERSION}).mappings().one_or_none())
                 if final_handoff:
                     handoff.verify_sources(session, manifest.manifest_id, check_budget)
                     source_placements.append(handoff.source_hash(manifest.manifest_id))
                 else:
-                    if receipt is None or dict(receipt) != _receipt(page, archive_evidence_hash(catalogs)):
+                    if not certified and (receipt is None or dict(receipt) != _receipt(page, archive_evidence_hash(catalogs))):
                         raise RuntimeError(f"canonical_archive_verification_missing_or_stale: manifest_id={manifest.manifest_id}")
                     if handoff is not None:
                         handoff.capture_page(
@@ -2024,8 +2038,10 @@ class PostgresCanonicalFactArchiveRepository:
                     source_verification.advance(ordinal % selected_count)
                 if source_verification is not None and (len(proofs) == 1 or len(proofs) % 100 == 0):
                     logger.info("canonical_partition_progress | storage_day=%s pages=%s decoded=%s resumed=%s "
-                                "routed=%s objects=%s bytes=%s", day, len(proofs), source_verification.decoded,
-                                source_verification.resumed, source_verification.routed, len(objects.objects), objects.byte_count)
+                                "routed=%s objects=%s bytes=%s catalog_checked=%s catalog_reused=%s",
+                                day, len(proofs), source_verification.decoded,
+                                source_verification.resumed, source_verification.routed, len(objects.objects), objects.byte_count,
+                                catalog_verification.fresh, catalog_verification.reused)
         if start:
             if not wrapped or last_cursor >= suffix_first or len(proofs) != selected_count:
                 raise RuntimeError("canonical_archive_partition_page_order_invalid")
@@ -2053,6 +2069,12 @@ class PostgresCanonicalFactArchiveRepository:
         # pages, before the first, or after the last page.
         if count != partition["expected_rows"] or total_rows != count:
             raise RuntimeError(f"canonical_archive_source_coverage_mismatch: storage_day={day} source_rows={count} archived_rows={total_rows}")
+        if catalog_verification is not None:
+            catalog_verification.proof.assert_current(session, self._check_budget)
+            if handoff is not None:
+                handoff.bind_catalog_proof(catalog_verification.proof)
+            logger.info("canonical_partition_catalog_verified | storage_day=%s checked=%s reused=%s",
+                        day, catalog_verification.fresh, catalog_verification.reused)
         if final_handoff:
             logger.info("canonical_reclaim_handoff_progress | storage_day=%s stage=evidence_current pages=%s seconds=%s",
                         day, ordinal, perf_counter() - final_started)

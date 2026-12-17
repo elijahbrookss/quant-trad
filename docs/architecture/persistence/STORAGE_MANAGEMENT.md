@@ -1498,6 +1498,26 @@ counts. Its locked locator check compares each current batch with a digest of
 the exact first-pass IDs, ordinals, hashes and pages. After commit, cleanup
 only removes recognized private scratch for the retired day.
 
+Active catalog verification commits one independently verified manifest at
+a time. A short SHARE NOWAIT fence protects the SQL read and marker write.
+The marker binds the sealed day, exact generation, verifier contract, receipt
+and catalog guard. Statement triggers clear the affected keys in the same
+transaction as a catalog write. Replacing a table, truncating it or changing
+the triggers also invalidates earlier checks. A retry must match the marker
+and rehash the bounded compressed HDD projection against the original receipt.
+A missing or damaged projection requires a full SQL check. Legacy manifests
+retain their physical checks. Under the final locks QT checks the markers
+and guard again alongside the current generation, receipt, placements,
+protected ranges, expiry and bytes. Only successful retirement removes the
+markers and permits scratch cleanup.
+
+For an existing database, before deploying this release, run
+`python -m portal.backend.db.catalog_checks --execute` in the reviewed
+release with the operator database environment. This explicit additive step
+installs the marker table and invalidation triggers in one transaction.
+A lock conflict rolls back the step. Retry between worker writes. Never seed
+a non-null marker or copy markers from a different database.
+
 The recovery worker emits `storage_recovery_headroom` before the capacity
 guard. The smaller margin includes the saved floors, reservations and operating
 allowances on both devices and the next copy allocation on the HDD.

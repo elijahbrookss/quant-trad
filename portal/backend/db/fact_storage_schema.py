@@ -44,7 +44,7 @@ FACT_STORAGE_TABLES = (
     "fact_archive_verifications", "fact_storage_state",
     *FACT_BOOK_PREFIX_TABLES,
     *FACT_CANONICAL_DEPENDENCY_TABLES,
-    *FACT_ARCHIVE_GENERATION_TABLES,
+    *FACT_ARCHIVE_GENERATION_TABLES, "fact_archive_catalog_checks",
 )
 FACT_STORAGE_IMMUTABLE_TABLES = (
     *IDENTITY_TABLES,
@@ -164,6 +164,8 @@ def install_fact_storage_functions(conn) -> None:
     # yet using the tier-aware repository must fail, never silently lose cold rows.
     conn.execute(text("CREATE VIEW market.fact_rows AS " + FACT_ROWS_VIEW_SELECT))
     install_fact_archive_generation_functions(conn)
+    from .catalog_checks import install
+    install(conn)
 
 
 FACT_ARCHIVE_PREPARATION_MUTATION_BODY = """
@@ -433,6 +435,8 @@ def assert_fact_storage_contract(
                 continue
             if allow_missing_canonical_dependency_tables and name in FACT_CANONICAL_DEPENDENCY_TABLES:
                 continue
+            if name == "fact_archive_catalog_checks":
+                raise RuntimeError("Missing catalog checks. See STORAGE_MANAGEMENT.md before upgrading.")
             cutover = FACT_ARCHIVE_GENERATION_CUTOVER if name in FACT_ARCHIVE_GENERATION_TABLES else FACT_STORAGE_CUTOVER
             raise RuntimeError(f"Canonical Fact storage is missing market.{name}. Run {cutover}")
     assert_fact_series_day_contract(conn)
