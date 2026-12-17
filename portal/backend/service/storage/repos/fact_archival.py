@@ -1880,7 +1880,7 @@ class PostgresCanonicalFactArchiveRepository:
 
     def _partition_evidence(self, session, partition, *, limits, objects=None, check_budget=None,
                             handoff=None, retired=None, count_statement_timeout_ms=None,
-                            remaining_count_seconds=None):
+                            remaining_count_seconds=None, save_progress=False, selected_count=None):
         """Check bounded catalogs/receipts and exact sealed-source coverage.
 
         Supplying a byte verifier additionally checks every current cold object.
@@ -1890,6 +1890,12 @@ class PostgresCanonicalFactArchiveRepository:
         day = partition["storage_day"]
         check_budget = check_budget or self.check_budget
         final_handoff = handoff is not None and objects is None
+        source_verification = None
+        if objects is not None and (save_progress or handoff is not None):
+            from .source_verification import SourceVerification
+            source_verification = SourceVerification(
+                self.temporary_directory, day, FACT_ARCHIVE_VERIFIER_VERSION, check_budget or self._check_budget,
+            )
         if final_handoff:
             final_started = perf_counter()
             handoff.admit(session, partition, limits, check_budget=check_budget)
@@ -1900,7 +1906,14 @@ class PostgresCanonicalFactArchiveRepository:
                         day, perf_counter() - final_started)
             check_budget()
         last_cursor = (0, "")
-        ordinal = 0
+        # Work on the unfinished suffix first. Before acceptance, reread the
+        # prefix under this same fence, including all current file checks.
+        start = source_verification.resume_at(partition, selected_count) if save_progress and selected_count else 0
+        ordinal = start
+        wrapped = False
+        suffix_first = None
+        if start:
+            logger.info("canonical_partition_resume | storage_day=%s ordinal=%s pages=%s", day, start, selected_count)
         total_rows = 0
         proofs = []
         source_placements = []
@@ -1910,12 +1923,24 @@ class PostgresCanonicalFactArchiveRepository:
         while True:
             if check_budget is not None:
                 check_budget()
+            limit = min(100, limits.max_pages - ordinal + 1)
+            if wrapped:
+                if ordinal == start:
+                    break
+                limit = min(limit, start - ordinal)
             pages = session.execute(text("""
                 SELECT * FROM market.fact_archive_manifests
                 WHERE storage_day=:day AND page_ordinal>=:ordinal ORDER BY page_ordinal LIMIT :limit
-            """), {"day": day, "ordinal": ordinal, "limit": min(100, limits.max_pages - ordinal + 1)}).mappings().all()
+            """), {"day": day, "ordinal": ordinal, "limit": limit}).mappings().all()
             if not pages:
-                break
+                if not start:
+                    break
+                if wrapped or ordinal != selected_count or suffix_first is None:
+                    raise RuntimeError("canonical_archive_verify_page_scope_changed")
+                wrapped = True
+                ordinal = 0
+                last_cursor = (0, "")
+                continue
             verified_generations = _verified_generation_bindings(
                 session, [page["id"] for page in pages],
             )
@@ -1941,6 +1966,8 @@ class PostgresCanonicalFactArchiveRepository:
                 if ordinal >= limits.max_pages:
                     raise RuntimeError(f"canonical_archive_partition_page_budget_exceeded: storage_day={day}")
                 manifest = _catalog_manifest(page)
+                if start and not wrapped and ordinal == start:
+                    suffix_first = manifest.first_cursor
                 if page["page_ordinal"] != ordinal or manifest.first_cursor <= last_cursor:
                     raise RuntimeError(f"canonical_archive_partition_page_order_invalid: storage_day={day} page_ordinal={page['page_ordinal']}")
                 if final_handoff:
@@ -1972,9 +1999,11 @@ class PostgresCanonicalFactArchiveRepository:
                         )
                     if objects is not None:
                         objects.verify(manifest.object_key, manifest.object_sha256, expected_bytes=manifest.byte_count)
+                    if source_verification is not None:
+                        source_verification.begin_page(receipt, verified_generations[manifest.manifest_id])
                     placement_hash = verify_canonical_source_placements(
                         session, catalogs["canonical_dependencies"], objects=objects, check_budget=check_budget,
-                        handoff=handoff, manifest_id=manifest.manifest_id)
+                        handoff=handoff, manifest_id=manifest.manifest_id, source_verification=source_verification)
                     source_placements.append(placement_hash)
                     if handoff is not None:
                         handoff.record_source_hash(manifest.manifest_id, placement_hash)
@@ -1985,10 +2014,24 @@ class PostgresCanonicalFactArchiveRepository:
                             check_budget()
                         if objects is not None:
                             objects.verify(dependency["object_key"], dependency["object_sha256"])
+                    if source_verification is not None:
+                        source_verification.finish_page()
                 proofs.append(receipt["verification_hash"])
                 total_rows += manifest.row_count
                 last_cursor = manifest.last_cursor
                 ordinal += 1
+                if save_progress and selected_count and not wrapped:
+                    source_verification.advance(ordinal % selected_count)
+                if source_verification is not None and (len(proofs) == 1 or len(proofs) % 100 == 0):
+                    logger.info("canonical_partition_progress | storage_day=%s pages=%s decoded=%s resumed=%s "
+                                "routed=%s objects=%s bytes=%s", day, len(proofs), source_verification.decoded,
+                                source_verification.resumed, source_verification.routed, len(objects.objects), objects.byte_count)
+        if start:
+            if not wrapped or last_cursor >= suffix_first or len(proofs) != selected_count:
+                raise RuntimeError("canonical_archive_partition_page_order_invalid")
+            proofs = proofs[-start:] + proofs[:-start]
+            source_placements = source_placements[-start:] + source_placements[:-start]
+            ordinal = len(proofs)
         if final_handoff:
             # All catalog contents were freshly matched above. Check each exact
             # target once, now, under the exclusive lifecycle fence; no expiry
@@ -2066,7 +2109,7 @@ class PostgresCanonicalFactArchiveRepository:
             objects = ArchiveVerificationBatch(self.object_store, limits=limits, check_budget=self.check_budget)
             with objects.distinct_references():
                 evidence = self._partition_evidence(
-                    session, partition, limits=limits, objects=objects,
+                    session, partition, limits=limits, objects=objects, save_progress=True, selected_count=expected_page_count,
                     count_statement_timeout_ms=count_statement_timeout_ms,
                     remaining_count_seconds=remaining_run_seconds,
                 )

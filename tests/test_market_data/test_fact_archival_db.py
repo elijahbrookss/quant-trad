@@ -198,11 +198,37 @@ def test_staging_is_bounded_source_complete_and_resumes_after_unacknowledged_pub
         archive.verify_partition(day)
     path.write_bytes(data)
 
+    # Interrupt after page zero, then verify the suffix first. The old
+    # prefix must still be read under the new fence and in the final hash.
+    from portal.backend.service.storage.repos.source_verification import SourceVerification
+    advance = SourceVerification.advance
+
+    def stop_after_first(proof, ordinal):
+        advance(proof, ordinal)
+        raise TimeoutError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SourceVerification, "advance", stop_after_first)
+        with pytest.raises(TimeoutError):
+            archive.verify_partition(day, expected_page_count=2)
+    assert archive.inspect_partition(day)["state"] == "sealed"
+    visited = []
+    original = archive._page_catalogs
+
+    def track(session, manifest_id, **kwargs):
+        visited.append(manifest_id)
+        return original(session, manifest_id, **kwargs)
+
     # Resumed whole-partition verification rehashes bytes without decoding all
     # canonical rows again; the immutable page receipts carry that deep proof.
     with monkeypatch.context() as patch:
         patch.setattr(fact_archival, "read_canonical_fact_archive", lambda *_, **__: pytest.fail("unexpected page re-decode"))
+        patch.setattr(archive, "_page_catalogs", track)
         verified = archive.verify_partition(day, expected_page_count=2)
+    with storage.database.session() as session:
+        assert visited == list(session.execute(text(
+            "SELECT id FROM market.fact_archive_manifests WHERE storage_day=:day ORDER BY page_ordinal DESC"
+        ), {"day": day}).scalars())
     assert verified["row_count"] == 3 and verified["page_count"] == verified["verified_objects"] == 2
     assert archive.verify_partition(day) == verified
     assert archive.inspect_partition(day)["state"] == "verified"

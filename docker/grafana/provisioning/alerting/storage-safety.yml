@@ -420,6 +420,50 @@ groups:
         owner: qt-infra
         severity: warning
       isPaused: false
+    - uid: qt-recovery-headroom
+      title: Paired recovery approaching its free-space floor
+      condition: C
+      data:
+      - refId: A
+        relativeTimeRange:
+          from: 7200
+          to: 0
+        datasourceUid: quanttrad-loki
+        model:
+          datasource:
+            type: loki
+            uid: quanttrad-loki
+          editorMode: code
+          queryType: instant
+          instant: true
+          expr: min(last_over_time({compose_service="storage-maintenance"} |= "storage_recovery_headroom |" | pattern
+            "<_>storage_recovery_headroom | <payload>" | line_format "{{.payload}}" | json | keep
+            minimum_margin_bytes | unwrap minimum_margin_bytes | __error__="" [2h]))
+          refId: A
+      - refId: C
+        relativeTimeRange:
+          from: 600
+          to: 0
+        datasourceUid: __expr__
+        model:
+          datasource:
+            type: __expr__
+            uid: __expr__
+          type: math
+          expression: $A < 68719476736
+          refId: C
+      noDataState: Alerting
+      execErrState: Alerting
+      for: 5m
+      annotations:
+        summary: Less than 64 GiB remains above a paired recovery floor, or the sample is unavailable.
+        first_action: Check SSD and HDD margins in storage_recovery_headroom and inspect oldest-day retirement progress.
+        recovery: Both measured margins are at least 64 GiB above their admission floors.
+      labels:
+        component: storage
+        owner: qt-infra
+        severity: warning
+      isPaused: false
     - uid: qt-recovery-freshness
       title: Completed paired recovery point stale
       condition: C

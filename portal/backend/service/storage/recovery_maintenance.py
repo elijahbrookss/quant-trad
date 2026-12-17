@@ -121,6 +121,21 @@ def run_due_local_recovery(database, *, storage_root, pg_dump, pg_controldata,
             floors[key] = (cutover_capture.source_reserve_bytes + registered[key].reserved_bytes
                            + registered[key].auxiliary_reserved_bytes + headroom_bytes[key])
 
+        # Emit before admission can refuse the visit. Use exactly the same
+        # mounted devices, reservations and operating allowances as the guard.
+        # A new paired copy needs its allocation in addition to the HDD floor.
+        creation_floors = dict(floors)
+        creation_floors[history.target_id] += max_bytes
+        margins = {key: value.available_bytes - creation_floors[key] for key, value in observed.items()}
+        logger.info("storage_recovery_headroom | %s", json.dumps({
+            "sampled_at": datetime.now(UTC).isoformat(),
+            "ssd_margin_bytes": margins[recent.target_id],
+            "hdd_margin_bytes": margins[history.target_id],
+            "minimum_margin_bytes": min(margins.values()),
+            "ssd_floor_bytes": floors[recent.target_id],
+            "hdd_floor_bytes": creation_floors[history.target_id],
+        }, sort_keys=True))
+
         def resources():
             if cancelled is not None and cancelled():
                 raise RuntimeError("recovery_cancelled")

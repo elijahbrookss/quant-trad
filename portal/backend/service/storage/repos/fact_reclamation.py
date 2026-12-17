@@ -467,6 +467,8 @@ class PostgresCanonicalFactReclamationRepository:
             if updated.rowcount != 1:
                 raise RuntimeError(f"canonical_reclaim_progress_update_failed: storage_day={day}")
             check_budget()
+        from .source_verification import discard_retired_progress
+        discard_retired_progress(self.archive.temporary_directory, day)
         logger.info("canonical_hot_partition_reclaimed | storage_day=%s rows=%s reclaimed_bytes=%s protected_dataset_ranges=%s manifest_set_hash=%s",
                     day, current["row_count"], size, current["protected_dataset_ranges"], current["manifest_set_hash"])
         return {**current, "status": "partition_reclaimed", "reclaimed_bytes": size,

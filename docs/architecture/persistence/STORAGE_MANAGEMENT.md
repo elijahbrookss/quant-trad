@@ -1474,6 +1474,36 @@ configured object root. A verified root relocation need not rewrite those keys.
 Preservation still requires copying/verifying every referenced object and
 handling retained acquisition spool paths explicitly during the cutover.
 
+### Resuming a sealed day
+
+The canonical worker saves disposable progress on the archive filesystem
+under `canonical-staging/source-verification/<day>`. Each completed cold
+source decode binds the exact manifest and checksum, verifier, reader bounds,
+day and ordered identity/row-hash projection. Reuse requires a current whole
+file checksum, contract validation and a fresh matching Parquet projection.
+A missing or damaged digest costs another full decode. A current checksum
+failure blocks verification. The immutable v12 page receipts and generation
+bindings remain authoritative.
+
+The cursor changes the starting ordinal only. A bounded retry works on the
+unfinished suffix first and must recheck the prefix before admitting the day.
+The verifier checks cursor order across the join and restores canonical page
+order before hashing. SQL address hints bind the root receipt, generation and
+requested identities. Every hit reads the current visible locator and page,
+including its descriptor. Stale addresses fall back to exact identity lookup.
+The worker logs `canonical_partition_resume` and `canonical_partition_progress`.
+No persisted result authorizes a drop. Reclamation independently checks current
+files, catalog rows, source placements, expiry, protected ranges, ordering and
+counts. Its locked locator check compares each current batch with a digest of
+the exact first-pass IDs, ordinals, hashes and pages. After commit, cleanup
+only removes recognized private scratch for the retired day.
+
+The recovery worker emits `storage_recovery_headroom` before the capacity
+guard. The smaller margin includes the saved floors, reservations and operating
+allowances on both devices and the next copy allocation on the HDD.
+`qt-recovery-headroom` warns below 64 GiB of margin or on missing telemetry.
+A warning does not change backup admission or authorize removing older copies.
+
 ### One saved recent-data window
 
 When explicit maintenance limits configure the existing worker, its canonical
