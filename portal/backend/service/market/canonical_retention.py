@@ -304,7 +304,10 @@ class CanonicalFactRetentionExecutor:
             return archive.verify_partition(
                 day, limits=verification, count_statement_timeout_ms=_COUNT_STATEMENT_TIMEOUT_MS,
                 remaining_run_seconds=current_remaining_seconds,
-                expected_page_count=expected_verification_pages,
+                # The regular scheduler has the same freshly planned scope
+                # as a selected operation. Preserve its day cursor as well.
+                expected_page_count=(item.get("page_count") if expected_verification_pages is None
+                                     else expected_verification_pages),
             )
         if action == "restart_verification":
             return archive.restart_partition_verification(day)
