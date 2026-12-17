@@ -32,6 +32,9 @@ _materials = ColdFactMaterialRecord.__table__
 _normalization_specs = ColdNormalizationSpecReferenceRecord.__table__
 _book_sessions = ColdBookSessionFactRecord.__table__
 _BATCH_SIZE = 1000
+# Each staged row touches several random HDD index leaves under a one-second
+# statement limit. Keep the entire page atomic, even across many statements.
+_STAGED_BATCH_SIZE = 4
 
 
 _PAGE_VISIBILITY = text(cold_page_is_visible("market.cold_fact_pages"))
@@ -187,7 +190,7 @@ class PostgresColdHistory:
     def __init__(self, reader: ColdHistoryReader):
         self.reader = reader
 
-    def admit(self, session, manifest: FactArchiveManifest, *, staged_storage_day=None) -> None:
+    def admit(self, session, manifest: FactArchiveManifest, *, staged_storage_day=None, check_budget=None) -> None:
         """Verify current mounted bytes and publish one page in the caller's transaction."""
         rows = self.reader.read_page(manifest)
         # Roll back all of this page's SQL on a locator collision, even if a
@@ -231,10 +234,18 @@ class PostgresColdHistory:
                     "last_active_accepted_at": last,
                     "last_active_observation_at": observation,
                 })
-            session.execute(insert(_page_series), catalog_rows)
-            for offset in range(0, len(rows), _BATCH_SIZE):
-                batch = rows[offset:offset + _BATCH_SIZE]
-                session.execute(insert(_locators), [
+            size = _STAGED_BATCH_SIZE if staged_storage_day is not None else _BATCH_SIZE
+
+            def write(table, values):
+                for start in range(0, len(values), size):
+                    if check_budget is not None:
+                        check_budget()
+                    session.execute(insert(table), values[start:start + size])
+
+            write(_page_series, catalog_rows)
+            for offset in range(0, len(rows), size):
+                batch = rows[offset:offset + size]
+                write(_locators, [
                     {
                         "id": row["id"], "page_id": manifest.manifest_id,
                         "ordinal": ordinal, "series_id": row["series_id"],
@@ -246,12 +257,12 @@ class PostgresColdHistory:
                     for ordinal, row in enumerate(batch, start=offset)
                 ])
                 material, specs = _material_records(batch)
-                session.execute(insert(_materials), material)
+                write(_materials, material)
                 if specs:
-                    session.execute(insert(_normalization_specs), specs)
+                    write(_normalization_specs, specs)
                 book_sessions = _book_session_records(batch)
                 if book_sessions:
-                    session.execute(insert(_book_sessions), book_sessions)
+                    write(_book_sessions, book_sessions)
 
     def candidate_pages(self, session, *, series_id, start, end, as_of_commit_seq=None):
         query = select(_pages).join(_page_series, _page_series.c.page_id == _pages.c.id).where(

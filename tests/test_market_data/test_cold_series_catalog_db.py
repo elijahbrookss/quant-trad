@@ -2,7 +2,7 @@ from dataclasses import replace
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from market_data.canonical_storage import record_from_storage_row, record_to_storage_row
 from market_data.cold_history import publish_cold_page
@@ -56,6 +56,29 @@ def test_series_catalog_preserves_exact_counts_and_bounds_after_daily_retirement
         prepare_cold_dependency_bindings(session.connection())
         session.execute(text("UPDATE market.fact_storage_state SET layout_version=:layout"),
                         {"layout": COLD_HISTORY_LAYOUT_VERSION})
+    # An interrupted multi-statement page must leave neither the page nor
+    # partial locators. Retry through normal retirement and compare reads.
+    from portal.backend.service.storage.repos import cold_history
+    monkeypatch.setattr(cold_history, "_STAGED_BATCH_SIZE", 1)
+    writes = []
+
+    def interrupt(_conn, _cursor, statement, *_):
+        if statement.startswith("INSERT INTO market.cold_fact_locators "):
+            writes.append(statement)
+            if len(writes) == 2:
+                raise TimeoutError("interrupted locator batch")
+
+    event.listen(storage.database._engine, "before_cursor_execute", interrupt)
+    try:
+        with pytest.raises(TimeoutError, match="interrupted locator batch"):
+            reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True)
+    finally:
+        event.remove(storage.database._engine, "before_cursor_execute", interrupt)
+    with storage.database.session() as session:
+        assert session.scalar(text("SELECT count(*) FROM market.cold_fact_pages WHERE staged_storage_day=:day"),
+                              {"day": day}) == 0
+        assert session.scalar(text("SELECT count(*) FROM market.cold_fact_locators")) == 0
+    assert storage.repo.list_series() == before
     assert reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True)["status"] == "cold_page_admitted"
     assert storage.repo.list_series() == before
     assert reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True)["status"] == "partition_reclaimed"

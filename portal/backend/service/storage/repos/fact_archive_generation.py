@@ -612,12 +612,31 @@ class ArchiveGenerationCoordinator:
                     first_known_at timestamptz,last_known_at timestamptz,
                     first_accepted_at timestamptz,last_accepted_at timestamptz)
             """), {"manifest_id": row["manifest_id"], "series": canonical_json(row["series_catalog"])})
-            session.execute(text("""
-                INSERT INTO market.fact_archive_dependencies
-                    (manifest_id,target_kind,target_id,object_key,object_sha256)
-                SELECT :manifest_id,target_kind,target_id,object_key,object_sha256
-                FROM market.fact_archive_preparation_dependencies WHERE preparation_id=:preparation_id
-            """), {"manifest_id": row["manifest_id"], "preparation_id": row["id"]})
+            # The locked, ready preparation is immutable. Walk its unique
+            # key in bounded writes inside this same activation transaction.
+            cursor = None
+            while True:
+                self._budget()
+                after = "AND (target_kind,target_id) > (:kind,:target)" if cursor else ""
+                params = {"manifest_id": row["manifest_id"], "preparation_id": row["id"]}
+                if cursor:
+                    params.update(kind=cursor[0], target=cursor[1])
+                written = session.execute(text(f"""
+                    WITH copied AS (
+                        INSERT INTO market.fact_archive_dependencies
+                            (manifest_id,target_kind,target_id,object_key,object_sha256)
+                        SELECT :manifest_id,target_kind,target_id,object_key,object_sha256
+                        FROM market.fact_archive_preparation_dependencies
+                        WHERE preparation_id=:preparation_id {after}
+                        ORDER BY target_kind,target_id LIMIT 128
+                        RETURNING target_kind,target_id
+                    )
+                    SELECT target_kind,target_id FROM copied
+                    ORDER BY target_kind DESC,target_id DESC LIMIT 1
+                """), params).one_or_none()
+                if written is None:
+                    break
+                cursor = tuple(written)
             session.execute(text("""
                 INSERT INTO market.fact_archive_active_generations
                     (manifest_id,preparation_id,generation,catalog_commitment)
