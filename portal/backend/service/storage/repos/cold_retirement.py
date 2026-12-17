@@ -38,7 +38,7 @@ def stage_retirement_pages(session, archive, day, *, admission=None):
         WHERE old.storage_day=:day AND NOT EXISTS (
             SELECT FROM market.cold_fact_pages AS cold WHERE cold.id=old.id
         )
-        ORDER BY old.page_ordinal LIMIT 8
+        ORDER BY old.page_ordinal LIMIT 1
     """), {"day": day}).mappings().all()
     if not sources:
         return None
@@ -47,16 +47,15 @@ def stage_retirement_pages(session, archive, day, *, admission=None):
         archive.object_store, limits=archive.limits,
         ensure_contracts=lambda pairs: ensure_payload_contracts(session, pairs),
     ))
-    rows = 0
-    for source in sources:
-        archive._check_budget()
-        page = _catalog_manifest(source)
-        repository.admit(session, page, staged_storage_day=day)
-        rows += page.row_count
-        check_resources()
+    # One hidden page per transaction. Never discard earlier completed pages
+    # when the next page hits a cold index or exhausts the execution budget.
+    archive._check_budget()
+    page = _catalog_manifest(sources[0])
+    repository.admit(session, page, staged_storage_day=day, check_budget=archive._check_budget)
+    check_resources()
     archive._check_budget()
     return {"status": "cold_page_admitted", "storage_day": day,
-            "manifest_id": page.manifest_id, "page_count": len(sources), "row_count": rows}
+            "manifest_id": page.manifest_id, "page_count": 1, "row_count": page.row_count}
 
 
 def verify_cold_day_locators(session, day, expected_rows, *, check_budget):

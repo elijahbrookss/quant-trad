@@ -1518,6 +1518,14 @@ installs the marker table and invalidation triggers in one transaction.
 A lock conflict rolls back the step. Retry between worker writes. Never seed
 a non-null marker or copy markers from a different database.
 
+Before retirement, the worker commits one hidden cold page per transaction.
+SQL writes for its locators and material references are limited to four rows
+per statement. A failed batch rolls back the page. Already committed pages
+are skipped on retry and stay hidden until the whole day is retired. When
+activating a prepared manifest, the worker copies its dependency holds in
+ordered groups of 128 within the single publication transaction. These
+limits do not change the statement, run, WAL or free-space budgets.
+
 The recovery worker emits `storage_recovery_headroom` before the capacity
 guard. The smaller margin includes the saved floors, reservations and operating
 allowances on both devices and the next copy allocation on the HDD.
