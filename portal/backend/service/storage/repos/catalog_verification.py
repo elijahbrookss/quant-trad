@@ -56,7 +56,7 @@ class CatalogProof:
         """))
         if (session.execute(text("SHOW transaction_isolation")).scalar_one() != "read committed"
                 or catalog_checks.guard(session) != self.guard):
-            raise RuntimeError("canonical_catalog_invalidation_changed")
+            raise RuntimeError("canonical_handoff_relation_changed: canonical_catalog_invalidation_changed")
         ids = list(self.checked)
         for offset in range(0, len(ids), 500):
             check_budget()
