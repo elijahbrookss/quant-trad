@@ -161,6 +161,10 @@ def migrate(database=db) -> dict:
                     f"actual={target_placement}"
                 )
             placements[target] = target_placement
+        from portal.backend.db import catalog_checks
+        if "fact_archive_catalog_checks" not in observed:
+            Base.metadata.tables["market.fact_archive_catalog_checks"].create(conn)
+        catalog_checks.install(conn, new_prepared=not existing)
         assert_fact_storage_contract(conn)
     return {
         "status": "ready", "tables": list(tables),
