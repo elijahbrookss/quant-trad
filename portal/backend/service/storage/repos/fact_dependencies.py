@@ -573,7 +573,7 @@ def read_checkpoint_dependency_rows(session, identities, *, reader, byte_verifie
 
 
 def verify_canonical_source_placements(session, dependencies, *, objects=None, check_budget=None,
-                                       handoff=None, manifest_id=None):
+                                       handoff=None, manifest_id=None, source_verification=None):
     """Recheck exact source headers and cold bytes while lifecycle-fenced.
 
     The returned hash is ephemeral: compare it across the destructive handoff,
@@ -635,7 +635,8 @@ def verify_canonical_source_placements(session, dependencies, *, objects=None, c
                     raise RuntimeError(f"canonical_source_dependency_hash_mismatch: fact_version_id={identity}")
                 manifest = location.manifest
                 if objects is not None:
-                    objects.verify(manifest.object_key, manifest.object_sha256, expected_bytes=manifest.byte_count)
+                    if source_verification is None:
+                        objects.verify(manifest.object_key, manifest.object_sha256, expected_bytes=manifest.byte_count)
                     locations[identity] = location
                 placements.append({
                     "id": identity, "tier": "canonical_cold", "ordinal": location.ordinal,
@@ -648,9 +649,12 @@ def verify_canonical_source_placements(session, dependencies, *, objects=None, c
                     cold_catalog.reader.object_store, limits=cold_catalog.reader.limits,
                     ensure_contracts=cold_catalog.reader.ensure_contracts,
                 )
-                for identity, row in verifier.read_by_ids(locations).items():
-                    if row["row_hash"] != expected[identity]:
-                        raise RuntimeError(f"canonical_source_dependency_hash_mismatch: fact_version_id={identity}")
+                if source_verification is not None:
+                    source_verification.verify(verifier, locations, expected, objects)
+                else:
+                    for identity, row in verifier.read_by_ids(locations).items():
+                        if row["row_hash"] != expected[identity]:
+                            raise RuntimeError(f"canonical_source_dependency_hash_mismatch: fact_version_id={identity}")
             if handoff is not None:
                 handoff.capture_canonical_cold_sources(manifest_id, claims)
         cold = [item["id"] for item in headers if not item["hot_present"]]

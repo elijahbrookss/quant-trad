@@ -1880,7 +1880,7 @@ class PostgresCanonicalFactArchiveRepository:
 
     def _partition_evidence(self, session, partition, *, limits, objects=None, check_budget=None,
                             handoff=None, retired=None, count_statement_timeout_ms=None,
-                            remaining_count_seconds=None):
+                            remaining_count_seconds=None, save_progress=False):
         """Check bounded catalogs/receipts and exact sealed-source coverage.
 
         Supplying a byte verifier additionally checks every current cold object.
@@ -1890,6 +1890,12 @@ class PostgresCanonicalFactArchiveRepository:
         day = partition["storage_day"]
         check_budget = check_budget or self.check_budget
         final_handoff = handoff is not None and objects is None
+        source_verification = None
+        if objects is not None and (save_progress or handoff is not None):
+            from .source_verification import SourceVerification
+            source_verification = SourceVerification(
+                self.temporary_directory, day, FACT_ARCHIVE_VERIFIER_VERSION, check_budget or self._check_budget,
+            )
         if final_handoff:
             final_started = perf_counter()
             handoff.admit(session, partition, limits, check_budget=check_budget)
@@ -1974,7 +1980,7 @@ class PostgresCanonicalFactArchiveRepository:
                         objects.verify(manifest.object_key, manifest.object_sha256, expected_bytes=manifest.byte_count)
                     placement_hash = verify_canonical_source_placements(
                         session, catalogs["canonical_dependencies"], objects=objects, check_budget=check_budget,
-                        handoff=handoff, manifest_id=manifest.manifest_id)
+                        handoff=handoff, manifest_id=manifest.manifest_id, source_verification=source_verification)
                     source_placements.append(placement_hash)
                     if handoff is not None:
                         handoff.record_source_hash(manifest.manifest_id, placement_hash)
@@ -1989,6 +1995,10 @@ class PostgresCanonicalFactArchiveRepository:
                 total_rows += manifest.row_count
                 last_cursor = manifest.last_cursor
                 ordinal += 1
+                if source_verification is not None and (ordinal == 1 or ordinal % 100 == 0):
+                    logger.info("canonical_partition_progress | storage_day=%s pages=%s decoded=%s resumed=%s "
+                                "objects=%s bytes=%s", day, ordinal, source_verification.decoded,
+                                source_verification.resumed, len(objects.objects), objects.byte_count)
         if final_handoff:
             # All catalog contents were freshly matched above. Check each exact
             # target once, now, under the exclusive lifecycle fence; no expiry
@@ -2066,7 +2076,7 @@ class PostgresCanonicalFactArchiveRepository:
             objects = ArchiveVerificationBatch(self.object_store, limits=limits, check_budget=self.check_budget)
             with objects.distinct_references():
                 evidence = self._partition_evidence(
-                    session, partition, limits=limits, objects=objects,
+                    session, partition, limits=limits, objects=objects, save_progress=True,
                     count_statement_timeout_ms=count_statement_timeout_ms,
                     remaining_count_seconds=remaining_run_seconds,
                 )
