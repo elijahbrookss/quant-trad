@@ -35,7 +35,7 @@ RULES = (
 # disposable fixture's legacy evaluator.
 CLOSEOUT_RULES = {
     "qt-ssd-operating-warning", "qt-ssd-operating-ceiling",
-    "qt-archive-stalled", "qt-retirement-stalled", "qt-recovery-freshness",
+    "qt-archive-stalled", "qt-retirement-stalled", "qt-recovery-freshness", "qt-recovery-headroom",
     "qt-collection-publication-failures",
 }
 

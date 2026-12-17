@@ -331,3 +331,16 @@ def test_encrypted_config_is_explicit_and_uses_existing_runner_without_io(tmp_pa
         path.write_text(json.dumps(value))
         with pytest.raises(ValueError):
             runtime.storage_maintenance_runners(object(), storage_root=tmp_path, limits_path=path)
+
+def test_recovery_headroom_emitted_before_refusal_includes_both_reservations_and_copy(
+        cutover_maintenance, caplog):
+    fixture = cutover_maintenance
+    with caplog.at_level("INFO"), pytest.raises(RuntimeError, match="capacity_or_filesystem_changed"):
+        fixture.run()
+    samples = [json.loads(record.message.split(" | ", 1)[1]) for record in caplog.records
+               if record.message.startswith("storage_recovery_headroom | ")]
+    sample, = samples
+    assert sample["ssd_floor_bytes"] == 200 + 11 + 13 + 17
+    assert sample["hdd_floor_bytes"] == 2000 + 19 + 23 + 29 + 500
+    assert sample["ssd_margin_bytes"] == sample["minimum_margin_bytes"] == -41
+    assert sample["hdd_margin_bytes"] == 6429
