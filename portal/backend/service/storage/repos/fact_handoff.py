@@ -12,6 +12,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import date, datetime, timedelta, timezone
 import hashlib
+import json
+import zlib
 import re
 import struct
 import sys
@@ -157,13 +159,18 @@ def _retained_size(value):
 class _Rows:
     oid: int
     columns: tuple
-    tids: str
+    tids: str | bytes
     count: int
     digest: str
     days: tuple = ()
     hashed_rows: bool = False
     table: str | None = None
     relation_identity: str | None = None
+
+    def addresses(self):
+        if isinstance(self.tids, bytes):
+            return zlib.decompress(self.tids).decode("ascii")
+        return self.tids
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +198,12 @@ def _source_batch(headers, matches):
         header_count=len(headers), header_digest=_digest(headers, _HEADER),
         cold_count=len(matches), cold_digest=_digest(matches, _COLD),
     )
+
+
+def _locator_digest(rows):
+    # Explicit typed tuple, ordered by exact identity. Tuple addresses route
+    # the final read but never prove visibility, content or identity.
+    return hashlib.sha256(json.dumps(sorted(rows), separators=(",", ":")).encode()).digest()
 
 
 class FactHandoffProof:
@@ -304,8 +317,9 @@ class FactHandoffProof:
         if len(set(map(_tid_key, tids))) != len(tids):
             raise RuntimeError("canonical_handoff_duplicate_tuple_location")
         self.check_budget()
+        addresses = "{" + ",".join('"' + value + '"' for value in tids) + "}"
         return self._keep(_Rows(oid, columns,
-            "{" + ",".join('"' + value + '"' for value in tids) + "}",
+            zlib.compress(addresses.encode("ascii"), 1) if len(addresses) > 512 else addresses,
             len(ordered), _digest(ordered, columns), tuple(days)))
 
     def capture_page(self, page, receipt, catalogs, physical, generation=None):
@@ -411,20 +425,22 @@ class FactHandoffProof:
         self.retained_bytes += sys.getsizeof(current) - before
         self.check_budget()
 
-    def capture_canonical_cold_sources(self, manifest_id, claims):
-        """Bind exact locators whose current Parquet bytes passed the first proof."""
-        if self.bound is not None or manifest_id not in self.source_batches:
+    def capture_canonical_cold_sources(self, manifest_id, claims, tids, manifest_hash):
+        """Retain the exact batch commitment and six routing bytes per row."""
+        if self.bound is not None or manifest_id not in self.source_batches or claims.keys() != tids.keys():
             raise RuntimeError("canonical_handoff_source_scope_invalid")
         if manifest_id not in self.canonical_cold_sources:
-            self._assign(self.canonical_cold_sources, manifest_id, self._keep({}))
-        seen = self.canonical_cold_sources[manifest_id]
-        for identity, (location, row_hash) in claims.items():
-            manifest = location.manifest
-            if identity in seen:
-                raise RuntimeError("canonical_handoff_duplicate_cold_source")
-            self._assign(seen, self._keep(identity), self._keep((
-                manifest.manifest_id, manifest.manifest_hash, location.ordinal, row_hash,
-            )))
+            self._assign(self.canonical_cold_sources, manifest_id, self._keep([]))
+        batches = self.canonical_cold_sources[manifest_id]
+        packed = b"".join(struct.pack(">IH", *_tid_key(tids[identity])) for identity in claims)
+        digest = _locator_digest([
+            (identity, location.manifest.manifest_id, manifest_hash(location.manifest), location.ordinal, row_hash)
+            for identity, (location, row_hash) in claims.items()
+        ])
+        before = sys.getsizeof(batches)
+        batches.append(self._keep((packed, digest)))
+        self.retained_bytes += sys.getsizeof(batches) - before
+        self._keep(None)
 
     def bind(self, day, relation_oid, evidence, limits):
         if (self.bound is not None or len(self.pages) != evidence["page_count"]
@@ -738,11 +754,11 @@ class FactHandoffProof:
                     # passed the unchanged retained-memory refusal.
                     while offset < len(requested) and len(batch) < 16:
                         identity, witness = requested[offset]
-                        if batch and (chars + len(witness.tids) > 256 * 1024
+                        if batch and (chars + len(witness.addresses()) > 256 * 1024
                                       or tuples + witness.count > 4096):
                             break
                         batch.append((identity, witness))
-                        chars += len(witness.tids)
+                        chars += len(witness.addresses())
                         tuples += witness.count
                         offset += 1
                     columns = batch[0][1].columns
@@ -764,7 +780,7 @@ class FactHandoffProof:
                             + f" q WHERE q.ctid=ANY(CAST(:{tids_key} AS tid[]))) AS proof")
                         parameters[identity_key] = identity
                         parameters[lookup_key] = witness.relation_identity or identity
-                        parameters[tids_key] = witness.tids
+                        parameters[tids_key] = witness.addresses()
                     rows = session.execute(text(" UNION ALL ".join(statements)), parameters).mappings().all()
                     check_budget()
                     current = {row["manifest_id"]: row for row in rows}
@@ -786,7 +802,7 @@ class FactHandoffProof:
             raise RuntimeError("canonical_handoff_preparation_scope_invalid")
         for manifest_id, commitment in self.source_commitments.items():
             witness = self.catalogs[manifest_id]["canonical_dependencies"]
-            cold_count = len(self.canonical_cold_sources.get(manifest_id, ()))
+            cold_count = sum(len(data) // 6 for data, _ in self.canonical_cold_sources.get(manifest_id, ()))
             if (sum(batch.header_count for batch in commitment.batches) + cold_count != witness.count
                     or any(batch.cold_count > batch.header_count for batch in commitment.batches)
                     or not re.fullmatch(r"[0-9a-f]{64}", commitment.placement_hash)):
@@ -808,18 +824,16 @@ class FactHandoffProof:
         if sources:
             from .cold_history import cold_page_is_visible
 
-            ids = sorted(sources)
-            for offset in range(0, len(ids), 1000):
+            for packed, digest in sources:
                 check_budget()
-                batch = ids[offset:offset+1000]
+                tids = [f"({block},{slot})" for block, slot in struct.iter_unpack(">IH", packed)]
                 rows = session.execute(text(f"""
                     SELECT loc.id,page.id,page.manifest_hash,loc.ordinal,encode(loc.row_hash,'hex')
                     FROM market.cold_fact_locators AS loc
                     JOIN market.cold_fact_pages AS page ON page.id=loc.page_id
-                    WHERE loc.id=ANY(:ids) AND {cold_page_is_visible("page")}
-                """), {"ids": batch}).all()
-                if (len(rows) != len(batch)
-                        or any(tuple(row[1:]) != sources.get(row[0]) for row in rows)):
+                    WHERE loc.ctid=ANY(CAST(:tids AS tid[])) AND {cold_page_is_visible("page")}
+                """), {"tids": tids}).all()
+                if len(rows) != len(tids) or _locator_digest([tuple(row) for row in rows]) != digest:
                     raise RuntimeError("canonical_handoff_cold_source_changed")
         before = sys.getsizeof(self.fresh_sources)
         self.fresh_sources.add(manifest_id)

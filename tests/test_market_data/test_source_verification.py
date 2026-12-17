@@ -51,3 +51,24 @@ def test_interrupted_sources_resume_with_current_claims_and_current_bytes(tmp_pa
     path.write_bytes(b"x" * source.byte_count)
     with pytest.raises(RuntimeError, match="checksum_mismatch"):
         run("v13")
+
+
+def test_progress_is_scoped_to_seal_version_and_exact_durable_binding(tmp_path):
+    from portal.backend.service.storage.repos.source_verification import discard_retired_progress
+    day = BASE.date()
+    partition = {"sealed_at": BASE, "expected_rows": 5}
+    proof = SourceVerification(tmp_path, day, "v12", lambda: None)
+    assert proof.resume_at(partition, 3) == 0
+    proof.advance(1)
+    assert proof.resume_at(partition, 3) == 1
+    assert proof.resume_at(dict(partition, expected_rows=6), 3) == 0
+    assert SourceVerification(tmp_path, day, "v13", lambda: None).resume_at(partition, 3) == 0
+    root = {"manifest_hash": "a", "catalog_hash": "b", "verification_hash": "c"}
+    proof.begin_page(root, {"generation": 1})
+    original = proof._binding
+    proof.begin_page(root, {"generation": 2})
+    assert proof._binding != original
+    proof.begin_page(dict(root, catalog_hash="d"), {"generation": 1})
+    assert proof._binding != original
+    discard_retired_progress(tmp_path, day)
+    assert not proof.directory.exists()

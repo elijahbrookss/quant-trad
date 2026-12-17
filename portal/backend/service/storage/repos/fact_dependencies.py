@@ -625,7 +625,10 @@ def verify_canonical_source_placements(session, dependencies, *, objects=None, c
                 if not _cold_enabled(session):
                     raise RuntimeError("canonical_source_dependency_missing")
                 cold_catalog = canonical_fact_storage_repository.cold_history(session)
-            claims = cold_catalog.placement_claims(session, sorted(absent), require_all=False)
+            if source_verification is None:
+                claims = cold_catalog.placement_claims(session, sorted(absent), require_all=False)
+            else:
+                claims, tids = source_verification.claims(session, sorted(absent))
             if claims.keys() != absent:
                 raise RuntimeError("canonical_source_dependency_missing")
             locations = {}
@@ -640,7 +643,9 @@ def verify_canonical_source_placements(session, dependencies, *, objects=None, c
                     locations[identity] = location
                 placements.append({
                     "id": identity, "tier": "canonical_cold", "ordinal": location.ordinal,
-                    "manifest_id": manifest.manifest_id, "manifest_hash": manifest.manifest_hash,
+                    "manifest_id": manifest.manifest_id,
+                    "manifest_hash": (source_verification.manifest_hash(manifest)
+                                      if source_verification is not None else manifest.manifest_hash),
                 })
             if locations:
                 # The retirement proof must bypass any disposable SSD read cache.
@@ -656,7 +661,7 @@ def verify_canonical_source_placements(session, dependencies, *, objects=None, c
                         if row["row_hash"] != expected[identity]:
                             raise RuntimeError(f"canonical_source_dependency_hash_mismatch: fact_version_id={identity}")
             if handoff is not None:
-                handoff.capture_canonical_cold_sources(manifest_id, claims)
+                handoff.capture_canonical_cold_sources(manifest_id, claims, tids, source_verification.manifest_hash)
         cold = [item["id"] for item in headers if not item["hot_present"]]
         pages = defaultdict(list)
         matches = []

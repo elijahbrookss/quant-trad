@@ -118,6 +118,22 @@ def prove(grafana: str, loki: str) -> None:
     loaded = request(grafana + "/api/v1/provisioning/alert-rules", auth=True)
     rules = {rule["uid"]: rule for rule in loaded}
     assert set(rules) == set(RULES) | CLOSEOUT_RULES | {"qt-host-clock-unhealthy"}, rules.keys()
+    recovery = rules["qt-recovery-headroom"]
+    assert recovery["noDataState"] == recovery["execErrState"] == "Alerting"
+    when = int(time.time()) - 8400
+    margins = (64 * 1024**3, 64 * 1024**3 - 1, -1, 80 * 1024**3)
+    samples = [[str((when + 60 * i) * 1_000_000_000),
+                "INFO storage_recovery_headroom | " + json.dumps({"minimum_margin_bytes": margin})]
+               for i, margin in enumerate(margins)]
+    request(loki + "/loki/api/v1/push", {"streams": [{
+        "stream": {"compose_service": "storage-maintenance"}, "values": samples,
+    }]})
+    for i, margin in enumerate(margins):
+        observed = evaluate(grafana, recovery, when + 60 * i + 1)
+        assert values(observed, "A") == {"unlabelled": margin}, observed
+        assert values(observed, "C") == {"unlabelled": float(margin < 64 * 1024**3)}, observed
+    assert values(evaluate(grafana, recovery, when + 7800, expression=False), "A") == {}
+    print("recovery_headroom_proved warning blocked restored missing", flush=True)
     for uid in RULES[3:]:
         assert rules[uid]["noDataState"] == "Alerting"
         assert rules[uid]["execErrState"] == "Alerting"
