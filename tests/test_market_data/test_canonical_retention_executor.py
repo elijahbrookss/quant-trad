@@ -157,6 +157,26 @@ def test_selected_action_refuses_changed_or_ineligible_selection_before_mutation
         )
 
 
+def test_scheduled_verification_passes_current_page_scope_to_resume(tmp_path, monkeypatch):
+    item = {**_item("verify_partition"), "page_count": 2042}
+    executor, _ = _executor([_plan([item])])
+    executor.repository.database = object()
+    monkeypatch.setattr(executor, "_require_archive", lambda **_: None)
+    observed = []
+
+    class Archive(SimpleNamespace):
+        def verify_partition(self, day, **kwargs):
+            observed.append((day, kwargs["expected_page_count"], kwargs["limits"].max_pages))
+            return {"status": "partition_verified"}
+
+    monkeypatch.setattr(module, "PostgresCanonicalFactArchiveRepository", lambda **kwargs: Archive(**kwargs))
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_steps_per_run=1,
+                                         max_verification_pages=5000)
+    result = executor.run(policy=policy, storage_root=tmp_path, execute=True)
+    assert observed == [(DAY, 2042, 5000)]
+    assert result["outcomes"][0]["status"] == "partition_verified"
+
+
 def test_selected_verification_uses_one_exact_page_scope_without_updating_policy(tmp_path, monkeypatch):
     verify = {**_item("verify_partition"), "page_count": 1043}
     executor, _ = _executor([_plan([verify])])
