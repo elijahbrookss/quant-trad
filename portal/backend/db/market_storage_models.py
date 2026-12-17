@@ -436,6 +436,15 @@ class MarketFactBookPrefixDependencyRecord(Base):
     object_sha256 = Column(String(64), nullable=False)
 
 
+class MarketFactArchiveCatalogCheckRecord(Base):
+    """One disposable marker per touched manifest. NULL requires a fresh check."""
+
+    __tablename__ = "fact_archive_catalog_checks"
+    __table_args__ = {"schema": "market"}
+    manifest_id = Column(Text, primary_key=True)
+    binding = Column(String(64), nullable=True)
+
+
 class MarketFactArchiveVerificationRecord(Base):
     """Resumable full-page verification bound to immutable archive catalogs.
 

@@ -457,6 +457,10 @@ class PostgresCanonicalFactReclamationRepository:
                     VALUES (:storage_day,:manifest_set_hash,:row_count,:header_size,:protected_dataset_ranges)
                 """), {**current, "header_size": header_size})
                 size += header_size
+            session.execute(text("""
+                DELETE FROM market.fact_archive_catalog_checks WHERE manifest_id IN
+                    (SELECT id FROM market.fact_archive_manifests WHERE storage_day=:day)
+            """), {"day": day})
             self._assert_archive_admission(objects)
             check_budget()
             updated = session.execute(text("""

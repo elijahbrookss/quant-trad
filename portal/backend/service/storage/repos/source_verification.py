@@ -39,7 +39,7 @@ def discard_retired_progress(directory, day):
         if path.resolve() != path.absolute() or not path.is_dir():
             return
         for item in path.iterdir():
-            if (re.fullmatch(r"cursor|(?:locations-)?[0-9a-f]{64}", item.name)
+            if (re.fullmatch(r"cursor|(?:locations-|catalog-)?[0-9a-f]{64}", item.name)
                     and stat.S_ISREG(item.lstat().st_mode)):
                 item.unlink()
         path.rmdir()
