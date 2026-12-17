@@ -1520,7 +1520,11 @@ a non-null marker or copy markers from a different database.
 
 Before retirement, the worker commits one hidden cold page per transaction.
 SQL writes for its locators and material references are limited to four rows
-per statement. A failed batch rolls back the page. Already committed pages
+per statement. A PostgreSQL statement timeout can retry the current group
+of 64 observations twice at one row per statement using a savepoint. Other
+errors, cancellation, exhausted time or repeated failure roll back the page.
+A progressing hidden day gets a fresh plan on the next normal worker tick.
+Failure and pressure cooldowns still apply. Already committed pages
 are skipped on retry and stay hidden until the whole day is retired. When
 activating a prepared manifest, the worker copies its dependency holds in
 ordered groups of 128 within the single publication transaction. These

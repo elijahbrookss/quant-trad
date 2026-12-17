@@ -79,7 +79,21 @@ def test_series_catalog_preserves_exact_counts_and_bounds_after_daily_retirement
                               {"day": day}) == 0
         assert session.scalar(text("SELECT count(*) FROM market.cold_fact_locators")) == 0
     assert storage.repo.list_series() == before
-    assert reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True)["status"] == "cold_page_admitted"
+    writes.clear()
+
+    def delay_one(_conn, _cursor, statement, params, *_):
+        if statement.startswith("INSERT INTO market.cold_fact_locators "):
+            writes.append(statement)
+            if len(writes) == 2:
+                return "SELECT pg_sleep(1.5)", {}
+        return statement, params
+
+    event.listen(storage.database._engine, "before_cursor_execute", delay_one, retval=True)
+    try:
+        assert reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True)["status"] == "cold_page_admitted"
+    finally:
+        event.remove(storage.database._engine, "before_cursor_execute", delay_one)
+    assert len(writes) == 2 + archive.inspect_partition(day)["expected_rows"]
     assert storage.repo.list_series() == before
     assert reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True)["status"] == "partition_reclaimed"
     assert storage.repo.list_series() == before
