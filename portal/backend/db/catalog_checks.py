@@ -34,12 +34,23 @@ END;
 
 
 def install(conn):
-    """Only called by clean bootstrap or the explicit operator migration."""
+    """Clean bootstrap or explicit cutover. Header swaps retain the catalogs."""
+    if conn.scalar(text("""
+        SELECT EXISTS (
+            SELECT FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+            WHERE c.relnamespace='market'::regnamespace AND c.relname=ANY(:names)
+              AND t.tgname IN ('qt_invalidate_insert','qt_invalidate_update','qt_invalidate_delete')
+        )
+    """), {"names": list(TABLES)}):
+        # Do not silently repair a partial installation or change its stamp.
+        guard(conn)
+        return
+    # Rebuilding all four tables drops their triggers but leaves functions.
     for prepared in (False, True):
         for event, (_, old, new) in _EVENTS.items():
             name = f"qt_invalidate_{'prepared' if prepared else 'page'}_{event}"
             conn.execute(text(
-                f"CREATE FUNCTION market.{name}() RETURNS trigger LANGUAGE plpgsql "
+                f"CREATE OR REPLACE FUNCTION market.{name}() RETURNS trigger LANGUAGE plpgsql "
                 "SET search_path=pg_catalog,pg_temp AS $qt$" + _body(prepared, event) + "$qt$"
             ))
             references = ("OLD TABLE AS removed " if old else "") + ("NEW TABLE AS added " if new else "")
