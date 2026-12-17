@@ -11,6 +11,7 @@ from pathlib import Path
 from sqlalchemy import and_, insert, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.engine import Connection
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from core.market_storage_lifecycle import COLD_OPTIONAL_SSD_MAX_USED_PERCENT
@@ -234,17 +235,15 @@ class PostgresColdHistory:
                     "last_active_accepted_at": last,
                     "last_active_observation_at": observation,
                 })
-            size = _STAGED_BATCH_SIZE if staged_storage_day is not None else _BATCH_SIZE
+            staged = staged_storage_day is not None
 
-            def write(table, values):
+            def write(table, values, size):
                 for start in range(0, len(values), size):
                     if check_budget is not None:
                         check_budget()
                     session.execute(insert(table), values[start:start + size])
 
-            write(_page_series, catalog_rows)
-            for offset in range(0, len(rows), size):
-                batch = rows[offset:offset + size]
+            def publish_group(offset, batch, size):
                 write(_locators, [
                     {
                         "id": row["id"], "page_id": manifest.manifest_id,
@@ -255,14 +254,35 @@ class PostgresColdHistory:
                         "market_commit_seq": row["market_commit_seq"],
                     }
                     for ordinal, row in enumerate(batch, start=offset)
-                ])
+                ], size)
                 material, specs = _material_records(batch)
-                write(_materials, material)
-                if specs:
-                    write(_normalization_specs, specs)
-                book_sessions = _book_session_records(batch)
-                if book_sessions:
-                    write(_book_sessions, book_sessions)
+                write(_materials, material, size)
+                write(_normalization_specs, specs, size)
+                write(_book_sessions, _book_session_records(batch), size)
+
+            write(_page_series, catalog_rows, _STAGED_BATCH_SIZE if staged else _BATCH_SIZE)
+            group = 64 if staged else _BATCH_SIZE
+            for offset in range(0, len(rows), group):
+                batch = rows[offset:offset + group]
+                if not staged:
+                    publish_group(offset, batch, _BATCH_SIZE)
+                    continue
+                # A cold index miss may cancel one short INSERT. Roll back
+                # the group, not the page. No group is independently visible.
+                # Only server statement timeouts qualify, never user cancels.
+                for attempt, size in enumerate((_STAGED_BATCH_SIZE, 1, 1)):
+                    try:
+                        with session.begin_nested():
+                            publish_group(offset, batch, size)
+                        break
+                    except DBAPIError as exc:
+                        primary = getattr(getattr(exc.orig, "diag", None), "message_primary", None)
+                        if (attempt == 2 or exc.connection_invalidated
+                                or getattr(exc.orig, "pgcode", None) != "57014"
+                                or primary != "canceling statement due to statement timeout"):
+                            raise
+                        if check_budget is not None:
+                            check_budget()
 
     def candidate_pages(self, session, *, series_id, start, end, as_of_commit_seq=None):
         query = select(_pages).join(_page_series, _page_series.c.page_id == _pages.c.id).where(

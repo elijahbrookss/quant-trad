@@ -691,17 +691,19 @@ class CanonicalFactRetentionExecutor:
         retry_attempted = False
         retry_followthrough = False
         budget_followthrough = {}
+        staged_day = None
         if not explicit_cursor and self._retry_states:
             due = [state for state in self._retry_states.values()
                    if state.next_eligible_at <= started]
             if due:
-                # Service the retry that has waited longest past its cooldown.
+                # Finish the one progressing hidden day that blocks all
+                # retirement. For failures service the longest cooled retry.
                 # Sorting only by storage day lets an older failing partition
                 # win every bounded run while later due failures never retry.
                 # The existing cooldown, fresh-plan admission and one selected
                 # retry per run remain unchanged; storage day breaks ties.
                 retry_day = min(due, key=lambda item: (
-                    item.next_eligible_at, item.storage_day,
+                    item.reason != "cold_page_admitted", item.next_eligible_at, item.storage_day,
                 )).storage_day
                 cursor = retry_day - timedelta(days=1)
             elif cursor is None:
@@ -880,6 +882,8 @@ class CanonicalFactRetentionExecutor:
                 observe(stage="step_finished", completed_steps=len(outcomes),
                         storage_day=day.isoformat(), action=item["action"],
                         status=result.get("status"))
+                if result["status"] == "cold_page_admitted":
+                    staged_day = day
                 if result["status"] in {"partition_reclaimed", "already_reclaimed"}:
                     cursor = day
                     self._clear_retry(day)
@@ -1000,6 +1004,13 @@ class CanonicalFactRetentionExecutor:
                 # Durable state still owns the actual resume point. This hint
                 # lets fresh discovery advance while unfinished work cools.
                 cursor = max(cursor, max(queued)) if cursor is not None else max(queued)
+            # A successfully staged hidden page is durable progress, not
+            # a failed attempt. Replan it on the next regular worker tick.
+            state = self._retry_states.get(staged_day)
+            if state is not None and state.reason in {"partition_followthrough", "time_budget"}:
+                state.reason = "cold_page_admitted"
+                state.next_eligible_at = monotonic()
+                logger.info("canonical_retention_staging_continue | storage_day=%s", staged_day)
         self._cursor = cursor
         failures = sum(item["status"] == "failed" for item in outcomes)
         prerequisite_commits = sum(item.get("prerequisite_commit_count", 0) for item in outcomes)

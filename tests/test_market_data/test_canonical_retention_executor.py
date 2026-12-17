@@ -1493,3 +1493,21 @@ def test_due_younger_cold_retirement_retry_resumes_oldest_verification(
             assert retries[younger_day.isoformat()]["attempt_count"] == 1
         clock[0] += 1000.0
     assert header_days == []
+
+
+def test_only_progressing_hidden_page_resumes_on_next_normal_tick(tmp_path, monkeypatch):
+    executor, calls = _executor([_plan([_item("reclaim_partition")])])
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_steps_per_run=1)
+    monkeypatch.setattr(module, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(executor, "_execute_step", lambda **_: {"status": "cold_page_admitted"})
+    first = executor.run(policy=policy, storage_root=tmp_path, execute=True)
+    assert first["retry_schedule"][0]["next_eligible_in_seconds"] == 0
+
+    def fail(**kwargs):
+        raise RuntimeError("cold integrity failure")
+
+    monkeypatch.setattr(executor, "_execute_step", fail)
+    second = executor.run(policy=policy, storage_root=tmp_path, execute=True)
+    assert calls[-1]["after_storage_day"] == DAY - timedelta(days=1)
+    assert second["failure_count"] == 1
+    assert second["retry_schedule"][0]["next_eligible_in_seconds"] == policy.max_run_seconds
