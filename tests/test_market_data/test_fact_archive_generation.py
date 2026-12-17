@@ -356,9 +356,14 @@ def test_generation_migration_from_legacy_layout_is_idempotent_and_sets_reader_f
             "name": "market." + name,
         }).scalar_one_or_none() is None for name in FACT_ARCHIVE_GENERATION_TABLES)
 
+    from portal.backend.db import catalog_checks
     first = migrate(storage.database)
+    with storage.database.session() as session:
+        stamp = catalog_checks.guard(session)
     second = migrate(storage.database)
     assert first == second
+    with storage.database.session() as session:
+        assert catalog_checks.guard(session) == stamp
     assert first["historical_rows_rewritten"] is False
     placements = first["catalog_tablespaces"]
     assert placements["fact_archive_prepared_material_aliases"]

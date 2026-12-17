@@ -33,20 +33,23 @@ END;
 """
 
 
-def install(conn):
+def install(conn, *, new_prepared=False):
     """Clean bootstrap or explicit cutover. Header swaps retain the catalogs."""
-    if conn.scalar(text("""
+    retained = conn.scalar(text("""
         SELECT EXISTS (
             SELECT FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
             WHERE c.relnamespace='market'::regnamespace AND c.relname=ANY(:names)
               AND t.tgname IN ('qt_invalidate_insert','qt_invalidate_update','qt_invalidate_delete')
         )
-    """), {"names": list(TABLES)}):
+    """), {"names": list(TABLES)})
+    if retained and not new_prepared:
         # Do not silently repair a partial installation or change its stamp.
         guard(conn)
         return
     # Rebuilding all four tables drops their triggers but leaves functions.
-    for prepared in (False, True):
+    # A full generation bootstrap can recreate just the two prepared
+    # catalogs. Existing direct-page guards must still pass the final check.
+    for prepared in ((True,) if retained else (False, True)):
         for event, (_, old, new) in _EVENTS.items():
             name = f"qt_invalidate_{'prepared' if prepared else 'page'}_{event}"
             conn.execute(text(
