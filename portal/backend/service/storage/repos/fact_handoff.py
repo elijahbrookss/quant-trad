@@ -844,12 +844,16 @@ class FactHandoffProof:
             for packed, digest in sources:
                 check_budget()
                 tids = [f"({block},{slot})" for block, slot in struct.iter_unpack(">IH", packed)]
-                rows = session.execute(text(f"""
+                statement = text(f"""
                     SELECT loc.id,page.id,page.manifest_hash,loc.ordinal,encode(loc.row_hash,'hex')
                     FROM market.cold_fact_locators AS loc
                     JOIN market.cold_fact_pages AS page ON page.id=loc.page_id
                     WHERE loc.ctid=ANY(CAST(:tids AS tid[])) AND {cold_page_is_visible("page")}
-                """), {"tids": tids}).all()
+                """)
+                rows = []
+                for offset in range(0, len(tids), 8):
+                    check_budget()
+                    rows.extend(session.execute(statement, {"tids": tids[offset:offset+8]}).all())
                 if len(rows) != len(tids) or _locator_digest([tuple(row) for row in rows]) != digest:
                     raise RuntimeError("canonical_handoff_cold_source_changed")
         before = sys.getsizeof(self.fresh_sources)

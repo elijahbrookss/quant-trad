@@ -1537,6 +1537,11 @@ The second pass repeats these reads in the transaction holding the final
 locks. Missing pages, changed totals or differing page sequences refuse the
 drop. Each statement and the entire run keep their existing time limits.
 
+Source locator lookups read at most eight physical hints or four fallback
+keys per statement. The full identity set, page bindings, current visibility
+and row hashes are still checked as one scope. The exclusive transaction
+compares the complete digest again after all groups have returned.
+
 The recovery worker emits `storage_recovery_headroom` before the capacity
 guard. The smaller margin includes the saved floors, reservations and operating
 allowances on both devices and the next copy allocation on the HDD.
