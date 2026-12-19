@@ -167,9 +167,8 @@ class SourceVerification:
         if saved and sha256(binding + saved[32:]).digest() == saved[:32]:
             hints = [f"({block},{slot})" for block, slot in struct.iter_unpack(">IH", saved[32:])]
 
-        def fetch(where, values):
-            self.check_budget()
-            return session.execute(text(f"""
+        def fetch(where, values, size):
+            statement = text(f"""
                 SELECT loc.ctid::text AS tid, loc.id AS requested_id, loc.ordinal, loc.row_hash,
                        page.id, page.manifest_hash, page.object_key, page.object_sha256,
                        page.row_count, page.byte_count, page.first_commit_seq, page.last_commit_seq,
@@ -177,11 +176,20 @@ class SourceVerification:
                 FROM market.cold_fact_locators loc
                 JOIN market.cold_fact_pages page ON loc.page_id=page.id
                 WHERE {where} AND {cold_page_is_visible("page")}
-            """), {"values": values}).mappings().all()
+            """)
+            # One current read per small group of random HDD lookups. Keep
+            # the original complete ID check and the same checkpoint binding.
+            result = []
+            for offset in range(0, len(values), size):
+                self.check_budget()
+                result.extend(session.execute(
+                    statement, {"values": values[offset:offset + size]},
+                ).mappings().all())
+            return result
 
-        rows = fetch("loc.ctid=ANY(CAST(:values AS tid[]))", hints) if hints else []
+        rows = fetch("loc.ctid=ANY(CAST(:values AS tid[]))", hints, 8) if hints else []
         if sorted(r["requested_id"] for r in rows) != ids:
-            rows = fetch("loc.id=ANY(:values)", ids)
+            rows = fetch("loc.id=ANY(:values)", ids, 4)
             if sorted(r["requested_id"] for r in rows) != ids:
                 raise RuntimeError("canonical_source_dependency_missing")
             packed = b"".join(struct.pack(">IH", *_tid_key(r["tid"])) for r in rows)
