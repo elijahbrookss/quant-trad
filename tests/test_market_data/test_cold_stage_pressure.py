@@ -64,3 +64,40 @@ def test_stage_refuses_tight_actual_runway_or_misdirected_wal(stage):
     state.role_target = "history"
     with pytest.raises(RuntimeError, match="wal_or_temporary_storage_not_on_recent_ssd"):
         admit()
+
+
+def test_retirement_checks_every_endpoint_and_count_across_batches():
+    from portal.backend.service.storage.repos.cold_retirement import (
+        verify_cold_day_locators, verify_staged_locator_counts,
+    )
+    pages = [dict(id=str(i), page_ordinal=i, row_count=2, matched=str(i),
+                  last_present=True, overflow=False) for i in range(9)]
+    seen = []
+
+    def execute(statement, params):
+        if "start" not in params:
+            return SimpleNamespace(one=lambda: (9, 9))
+        start, stop = params["start"], params["stop"]
+        seen.append((start, stop))
+        return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: pages[start:stop]))
+
+    counts = {str(i): True for i in range(9)}
+    session = SimpleNamespace(execute=execute, scalar=lambda statement, params: counts.get(params["id"]))
+
+    def endpoints():
+        return verify_cold_day_locators(session, "2026-11-06", 18, check_budget=lambda: None)
+
+    ids = endpoints()
+    assert seen == [(0, 4), (4, 8), (8, 9)] and ids == tuple(counts)
+    verify_staged_locator_counts(session, ids, check_budget=lambda: None)
+    for bad in ({"matched": None}, {"overflow": True}, {"last_present": False},
+                {"page_ordinal": 7}, {"row_count": 3}):
+        original = pages[-1]
+        pages[-1] = {**original, **bad}
+        with pytest.raises(RuntimeError, match="incomplete_coverage"):
+            endpoints()
+        pages[-1] = original
+    for bad in (False, None):
+        counts["8"] = bad
+        with pytest.raises(RuntimeError, match="locator_count_changed"):
+            verify_staged_locator_counts(session, ids, check_budget=lambda: None)

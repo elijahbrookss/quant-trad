@@ -1530,6 +1530,13 @@ activating a prepared manifest, the worker copies its dependency holds in
 ordered groups of 128 within the single publication transaction. These
 limits do not change the statement, run, WAL or free-space budgets.
 
+Retirement checks exact locator counts one page at a time before handoff.
+Both passes verify the descriptor bindings, complete contiguous page
+ordinals, terminal locator and absence of overflow in groups of four pages.
+The second pass repeats these reads in the transaction holding the final
+locks. Missing pages, changed totals or differing page sequences refuse the
+drop. Each statement and the entire run keep their existing time limits.
+
 The recovery worker emits `storage_recovery_headroom` before the capacity
 guard. The smaller margin includes the saved floors, reservations and operating
 allowances on both devices and the next copy allocation on the HDD.

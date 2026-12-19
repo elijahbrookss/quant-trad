@@ -60,48 +60,58 @@ def stage_retirement_pages(session, archive, day, *, admission=None):
 
 def verify_cold_day_locators(session, day, expected_rows, *, check_budget):
     """Match published pages and bound ordinal endpoints using indexed lookups."""
-    rows = session.execute(text("""
-        SELECT old.id,old.row_count,cold.id AS matched,
-               EXISTS (
-                   SELECT FROM market.cold_fact_locators loc
-                   WHERE loc.page_id=cold.id AND loc.ordinal=cold.row_count-1
-               ) AS last_present,
-               EXISTS (
-                   SELECT FROM market.cold_fact_locators loc
-                   WHERE loc.page_id=cold.id AND loc.ordinal>=cold.row_count
-               ) AS overflow
-        FROM market.fact_archive_manifests old
-        LEFT JOIN market.cold_fact_pages cold
-          ON (cold.id,cold.object_key,cold.object_sha256,cold.manifest_hash,cold.row_count,cold.staged_storage_day)
-           = (old.id,old.object_key,old.object_sha256,old.manifest_hash,old.row_count,old.storage_day)
-        WHERE old.storage_day=:day ORDER BY old.page_ordinal
-    """), {"day": day}).mappings().all()
-    staged_count = session.scalar(text(
-        "SELECT count(*) FROM market.cold_fact_pages WHERE staged_storage_day=:day"
-    ), {"day": day})
-    if len(rows) != staged_count or sum(row["row_count"] for row in rows) != expected_rows:
+    # The page and ordinal indexes are on rotational media. Bound random
+    # seeks even in the final locked transaction. No saved count or endpoint
+    # substitutes for this fresh pass.
+    expected_pages, staged_count = session.execute(text("""
+        SELECT (SELECT count(*) FROM market.fact_archive_manifests WHERE storage_day=:day),
+               (SELECT count(*) FROM market.cold_fact_pages WHERE staged_storage_day=:day)
+    """), {"day": day}).one()
+    if expected_pages != staged_count:
         raise RuntimeError(f"cold_fact_retirement_incomplete_coverage: storage_day={day}")
-    # Check each count via that page's (page_id,ordinal) index before the
-    # time-limited exclusive handoff. Recheck the compact proof under the locks.
-    for row in rows:
+    pages = []
+    total = 0
+    for start in range(0, expected_pages, 4):
         check_budget()
-        if row["matched"] is None or not row["last_present"] or row["overflow"]:
-            raise RuntimeError(f"cold_fact_retirement_incomplete_coverage: storage_day={day}")
-    return tuple(row["id"] for row in rows)
+        rows = session.execute(text("""
+            SELECT old.id,old.page_ordinal,old.row_count,cold.id AS matched,
+                   EXISTS (
+                       SELECT FROM market.cold_fact_locators loc
+                       WHERE loc.page_id=cold.id AND loc.ordinal=cold.row_count-1
+                   ) AS last_present,
+                   EXISTS (
+                       SELECT FROM market.cold_fact_locators loc
+                       WHERE loc.page_id=cold.id AND loc.ordinal>=cold.row_count
+                   ) AS overflow
+            FROM market.fact_archive_manifests old
+            LEFT JOIN market.cold_fact_pages cold
+              ON (cold.id,cold.object_key,cold.object_sha256,cold.manifest_hash,cold.row_count,cold.staged_storage_day)
+               = (old.id,old.object_key,old.object_sha256,old.manifest_hash,old.row_count,old.storage_day)
+            WHERE old.storage_day=:day AND old.page_ordinal>=:start AND old.page_ordinal<:stop
+            ORDER BY old.page_ordinal
+        """), {"day": day, "start": start, "stop": min(start + 4, expected_pages)}).mappings().all()
+        for row in rows:
+            check_budget()
+            if (row["page_ordinal"] != len(pages) or row["matched"] is None
+                    or not row["last_present"] or row["overflow"]):
+                raise RuntimeError(f"cold_fact_retirement_incomplete_coverage: storage_day={day}")
+            pages.append(row["id"])
+            total += row["row_count"]
+    if len(pages) != expected_pages or total != expected_rows:
+        raise RuntimeError(f"cold_fact_retirement_incomplete_coverage: storage_day={day}")
+    return tuple(pages)
 
 
 def verify_staged_locator_counts(session, pages, *, check_budget):
-    for offset in range(0, len(pages), 16):
+    for page_id in pages:
         check_budget()
-        mismatch = session.scalar(text("""
-            SELECT page.id FROM market.cold_fact_pages AS page
-            CROSS JOIN LATERAL (
-                SELECT count(*) AS rows FROM market.cold_fact_locators loc WHERE loc.page_id=page.id
-            ) AS coverage
-            WHERE page.id=ANY(:ids) AND coverage.rows<>page.row_count LIMIT 1
-        """), {"ids": list(pages[offset:offset + 16])})
-        if mismatch is not None:
-            raise RuntimeError(f"cold_fact_retirement_locator_count_changed: manifest_id={mismatch}")
+        matched = session.scalar(text("""
+            SELECT page.row_count = (
+                SELECT count(*) FROM market.cold_fact_locators loc WHERE loc.page_id=page.id
+            ) FROM market.cold_fact_pages page WHERE page.id=:id
+        """), {"id": page_id})
+        if matched is not True:
+            raise RuntimeError(f"cold_fact_retirement_locator_count_changed: manifest_id={page_id}")
 
 
 def _remove_registry_rows(executor, table, *, day):
