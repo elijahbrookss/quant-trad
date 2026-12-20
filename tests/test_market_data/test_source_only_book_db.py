@@ -188,3 +188,59 @@ def test_managed_pre_checkpoint_redelivery_invalidates_without_extra_identity(st
     result = f.service.replay_book_session(definition_id=f.claim.definition_id,
                                            session_id=f.claim.session_id, storage_root=tmp_path)
     assert result["transport_invalidation_count"] == 1
+
+
+def test_interrupt_closes_only_drained_committed_tail(storage, managed, tmp_path):
+    f = managed
+    _capture(f, tmp_path, [SNAPSHOT, UPDATE])
+    scope = dict(definition_id=f.claim.definition_id, session_id=f.claim.session_id, storage_root=tmp_path)
+    before, = f.service.certified_book_spans(**scope)
+    assert before.interruption is None
+    f.repo.release(f.claim)
+
+    def interrupt():
+        return f.runtime._close_interrupted_book(
+            definition_id=f.claim.definition_id, owner_id="resume",
+            spool_root=tmp_path / "spool", object_store=f.store,
+        )
+
+    assert interrupt() == f.claim.session_id
+    assert interrupt() == f.claim.session_id
+    after, = f.service.certified_book_spans(**scope)
+    assert before.source_hash == after.source_hash
+    assert before.known_at == after.known_at < after.interrupted_at
+    assert after.interruption.known_at == after.interrupted_at
+    assert after.interruption.status.value == "closed_invalidated"
+    assert after.interruption_hash
+    result = f.service.replay_book_session(**scope, execution_instrument_id="storage-fixture")
+    assert result["transport_invalidation_count"] == 1
+    assert result["final_state_hash"] is None
+    with storage.database.session() as session:
+        assert session.scalar(text("""
+            SELECT count(*) FROM market.stream_session_events WHERE event_type='book_session_interrupted'
+        """)) == 1
+        assert session.scalar(text("SELECT count(*) FROM market.book_validity_interval_versions")) == 2
+        assert session.scalar(text("SELECT count(*) FROM market.book_quality_event_links")) == 1
+    with pytest.raises(market_structure.MarketStructureOwnershipError, match="already_interrupted"):
+        f.repo.claim_stream(definition_id=f.claim.definition_id, owner_id="resume", lease_seconds=30,
+                            bounded=True, resume_session_id=f.claim.session_id)
+    with pytest.raises(market_structure.MarketStructureOwnershipError, match="ownership_lost"):
+        f.repo.next_session_event_ordinal(f.claim)
+    successor = f.repo.claim_stream(
+        definition_id=f.claim.definition_id, owner_id="resume", lease_seconds=30,
+        bounded=True, segment_source_only=True, predecessor=f.claim.session_id,
+    )
+    assert successor.segmented_book and successor.session_id != f.claim.session_id
+
+
+def test_interrupt_rejects_unacknowledged_spool(storage, managed, tmp_path):
+    f = managed
+    _capture(f, tmp_path, [SNAPSHOT])
+    _segment(f, claim=f.claim, root=tmp_path / "spool", segment_ordinal=1, entries=[UPDATE])
+    f.repo.release(f.claim)
+    with pytest.raises(RuntimeError, match="pending_spool"):
+        f.runtime._close_interrupted_book(
+            definition_id=f.claim.definition_id, owner_id="resume", spool_root=tmp_path / "spool",
+            object_store=f.store,
+        )
+    assert f.repo.book_interruption(session_id=f.claim.session_id) is None

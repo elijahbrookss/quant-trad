@@ -587,6 +587,7 @@ class ContinuousStreamRuntime:
         storage_root: Path = DEFAULT_STORAGE_ROOT,
         projection: Optional[ContinuousProjectionAdapter] = None,
         transport: Optional[ContinuousTransportAdapter] = None,
+        segment_source_only: bool = False,
     ) -> dict[str, Any]:
         """Collect until the supervisor requests stop or a fatal invariant fails."""
 
@@ -620,6 +621,8 @@ class ContinuousStreamRuntime:
                 f"channels={definition_channels}"
             )
         primary = active_projection.primary_channel
+        if segment_source_only and primary != "level2":
+            raise ValueError("managed_book_requires_level2_projection")
         policy_payload = dict(definition.get("config") or {}).get("runtime_policy")
         policy = ContinuousStreamPolicy.from_mapping(
             policy_payload if isinstance(policy_payload, Mapping) else None
@@ -645,11 +648,19 @@ class ContinuousStreamRuntime:
             root=spool_root,
             definition_id=definition_id,
         )
+        binding = {}
+        if segment_source_only:
+            predecessor = await asyncio.to_thread(
+                self._close_interrupted_book, definition_id=definition_id, owner_id=owner_id,
+                spool_root=spool_root, object_store=object_store,
+            )
+            binding = {"segment_source_only": True, "predecessor": predecessor}
         claim = self.repository.claim_stream(
             definition_id=definition_id,
             owner_id=owner_id,
             lease_seconds=policy.lease_seconds,
             bounded=bounded_validation,
+            **binding,
         )
         event_writer = _SessionEventWriter(self.repository, claim)
         queue: asyncio.Queue[_SegmentCheckpoint | None] = asyncio.Queue(
@@ -1271,6 +1282,43 @@ class ContinuousStreamRuntime:
             finally:
                 with contextlib.suppress(Exception):
                     self.repository.release(claim)
+
+    def _close_interrupted_book(self, *, definition_id, owner_id, spool_root, object_store):
+        """Fence a successor after spool recovery even if a crash left no unacknowledged tail."""
+        from .book_projection import certified_projections, interrupted_book_boundary
+
+        current = self.repository.latest_book_session(definition_id=definition_id)
+        if current is None:
+            return None
+        session_id = current["session_id"]
+        if current["terminal"] or self.repository.book_interruption(session_id=session_id):
+            return session_id
+        claim = self.repository.claim_stream(
+            definition_id=definition_id, owner_id=owner_id, resume_session_id=session_id,
+            lease_seconds=600, bounded=True,
+        )
+        try:
+            if discover_spool_segments(spool_root, definition_id=definition_id):
+                raise RuntimeError("market_book_interruption_pending_spool")
+            tail = reducer = last = None
+            if current["digest"]:
+                for segment, _, records, book, _, _ in certified_projections(
+                    self.repository, definition_id=definition_id, session_id=session_id,
+                    store=object_store,
+                ):
+                    tail, reducer, last = segment, book, records[-1]
+                if not tail or tail.digest != current["digest"]:
+                    raise RuntimeError("market_book_interruption_scope_changed")
+            at = datetime.now(UTC)
+            evidence, result = interrupted_book_boundary(reducer, tail, last, at)
+            self.repository.interrupt_book_session(
+                claim, at=at, evidence=evidence, result=result, spool_root=spool_root,
+            )
+            return session_id
+        except Exception:
+            with contextlib.suppress(Exception):
+                self.repository.release(claim)
+            raise
 
     def _restore_level2_projection(
         self,
