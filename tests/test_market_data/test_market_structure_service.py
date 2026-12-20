@@ -91,6 +91,7 @@ def test_book_replay_initializes_trade_evidence_in_its_own_scope(tmp_path, monke
         list_session_manifests=lambda **_: [{"id": "manifest", "object_key": "raw.parquet",
                                              "object_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}],
         list_session_quality_events=lambda **_: [], list_book_checkpoints=lambda **_: [],
+        book_segment_session=lambda **_: False,
         reconcile_book_replay=lambda **_: {"equal": True}, read_trades=read_trades)
     service = MarketStructureService(repository=repository)
     report = service.replay_book_session(definition_id="definition", session_id="session", storage_root=tmp_path)

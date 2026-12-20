@@ -2470,6 +2470,8 @@ class MarketStructureService:
                 max_commit_seq=high_water, source_hash=segment.digest,
                 contract_hash=_stable_hash(contract), valuation_hash=valuation.material_hash,
                 trade_series_id=contract["config"].get("trade_series_id"),
+                interruption=project.interruption, interrupted_at=project.interrupted_at,
+                interruption_hash=project.interruption_hash,
             )
 
     def _replay_segment_session(self, *, definition_id, session_id, storage_root, execution_instrument_id):
@@ -2484,12 +2486,17 @@ class MarketStructureService:
             if execution_instrument_id is not None:
                 states.extend(projection.states)
                 closures.extend(row for row in projection.validity if row.closing_position is not None)
+                if projection.interruption:
+                    closures.append(projection.interruption)
             snapshots += len(projection.snapshots)
             batches += len(projection.batches)
             checkpoints += len(projection.checkpoints)
             invalidations += sum(q.invalidating for q in projection.book_quality)
             raw_count += len(records)
             hashes.append(segment.digest)
+            if projection.interruption_hash:
+                hashes.append(projection.interruption_hash)
+                invalidations += 1
             manifests.append(segment.manifest_id)
         if not hashes:
             raise RuntimeError("market_book_segment_session_empty")
@@ -2514,7 +2521,8 @@ class MarketStructureService:
             "raw_manifest_ids": manifests, "raw_record_count": raw_count, "snapshot_count": snapshots,
             "mutation_batch_count": batches, "checkpoint_count": checkpoints,
             "checkpoint_delta_equal": True if checkpoints else None, "replay_fingerprint": fingerprint,
-            "final_state_hash": evidence["state_hash"], "transport_invalidation_count": invalidations,
+            "final_state_hash": None if projection.interrupted_at else evidence["state_hash"],
+            "transport_invalidation_count": invalidations,
             "reconciliation": {"equal": True, "certificate": "source_only"},
             "features": {"bbo_count": 0, "depth_count": 0, "persisted_equal": None},
         }

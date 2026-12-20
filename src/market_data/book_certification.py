@@ -28,6 +28,9 @@ class CertifiedBookSpan:
     contract_hash: str
     valuation_hash: str
     trade_series_id: int | None = None
+    interruption: BookValidityIntervalVersion | None = None
+    interrupted_at: datetime | None = None
+    interruption_hash: str | None = None
 
 
 def book_contract(claim) -> dict:
