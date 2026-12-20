@@ -643,6 +643,19 @@ new state file, parse a receipt into authority, or enable the new storage layout
 
 ## Prospective managed L2 sessions
 
-[ADR 0086](../decisions/0086-manage-l2-by-session-position.md) defines the
-new session boundary. Existing enrollments, spool replay and historical
-outputs retain the prior contract. Production activation is pending.
+[ADR 0086](../decisions/0086-manage-l2-by-session-position.md) leaves current
+enrollment unchanged. For the isolated clean-boundary case, stop receipt on
+the predecessor, drain its own spool, reconcile the old outputs and keep its
+lease until the terminal completion is recorded. The repository's
+`handoff_closed_book` checks that owner, terminal manifest and spool and
+records the new binding under the series fence. Release of the old writer and
+creation of its successor commit together. An open or uncertain predecessor
+requires reconciliation. No supervisor option invokes this transition.
+
+For a bound source-only session, acknowledge the spool only after the exact
+segment, operational state, decision record and completion commit. Ordinary
+ordered arrivals use bounded in-memory duplicate evidence. After commit,
+ambiguous earlier deliveries can reopen the corresponding original raw
+evidence. A restart may replay the committed prefix. Reject a changed retry
+or any attempt to reinterpret an already bound session. After the first new
+record, a rollback build must understand that format.

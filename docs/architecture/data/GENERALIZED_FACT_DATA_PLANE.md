@@ -16,6 +16,9 @@ tags:
   - replay
   - migration
 code_paths:
+  - portal/backend/service/storage/repos/book_segment_retention.py
+  - portal/backend/service/storage/repos/book_segments.py
+  - src/market_data/book_segments.py
   - src/market_data/contracts.py
   - src/market_data/canonical.py
   - src/market_data/canonical_storage.py
@@ -2352,6 +2355,25 @@ resource cancellation, scheduling and concurrency protections remain unchanged.
 
 ## Prospective managed L2 sessions
 
-[ADR 0086](../decisions/0086-manage-l2-by-session-position.md) defines the
-new session boundary. Existing enrollments, spool replay and historical
-outputs retain the prior contract. Production activation is pending.
+[ADR 0086](../decisions/0086-manage-l2-by-session-position.md) applies only to
+explicitly bound sessions. The release has no automatic enrollment. Resolve
+old opaque versions through the existing hot and cold indexes. A new
+`l2p1_` version encodes the session, connection epoch, receive ordinal and
+event ordinal. Verify its exact position in the immutable accepted subset.
+A control record inside a segment's range need not be an accepted event.
+
+The database keeps the session binding, one ordered directory row per raw
+manifest and a certificate for its exact digest and verifier. These durable
+relations require registered history placement in the cold layout, including
+TOAST and indexes. Count the encoded membership vector in capacity estimates.
+Only the dated hot body retires. The existing maintenance worker publishes
+the same bytes to the archive and verifies them against the original raw
+evidence and checkpoints. A single day receipt changes visibility for the
+generic pages and all book segments, even for a day with no generic records.
+The last transaction must still confirm coverage, current objects, authority,
+pins and placement. A failed lock or file check leaves the hot owner intact.
+The subsequent identity cleanup applies to previously registered versions.
+
+The day plan reports book counts and bytes separately from generic pages.
+It can reject an oversized minimum. Only the distinct current-object pass
+can admit the whole scope. Never infer physical space from a row count.

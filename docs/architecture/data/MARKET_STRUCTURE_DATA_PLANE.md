@@ -15,6 +15,9 @@ tags:
   - known-at
   - active
 code_paths:
+  - portal/backend/service/market/book_projection.py
+  - src/market_data/book_calculation.py
+  - src/market_data/book_certification.py
   - src/core/storage_mounts.py
   - src/market_data/stream_quality.py
   - src/data_providers/streams
@@ -1538,6 +1541,17 @@ changes its generation and requires coordinated lifecycle handling.
 
 ## Prospective managed L2 sessions
 
-[ADR 0086](../decisions/0086-manage-l2-by-session-position.md) defines the
-new session boundary. Existing enrollments, spool replay and historical
-outputs retain the prior contract. Production activation is pending.
+For a session explicitly bound under [ADR 0086](../decisions/0086-manage-l2-by-session-position.md),
+certify the book against raw evidence, exact ordering, decisions and checkpoint
+continuation. A missing optional feature is neither a source gap nor a recorded
+delivery. Existing tapes and stored versions keep their original commitments.
+
+Use the frozen dataset service's `prepare_book_calculation` for an explicit
+window, availability cutoff, commit ceiling, valuation contract and requested
+depth bands. The verified source prefix, calculation version, actual computation
+time and value hash travel with the result. The caller may keep that immutable
+output and reopen it through `read_frozen_book_calculation`. A later 15 bp
+calculation never fills an old 5, 10 or 25 bp delivery. Requests outside the
+bounded window require explicit smaller requests. Ordinary historical series
+still use the canonical reader. The execution tape and source replay APIs
+retain their existing responsibilities.
