@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
+from decimal import Context, Decimal, localcontext
 from typing import Any
 
 from core.execution_control import execution_checkpoint, consume_execution_resource
 
-from market_data.range_evidence import is_complete_range_evidence
+from market_data.book_calculation import BOOK_CALCULATION, calculate_book_window
+from market_data.market_state import MarketStateValuationContract
+from market_data.range_evidence import is_complete_range_evidence, utc
 from market_data.contracts import (
     CANDLE_FACT_TYPE,
     DATASET_IDENTITY_HASH_VERSION,
@@ -306,6 +310,77 @@ def _resolve_source_binding(
         "sources": {key: dict(sources[key] or {}) for key in selected},
         "selection_rule": "latest_known_then_commit_seq_then_source_identity.v1",
     }
+
+
+def prepare_book_calculation(
+    *,
+    market_structure,
+    definition_id: str,
+    session_id: str,
+    series_id: int,
+    start: datetime,
+    end: datetime,
+    cutoff: datetime,
+    as_of_commit_seq: int,
+    contract: MarketStateValuationContract,
+    bands_bps: tuple[int, ...],
+    calculation: str,
+    storage_root=None,
+) -> dict[str, Any]:
+    """Build provider-free research evidence for explicit retention by a consumer.
+
+    The resulting values are computed now. Only the recorded inputs have
+    historical knowledge times. Never return these as a recorded Dataset.
+    """
+    if calculation != BOOK_CALCULATION or utc(cutoff) > datetime.now(timezone.utc):
+        raise ValueError("book_calculation_invalid: unsupported calculation or future cutoff")
+    source = {"definition_id": definition_id, "session_id": session_id}
+    if storage_root is not None:
+        source["storage_root"] = storage_root
+    # Keep the historical arithmetic independent of ambient consumer precision.
+    with localcontext(Context(prec=28)):
+        values = calculate_book_window(
+            market_structure.certified_book_spans(**source),
+            definition_id=definition_id, session_id=session_id, series_id=series_id,
+            start=start, end=end, cutoff=cutoff, as_of_commit_seq=as_of_commit_seq,
+            contract=contract, bands_bps=bands_bps,
+        )
+    computed_at = _iso(datetime.now(timezone.utc))
+    encoded = json.dumps(values, default=_book_scalar, allow_nan=False, separators=(",", ":"))
+    consume_execution_resource("input_rows", len(values["samples"]))
+    if len(encoded) > 64 * 1024**2:
+        raise ValueError("book_calculation_limit: reduce selected range")
+    material = json.loads(encoded)
+    binding = {
+        "computed_at": computed_at, "provider_access": "disabled",
+        "recorded_delivery": False, "calculation_hash": semantic_hash(material),
+    }
+    return {"binding": {**binding, "calculation": material}, "binding_hash": semantic_hash(binding)}
+
+
+def _book_scalar(value):
+    if isinstance(value, Decimal) and value.is_finite():
+        return format(value, "f")
+    if isinstance(value, datetime):
+        return _iso(value)
+    raise ValueError(f"book_calculation_invalid: unexpected {type(value).__name__}")
+
+
+def read_frozen_book_calculation(
+    binding: Mapping[str, Any], *, expected_binding_hash: str
+) -> Mapping[str, Any]:
+    """Reopen retained values against an independently pinned digest, without recomputing."""
+    header = {key: value for key, value in binding.items() if key != "calculation"}
+    if (semantic_hash(header) != expected_binding_hash
+            or binding.get("recorded_delivery") is not False
+            or binding.get("provider_access") != "disabled"):
+        raise ValueError("book_calculation_invalid: frozen binding mismatch")
+    material = binding["calculation"]
+    if (material["schema_version"] != BOOK_CALCULATION
+            or semantic_hash(material) != binding["calculation_hash"]
+            or utc(binding["computed_at"]) < utc(material["scope"]["known_at_lte"])):
+        raise ValueError("book_calculation_invalid: frozen content mismatch")
+    return material
 
 
 def prepare_frozen_dataset_from_requirements(
@@ -672,6 +747,8 @@ def resolve_frozen_dataset_read_binding(
 
 
 __all__ = [
+    "prepare_book_calculation",
+    "read_frozen_book_calculation",
     "prepare_frozen_dataset_from_requirements",
     "project_frozen_dataset",
     "resolve_frozen_dataset_read_binding",
