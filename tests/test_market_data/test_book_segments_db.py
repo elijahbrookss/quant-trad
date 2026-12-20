@@ -61,3 +61,20 @@ def test_committed_position_retry_continuity_and_causal_reads(storage, tmp_path,
     assert [r.fact_version_id for r in selected()] == ids
     assert len(selected(as_of_commit_seq=seq[0])) == 1
     assert not selected(known_at_lte=BASE)
+
+
+def test_first_new_day_allows_an_existing_parent_reader(storage, tmp_path, monkeypatch):
+    f = _fixture(storage, tmp_path, monkeypatch)
+    day = storage.today
+    with storage.database.session() as reader:
+        reader.execute(text("SELECT 1 FROM ONLY market.book_segment_bodies LIMIT 1"))
+        with storage.database.session() as writer:
+            writer.execute(text("SET LOCAL lock_timeout = '500ms'"))
+            assert writer.scalar(text("SELECT to_regclass(:n)"), {"n": segments.body_relation(day)}) is None
+            def no_history(*args, **kwargs):
+                pytest.fail("a new arrival read a historical body before daily creation")
+            with monkeypatch.context() as patch:
+                patch.setattr(segments, "committed_segment", no_history)
+                assert segments.admit_segment(writer, **f.items[0])[0]
+    with storage.database.session() as session:
+        assert not segments.admit_segment(session, **f.items[0])[0]
