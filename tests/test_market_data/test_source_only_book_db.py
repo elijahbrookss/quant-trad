@@ -59,13 +59,17 @@ def _capture(f, tmp_path, entries, ordinal=0, terminal=False):
         f, claim=f.claim, root=tmp_path / "spool", segment_ordinal=ordinal, entries=entries)
     checkpoint = collector._SegmentCheckpoint(
         segment, analysis, terminal=terminal, terminal_reason=None, closing_session_event_id=None)
+    _finish(f, tmp_path, checkpoint)
+    assert not segment.sealed_path.exists()
+    return records
+
+
+def _finish(f, tmp_path, checkpoint):
     f.runtime._finalize_level2_segment(
         claim=f.claim, checkpoint=checkpoint, object_store=f.store,
         temporary_root=tmp_path / "stage", event_writer=f.writer, states=f.states,
         counters={"manifests": 0, "quality_events": 0, **f.projection.counters()},
     )
-    assert not segment.sealed_path.exists()
-    return records
 
 
 SNAPSHOT = (1, "l2_data", 0, "snapshot", [("bid", "99", "10"), ("offer", "101", "11")])
@@ -94,6 +98,8 @@ def test_segment_admission_and_source_replay(storage, managed, tmp_path):
     assert replay["checkpoint_delta_equal"] is True
     assert replay["features"]["persisted_equal"] is None
     assert replay["mutation_batch_count"] == 1
+    tape = f.service.replay_book_session(**scope, execution_instrument_id="storage-fixture")
+    assert tape["execution_book_tape"]["instrument_id"] == "storage-fixture"
 
     from portal.backend.service.market.book_projection import certify_next_book_segment
     with storage.database.session() as session:
@@ -116,3 +122,69 @@ def test_segment_admission_and_source_replay(storage, managed, tmp_path):
         assert len(receipts) == 2
         assert receipts[0]["digest"] == receipts[1]["predecessor_digest"]
         assert receipts[0]["checkpoint_ids"] == [receipts[1]["checkpoint_id"]]
+
+
+def test_managed_receipt_atomic_and_committed_retry(storage, managed, tmp_path, monkeypatch):
+    f = managed
+    segment, analysis, _ = _segment(f, claim=f.claim, root=tmp_path / "spool", segment_ordinal=0,
+                                    entries=[SNAPSHOT, UPDATE])
+    checkpoint = collector._SegmentCheckpoint(
+        segment, analysis, terminal=True, terminal_reason=None, closing_session_event_id=None)
+
+    def interrupt(*args, **kwargs):
+        raise RuntimeError("injected_interrupt")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(f.repo, "append_session_event", interrupt)
+        with pytest.raises(RuntimeError, match="injected_interrupt"):
+            _finish(f, tmp_path, checkpoint)
+    assert segment.sealed_path.exists()
+    with storage.database.session() as session:
+        assert session.scalar(text("SELECT count(*) FROM market.raw_archive_manifests")) == 1
+        assert session.scalar(text("SELECT count(*) FROM market.book_segments")) == 0
+        assert session.scalar(text("SELECT count(*) FROM market.book_checkpoint_manifests")) == 0
+        assert session.scalar(text("SELECT count(*) FROM market.book_validity_interval_versions")) == 0
+
+    f.states.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(type(segment), "mark_database_acknowledged", interrupt)
+        with pytest.raises(RuntimeError, match="injected_interrupt"):
+            _finish(f, tmp_path, checkpoint)
+    assert segment.sealed_path.exists()
+    with storage.database.session() as session:
+        first = session.execute(text("SELECT digest,max_commit_seq FROM market.book_segments")).one()
+    f.states.clear()
+    _finish(f, tmp_path, checkpoint)
+    assert not segment.sealed_path.exists()
+    with storage.database.session() as session:
+        assert first == session.execute(text("SELECT digest,max_commit_seq FROM market.book_segments")).one()
+        assert session.scalar(text("SELECT count(*) FROM market.book_checkpoint_manifests")) == 1
+        assert session.scalar(text("SELECT count(*) FROM market.book_validity_interval_versions")) == 2
+        assert session.scalar(text("SELECT count(*) FROM market.stream_session_events")) == 1
+
+    params = dict(definition_id=f.claim.definition_id, owner_id="fixture", bounded=True, lease_seconds=30)
+    f.repo.release(f.claim)
+    with pytest.raises(market_structure.MarketStructureOwnershipError, match="cannot_revert"):
+        f.repo.claim_stream(**params)
+    with pytest.raises(RuntimeError, match="book_binding_predecessor_open"):
+        f.repo.claim_stream(**params, segment_source_only=True)
+    new = f.repo.claim_stream(**params, segment_source_only=True, predecessor=f.claim.session_id)
+    assert new.session_id != f.claim.session_id and new.segmented_book
+
+
+def test_managed_pre_checkpoint_redelivery_invalidates_without_extra_identity(storage, managed, tmp_path):
+    from portal.backend.service.market.book_projection import certify_next_book_segment
+    f = managed
+    _capture(f, tmp_path, [SNAPSHOT, UPDATE])
+    _capture(f, tmp_path, [(3, "l2_data", 2, "snapshot", SNAPSHOT[-1])], ordinal=1)
+    _capture(f, tmp_path, [(4, "l2_data", 1, "update", [("bid", "99", "18")])],
+             ordinal=2, terminal=True)
+    with storage.database.session() as session:
+        day = session.scalar(text("SELECT min(storage_day) FROM market.book_segments"))
+        for _ in range(3):
+            assert certify_next_book_segment(session, store=f.store, day=day)
+        assert certify_next_book_segment(session, store=f.store, day=day) is None
+        assert session.scalar(text("SELECT sum(cardinality(members)) FROM market.book_segments")) == 3
+    result = f.service.replay_book_session(definition_id=f.claim.definition_id,
+                                           session_id=f.claim.session_id, storage_root=tmp_path)
+    assert result["transport_invalidation_count"] == 1
