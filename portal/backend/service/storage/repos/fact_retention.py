@@ -103,6 +103,7 @@ RETENTION_PHYSICAL_CHILDREN_QUERY = text("""
 """)
 RETENTION_PAGE_COUNTS_QUERY = text("""
     SELECT count(*) AS page_count,coalesce(sum(pages.row_count),0) AS archived_rows,
+           coalesce(sum(pages.byte_count),0) AS canonical_page_bytes,
            count(receipts.manifest_id) AS verified_page_count
     FROM market.fact_archive_manifests AS pages
     LEFT JOIN market.fact_archive_verifications AS receipts
@@ -256,6 +257,17 @@ class PostgresCanonicalFactRetentionRepository:
                 action = "restart_verification" if stale else "reclaim_partition"
             else:
                 raise RuntimeError(f"canonical_retention_progress_invalid: storage_day={day} state={row['state']}")
+            # Unique manifest object keys give a cheap, exact lower bound.
+            # Never count the same raw/checkpoint dependency per reference.
+            # Passing this screen does not qualify the actual dependency set.
+            page_bytes = int(row.get("canonical_page_bytes", 0))
+            if action in {"verify_partition", "reclaim_partition"}:
+                if row["page_count"] > policy.max_verification_pages:
+                    blockers.append("canonical_archive_partition_page_budget_exceeded")
+                if row["page_count"] > policy.max_verification_objects:
+                    blockers.append("archive_verification_object_budget_exceeded")
+                if page_bytes > policy.max_verification_bytes:
+                    blockers.append("archive_verification_byte_budget_exceeded")
             if action == "reclaim_partition" and (
                     legacy_header_present or (oldest_header_day is not None and day > oldest_header_day)):
                 blockers.append(COLD_RETIREMENT_ORDER_BLOCKER)
@@ -275,6 +287,7 @@ class PostgresCanonicalFactRetentionRepository:
                 "expected_rows": row["expected_rows"], "archived_rows": int(row["archived_rows"]),
                 "page_count": int(row["page_count"]), "verified_page_count": int(row["verified_page_count"]),
                 "manifest_set_hash": row.get("manifest_set_hash"),
+                "canonical_page_bytes": page_bytes,
             })
         if hot_pressure:
             actions.sort(key=lambda row: (row["action"] != "reclaim_partition", not row["eligible"], row["storage_day"]))

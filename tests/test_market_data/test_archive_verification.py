@@ -225,3 +225,20 @@ def test_distinct_scope_fences_objects_added_before_and_during_scope(tmp_path):
             # No repeated reference to this changed object is needed: exit
             # fences all verified objects, including those predating the scope.
             path.write_bytes(b"x" * 20)
+
+
+def test_byte_overflow_reports_only_distinct_lower_bound_and_requires_fresh_pass(tmp_path):
+    batch, path, checksum = _fixture(tmp_path, max_bytes=39)
+    dependency = path.with_name("checkpoint.parquet")
+    dependency.write_bytes(path.read_bytes())
+    with pytest.raises(RuntimeError, match="bytes_at_least=40 limit=39 charged_objects=1"):
+        with batch.distinct_references():
+            batch.verify(path.name, checksum)
+            batch.verify(path.name, checksum)
+            batch.verify(dependency.name, checksum)
+    assert batch.byte_count == 20
+    retry = ArchiveVerificationBatch(batch.object_store, limits=ArchiveVerificationLimits(max_bytes=40))
+    with retry.distinct_references():
+        retry.verify(path.name, checksum)
+        retry.verify(dependency.name, checksum)
+    assert retry.byte_count == 40
