@@ -47,7 +47,7 @@ def test_committed_position_retry_continuity_and_causal_reads(storage, tmp_path,
     reader = PostgresCanonicalFactStorageRepository(object_store_factory=lambda: f.store)
     ids = [event_id(*fact_position(x)) for x in f.facts]
     with storage.database.session() as session:
-        assert list(reader.read_rows_by_ids(session, ids).keys()) or False
+        assert set(reader.read_rows_by_ids(session, ids)) == set(ids)
         assert [x.fact for x in segments.session_records(session, session_id=f.claim.session_id)] == f.facts
         assert not session.scalar(text("SELECT count(*) FROM market.fact_identities WHERE series_id=:s"),
                                   {"s": f.series_id})

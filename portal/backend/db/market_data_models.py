@@ -184,6 +184,7 @@ class MarketFactIdentityRecord(Base):
 
     __tablename__ = "fact_identities"
     __table_args__ = (
+        CheckConstraint("left(id,5) <> 'l2p1_'", name="ck_fact_identities_reserved_book_id"),
         UniqueConstraint("id", "storage_day", name="uq_market_fact_identity_day"),
         UniqueConstraint("series_id", "observation_key", "revision",
                          name="uq_market_fact_identity_revision"),

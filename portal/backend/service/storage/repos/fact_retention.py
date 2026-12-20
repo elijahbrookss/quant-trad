@@ -181,10 +181,14 @@ class PostgresCanonicalFactRetentionRepository:
                           if after_storage_day is None or row["storage_day"] > after_storage_day]
             deferred = len(candidates) > policy.max_candidate_partitions
             candidates = candidates[:policy.max_candidate_partitions]
+            from .book_segment_retention import has_segments
             for row in candidates:
                 row["fact_types"] = list(query(
                     text(FACT_STORAGE_FAMILIES_SQL), {"day": row["storage_day"]}
                 ).scalars())
+                row["managed_book"] = has_segments(session, row["storage_day"])
+                if row["managed_book"] and "market.l2_book" not in row["fact_types"]:
+                    row["fact_types"].append("market.l2_book")
                 if len(row["fact_types"]) > 256:
                     raise RuntimeError(f"canonical_retention_family_budget_exceeded: storage_day={row['storage_day']}")
                 row.update(query(RETENTION_PAGE_COUNTS_QUERY, {
@@ -253,7 +257,8 @@ class PostgresCanonicalFactRetentionRepository:
                 if row["archived_rows"] != row["expected_rows"]:
                     raise RuntimeError(f"canonical_retention_progress_invalid: storage_day={day} verified source coverage disagrees")
                 stale = (row["verified_page_count"] != row["page_count"]
-                         or (row["page_count"] == 0 and row["manifest_set_hash"] != _partition_manifest_set_hash(day, 0, [])))
+                         or (row["page_count"] == 0 and not row.get("managed_book")
+                             and row["manifest_set_hash"] != _partition_manifest_set_hash(day, 0, [])))
                 action = "restart_verification" if stale else "reclaim_partition"
             else:
                 raise RuntimeError(f"canonical_retention_progress_invalid: storage_day={day} state={row['state']}")
