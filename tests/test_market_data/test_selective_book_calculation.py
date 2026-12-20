@@ -23,13 +23,13 @@ def _span(*states, first=1, last=1, commit=5, seen=2, epoch=1, closures=()):
         first_received_at=BASE, last_received_at=BASE + timedelta(seconds=seen - 1),
         known_at=BASE + timedelta(seconds=seen), states=states, closures=closures,
         max_commit_seq=commit, source_hash=f"{last:064x}",
-        contract_hash="a" * 64, valuation_hash=_contract().material_hash,
+        prefix_hash="b" * 64, contract_hash="a" * 64, valuation_hash=_contract().material_hash,
     )
 
 
 def _prepare(*spans, **changes):
     class Certified:
-        def certified_book_spans(self, *, definition_id, session_id):
+        def certified_book_spans(self, *, definition_id, session_id, window):
             assert (definition_id, session_id) == ("l2-bip", "session-1")
             yield from spans
 

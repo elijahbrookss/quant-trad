@@ -10,7 +10,7 @@ from typing import Any
 
 from core.execution_control import execution_checkpoint, consume_execution_resource
 
-from market_data.book_calculation import BOOK_CALCULATION, BookResponseRequest, calculate_book_window
+from market_data.book_calculation import BOOK_CALCULATION, BookResponseRequest, book_input_range, calculate_book_window
 from market_data.market_state import MarketStateValuationContract
 from market_data.range_evidence import is_complete_range_evidence, utc
 from market_data.contracts import (
@@ -336,7 +336,11 @@ def prepare_book_calculation(
     """
     if calculation != BOOK_CALCULATION or utc(cutoff) > datetime.now(timezone.utc):
         raise ValueError("book_calculation_invalid: unsupported calculation or future cutoff")
-    source = {"definition_id": definition_id, "session_id": session_id}
+    first, stop = book_input_range(start, end, response)
+    source = {"definition_id": definition_id, "session_id": session_id, "window": {
+        "start": first, "end": stop,
+        "cutoff": utc(cutoff), "commit": as_of_commit_seq,
+    }}
     if storage_root is not None:
         source["storage_root"] = storage_root
     # Keep the historical arithmetic independent of ambient consumer precision.

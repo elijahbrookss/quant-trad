@@ -2448,14 +2448,18 @@ class MarketStructureService:
 
     def certified_book_spans(
         self, *, definition_id: str, session_id: str, storage_root: Path = DEFAULT_STORAGE_ROOT,
+        window: dict | None = None,
     ) -> Iterator[CertifiedBookSpan]:
         """Stream a verified prefix of one managed book without generating research outputs."""
-        from .book_projection import certified_projections
+        from .book_projection import certified_projections, certified_window, prefix_hash
 
         store = FilesystemRawArchiveObjectStore(Path(storage_root).expanduser().resolve() / "objects")
-        for segment, project, records, _, high_water, at in certified_projections(
-            self.repository, definition_id=definition_id, session_id=session_id, store=store,
-        ):
+        scope = dict(definition_id=definition_id, session_id=session_id, store=store)
+        projections = (certified_projections(self.repository, **scope) if window is None else
+                       certified_window(self.repository, **scope, window=window))
+        chain = None
+        for segment, project, records, _, high_water, at in projections:
+            chain = project.prefix_hash or prefix_hash(chain, segment.digest)
             evidence = segment.evidence
             contract = evidence["contract"]
             _, valuation = unpack_book_contract(contract)
@@ -2467,7 +2471,7 @@ class MarketStructureService:
                 first_received_at=records[0].received_at, last_received_at=records[-1].received_at,
                 known_at=at, states=tuple(project.states),
                 closures=tuple(v for v in project.validity if v.closing_position is not None),
-                max_commit_seq=high_water, source_hash=segment.digest,
+                max_commit_seq=high_water, source_hash=segment.digest, prefix_hash=chain,
                 contract_hash=_stable_hash(contract), valuation_hash=valuation.material_hash,
                 trade_series_id=contract["config"].get("trade_series_id"),
             )

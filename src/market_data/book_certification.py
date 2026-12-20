@@ -27,6 +27,7 @@ class CertifiedBookSpan:
     source_hash: str
     contract_hash: str
     valuation_hash: str
+    prefix_hash: str
     trade_series_id: int | None = None
 
 

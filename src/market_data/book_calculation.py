@@ -38,6 +38,13 @@ class BookResponseRequest:
             raise ValueError("book_response_invalid: exact series and ceilings required")
 
 
+def book_input_range(start, end, response):
+    """Cover the pre-trade state and the complete response horizon."""
+    if response:
+        return utc(start) - RESPONSE_MAX_STALENESS, utc(end) + _SECOND + RESPONSE_MAX_STALENESS
+    return utc(start), utc(end)
+
+
 def _market_response(request, store, states, *, start, end, cutoff, contract):
     """Reconcile exact directed trades with the stored flow feature before reuse."""
     inputs = []
@@ -160,7 +167,8 @@ def calculate_book_window(
     closures = []
     previous = None
     read_count = 0
-    for span in spans:
+    input_start, input_end = book_input_range(start, end, response)
+    for index, span in enumerate(spans):
         execution_checkpoint()
         if span.max_commit_seq > as_of_commit_seq or span.known_at > cutoff:
             break
@@ -178,22 +186,27 @@ def calculate_book_window(
         ):
             raise ValueError("book_calculation_invalid: missing, changed or reordered source span")
         read_count += span.last_receive_ordinal - span.first_receive_ordinal + 1
-        if len(sources) >= 256 or read_count > 250_000:
+        if index >= 256 or read_count > 250_000:
             raise ValueError("book_calculation_limit: certified prefix exceeds read budget")
         if response and span.trade_series_id != response.trade_series_id:
             raise ValueError("book_response_invalid: wrong historical trade binding")
-        sources.append({
+        source = {
             "connection_epoch": span.connection_epoch, "first": span.first_receive_ordinal,
             "last": span.last_receive_ordinal, "max_commit_seq": span.max_commit_seq,
             "known_at": iso(span.known_at), "source_hash": _checked_identity(span.source_hash),
             "contract_hash": _checked_identity(span.contract_hash),
-        })
+            "prefix_hash": _checked_identity(span.prefix_hash),
+        }
+        bounds = [state.effective_at for state in span.states]
         for closure in span.closures:
             if (closure.series_id != series_id or closure.known_at > span.known_at
                     or closure.closing_effective_at is None
                     or closure.status is BookValidityStatus.OPEN_VALID):
                 raise ValueError("book_calculation_invalid: closure mismatch")
             close = utc(closure.closing_effective_at)
+            bounds.append(close)
+            if not input_start <= close < input_end:
+                continue
             closures.append({
                 "version_id": closure.version_id, "interval_id": closure.interval_id,
                 "status": closure.status.value, "effective_at": iso(close),
@@ -202,6 +215,10 @@ def calculate_book_window(
             if close.microsecond or closure.status is BookValidityStatus.CLOSED_INVALIDATED:
                 interrupted.add(close.replace(microsecond=0))
 
+        # The source binding is identical for an uncached full replay and
+        # a restart at the preceding certified checkpoint.
+        if bounds and min(bounds) < input_end and max(bounds) >= input_start:
+            sources.append(source)
         last_position = None
         for state in span.states:
             pos = state.source_position
@@ -213,8 +230,7 @@ def calculate_book_window(
                     or state.known_at > span.known_at):
                 raise ValueError("book_calculation_invalid: unbound state or clock")
             last_position = position
-            if (response and start - RESPONSE_MAX_STALENESS <= state.effective_at
-                    < end + _SECOND + RESPONSE_MAX_STALENESS):
+            if response and input_start <= state.effective_at < input_end:
                 level_count += len(state.bids) + len(state.asks)
                 if level_count > 250_000:
                     raise ValueError("book_response_limit: reduce selected range")
@@ -232,7 +248,7 @@ def calculate_book_window(
                 ))
         previous = span
 
-    if not sources:
+    if previous is None:
         raise ValueError("book_calculation_unavailable: no certified prefix at requested cutoff")
 
     samples = []
@@ -248,7 +264,7 @@ def calculate_book_window(
     result = {
         "schema_version": BOOK_CALCULATION,
         "scope": binding,
-        "certified_sources": sources,
+        "certified_sources": sources or [source],
         "samples": samples,
         "quality": {"closures": closures, "excluded_seconds": gaps},
     }
