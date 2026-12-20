@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from sqlalchemy import (
     BigInteger,
+    ARRAY, LargeBinary,
     Boolean,
     CheckConstraint,
     Column,
@@ -115,6 +116,7 @@ class MarketDataIngestionRunRecord(Base):
     id = Column(String(64), primary_key=True)
     source_id = Column(
         BigInteger,
+    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.sources.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -321,6 +323,7 @@ class MarketFactVersionRecord(Base):
     )
     series_id = Column(
         BigInteger,
+    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -328,11 +331,13 @@ class MarketFactVersionRecord(Base):
     revision = Column(Integer, nullable=False)
     market_commit_seq = Column(
         BigInteger,
+    ARRAY, LargeBinary,
         nullable=False,
         server_default=text("nextval('market.fact_commit_seq'::regclass)"),
     )
     source_id = Column(
         BigInteger,
+    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.sources.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -479,11 +484,13 @@ class MarketCollectionDefinitionRecord(Base):
     id = Column(String(64), primary_key=True)
     source_id = Column(
         BigInteger,
+    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.sources.id", ondelete="RESTRICT"),
         nullable=False,
     )
     series_id = Column(
         BigInteger,
+    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -635,11 +642,13 @@ class MarketGapEvidenceRecord(Base):
     id = Column(BigInteger, Identity(), primary_key=True)
     series_id = Column(
         BigInteger,
+    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="RESTRICT"),
         nullable=False,
     )
     source_id = Column(
         BigInteger,
+    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.sources.id", ondelete="RESTRICT"),
         nullable=True,
     )
@@ -695,11 +704,13 @@ class MarketFactAcquisitionCoverageRecord(Base):
     identity_key = Column(String(64), primary_key=True)
     series_id = Column(
         BigInteger,
+    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="RESTRICT"),
         nullable=False,
     )
     source_id = Column(
         BigInteger,
+    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.sources.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -772,6 +783,7 @@ class MarketDatasetSeriesRecord(Base):
     )
     series_id = Column(
         BigInteger,
+    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -816,6 +828,7 @@ class MarketProductDefinitionVersionRecord(Base):
     id = Column(String(128), primary_key=True)
     source_id = Column(
         BigInteger,
+    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.sources.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -922,11 +935,13 @@ class MarketStreamDefinitionRecord(Base):
     identity_key = Column(String(64), nullable=False)
     source_id = Column(
         BigInteger,
+    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.sources.id", ondelete="RESTRICT"),
         nullable=False,
     )
     series_id = Column(
         BigInteger,
+    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -1479,6 +1494,7 @@ class MarketStreamQualityEventRecord(Base):
     coverage_interval_id = Column(String(128), nullable=True)
     series_id = Column(
         BigInteger,
+    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="RESTRICT"),
         nullable=True,
     )
@@ -1501,6 +1517,7 @@ class MarketTradeIdentityRecord(Base):
     id = Column(String(128), primary_key=True)
     source_id = Column(
         BigInteger,
+    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.sources.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -1536,6 +1553,7 @@ class MarketBookValidityIntervalVersionRecord(Base):
     revision = Column(Integer, nullable=False)
     series_id = Column(
         BigInteger,
+    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -1589,6 +1607,7 @@ class MarketBookCheckpointManifestRecord(Base):
     id = Column(String(128), primary_key=True)
     series_id = Column(
         BigInteger,
+    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -1648,6 +1667,7 @@ class MarketBookReconstructionStateRecord(Base):
 
     series_id = Column(
         BigInteger,
+    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="CASCADE"),
         primary_key=True,
     )
@@ -1704,6 +1724,7 @@ class MarketBookOperationalRollupRecord(Base):
 
     series_id = Column(
         BigInteger,
+    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="CASCADE"),
         primary_key=True,
     )
@@ -1718,6 +1739,7 @@ class MarketBookOperationalRollupRecord(Base):
     checkpoint_high_water_id = Column(String(128), nullable=True)
     fact_high_water_commit_seq = Column(
         BigInteger,
+    ARRAY, LargeBinary,
         nullable=False,
         default=0,
         server_default="0",
@@ -1809,6 +1831,7 @@ class MarketDatasetNormalizationRefRecord(Base):
     )
     output_series_id = Column(
         BigInteger,
+    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -1894,3 +1917,67 @@ __all__ = [
     "MarketStreamSessionEventRecord",
     "MarketTradeIdentityRecord",
 ]
+
+
+class BookSegmentSessionRecord(Base):
+    """Permanent namespace reservation. Ownership still comes from the stream lease."""
+
+    __tablename__ = "book_segment_sessions"
+    __table_args__ = (
+        UniqueConstraint("definition_id", "predecessor"),
+        Index("uq_book_segment_first", "definition_id", unique=True,
+              postgresql_where=text("predecessor IS NULL")),
+        CheckConstraint("session_id ~ '^mss_[0-9a-f]{32}$'"),
+        CheckConstraint("session_id IS DISTINCT FROM predecessor"),
+        {"schema": MARKET_DATA_SCHEMA},
+    )
+    session_id = Column(String(36), primary_key=True)
+    definition_id = Column(String(64), ForeignKey("market.stream_definitions.id"), nullable=False)
+    series_id = Column(BigInteger, ForeignKey("market.series.id"), nullable=False)
+    source_id = Column(BigInteger, ForeignKey("market.sources.id"), nullable=False)
+    predecessor = Column(String(64))
+    contract = Column(JSONB, nullable=False)
+    bound_at = Column(DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()"))
+
+
+class BookSegmentRecord(Base):
+    """Exact accepted subset and search bounds shared by both placements."""
+
+    __tablename__ = "book_segments"
+    __table_args__ = (
+        UniqueConstraint("session_id", "connection_epoch", "first_receive_ordinal"),
+        Index("ix_book_segment_series_time", "series_id", "last_observation_at"),
+        Index("ix_book_segment_day", "storage_day", "manifest_id"),
+        Index("ix_book_segment_highwater", "series_id", "max_commit_seq"),
+        CheckConstraint("connection_epoch >= 0 AND first_receive_ordinal > 0 AND "
+                        "last_receive_ordinal >= first_receive_ordinal AND "
+                        "last_receive_ordinal - first_receive_ordinal < 50000"),
+        CheckConstraint("byte_count > 0 AND byte_count <= 67108864 AND "
+                        "cardinality(members) <= 50000 AND "
+                        "((max_commit_seq=0) = (cardinality(members)=0))"),
+        {"schema": MARKET_DATA_SCHEMA},
+    )
+    manifest_id = Column(String(128), ForeignKey("market.raw_archive_manifests.id"), primary_key=True)
+    session_id = Column(String(36), ForeignKey("market.book_segment_sessions.session_id"), nullable=False)
+    series_id = Column(BigInteger, ForeignKey("market.series.id"), nullable=False)
+    connection_epoch = Column(Integer, nullable=False)
+    first_receive_ordinal = Column(BigInteger, nullable=False)
+    last_receive_ordinal = Column(BigInteger, nullable=False)
+    storage_day = Column(Date, nullable=False)
+    first_observation_at = Column(DateTime(timezone=True))
+    last_observation_at = Column(DateTime(timezone=True))
+    max_commit_seq = Column(BigInteger, nullable=False)
+    members = Column(ARRAY(BigInteger), nullable=False)
+    digest = Column(String(64), nullable=False)
+    byte_count = Column(Integer, nullable=False)
+    terminal = Column(Boolean, nullable=False)
+
+
+class BookSegmentBodyRecord(Base):
+    """Only these accepted bytes retire. The immutable directory remains searchable."""
+
+    __tablename__ = "book_segment_bodies"
+    __table_args__ = ({"schema": MARKET_DATA_SCHEMA, "postgresql_partition_by": "RANGE (storage_day)"},)
+    storage_day = Column(Date, primary_key=True)
+    manifest_id = Column(String(128), ForeignKey("market.book_segments.manifest_id"), primary_key=True)
+    body = Column(LargeBinary, nullable=False)
