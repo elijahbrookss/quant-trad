@@ -1194,6 +1194,17 @@ def derive_book_features(
     return tuple(bbo_rows), tuple(depth_rows)
 
 
+def trade_flow_input_fingerprint(aggregate_hash: str, trades: Iterable[MarketTradeFact]) -> str:
+    """Pin every contributing trade, independent of retrieval order."""
+    return _stable_hash(
+        {
+            "schema_version": "market.trade_flow_feature_input.v1",
+            "aggregate_material_hash": aggregate_hash,
+            "trade_material_hashes": sorted(trade.material_hash for trade in trades),
+        }
+    )
+
+
 def derive_trade_flow_feature(
     *,
     series_id: int,
@@ -1239,13 +1250,7 @@ def derive_trade_flow_feature(
         raise ValueError("market_flow_feature_invalid: quote notional does not reconcile")
     cvd_base = buy_base - sell_base
     denominator = buy_base + sell_base
-    fingerprint = _stable_hash(
-        {
-            "schema_version": "market.trade_flow_feature_input.v1",
-            "aggregate_material_hash": aggregate.material_hash,
-            "trade_material_hashes": sorted(trade.material_hash for trade in rows),
-        }
-    )
+    fingerprint = trade_flow_input_fingerprint(aggregate.material_hash, rows)
     return TradeFlowFeatureFact(
         series_id=int(series_id),
         interval_seconds=aggregate.interval_seconds,
@@ -1724,5 +1729,6 @@ __all__ = [
     "derive_derivative_state_features",
     "derivative_state_input_fingerprint",
     "derive_response_features",
+    "trade_flow_input_fingerprint",
     "derive_trade_flow_feature",
 ]

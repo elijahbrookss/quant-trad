@@ -167,3 +167,64 @@ def test_replay_rejects_value_clock_and_source_tampering():
     result["binding"]["computed_at"] = "2000-01-01T00:00:00Z"
     with pytest.raises(ValueError, match="binding mismatch"):
         _material(result)
+
+
+def test_response_binds_flow_trade_revision_and_book_horizon():
+    from market_data.book_calculation import BookResponseRequest
+    from market_data.canonical import CanonicalFactRecord
+    from market_data.canonical_adapters import (
+        canonicalize_market_trade, canonicalize_trade_flow_feature,
+    )
+    from market_data.market_state import derive_trade_flow_feature
+    from market_data.structure import MarketSide
+    from tests.test_market_data.test_market_state_phase3 import SOURCE, _aggregate, _trade
+
+    trade = _trade("buy", offset="0.2", side=MarketSide.BUY, price="100.02",
+                   receive_ordinal=10, provider_size="10")
+    flow = derive_trade_flow_feature(
+        series_id=30, source_trade_flow_series_id=31, aggregate=_aggregate((trade,)),
+        trades=(trade,), computed_at=BASE + timedelta(seconds=1),
+    )
+
+    def record(series_id, commit, fact):
+        return CanonicalFactRecord(
+            series_id=series_id, source_id=4, revision=1, market_commit_seq=commit, fact=fact,
+        )
+
+    records = {
+        29: record(29, 10, canonicalize_market_trade(trade, source=SOURCE)),
+        30: record(30, 11, canonicalize_trade_flow_feature(flow)),
+    }
+
+    class Store:
+        def read_facts(self, *, series_id, start, end, known_at_lte, as_of_commit_seq):
+            assert start == BASE and end == BASE + timedelta(seconds=1)
+            assert known_at_lte == BASE + timedelta(seconds=4)
+            return [records[series_id]]
+
+    args = dict(
+        store=Store(), response=BookResponseRequest(
+            trade_series_id=29, trade_commit=10, flow_feature_series_id=30,
+            flow_feature_commit=11, response_series_id=60,
+        ), end=BASE + timedelta(seconds=1),
+    )
+    states = tuple(
+        _state(index, offset, asks=(("100.02", qty), ("100.06", qty), ("100.2", "1")))
+        for index, (offset, qty) in enumerate([("0.1", "100"), ("0.6", "40"), ("1.3", "70")], 1)
+    )
+    span = _span(*states, last=3)
+    span.trade_series_id = 29
+    result = _material(_prepare(span, **args))["market_response"]
+    assert [d["market_commit_seq"] for d in result["dependencies"]] == [10, 11]
+    response, = result["responses"]
+    assert response["inputs"]["first_trade_id"] == "buy"
+    assert response["inputs"]["post_state_hash"] == states[-1].state_hash
+    assert response["input_known_at"] > response["effective_at"]
+    span.states = states[:2]
+    assert not _material(_prepare(span, **args))["market_response"]["responses"]
+    with pytest.raises(ValueError, match="outside requested"):
+        _prepare(span, **(args | {"response": replace(args["response"], trade_commit=9)}))
+    wrong = replace(flow, input_fingerprint="1"*64)
+    records[30] = record(30, 11, canonicalize_trade_flow_feature(wrong))
+    with pytest.raises(ValueError, match="exact directed trades"):
+        _prepare(span, **args)
