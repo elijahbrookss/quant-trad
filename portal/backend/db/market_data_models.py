@@ -116,7 +116,6 @@ class MarketDataIngestionRunRecord(Base):
     id = Column(String(64), primary_key=True)
     source_id = Column(
         BigInteger,
-    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.sources.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -323,7 +322,6 @@ class MarketFactVersionRecord(Base):
     )
     series_id = Column(
         BigInteger,
-    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -331,13 +329,11 @@ class MarketFactVersionRecord(Base):
     revision = Column(Integer, nullable=False)
     market_commit_seq = Column(
         BigInteger,
-    ARRAY, LargeBinary,
         nullable=False,
         server_default=text("nextval('market.fact_commit_seq'::regclass)"),
     )
     source_id = Column(
         BigInteger,
-    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.sources.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -484,13 +480,11 @@ class MarketCollectionDefinitionRecord(Base):
     id = Column(String(64), primary_key=True)
     source_id = Column(
         BigInteger,
-    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.sources.id", ondelete="RESTRICT"),
         nullable=False,
     )
     series_id = Column(
         BigInteger,
-    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -642,13 +636,11 @@ class MarketGapEvidenceRecord(Base):
     id = Column(BigInteger, Identity(), primary_key=True)
     series_id = Column(
         BigInteger,
-    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="RESTRICT"),
         nullable=False,
     )
     source_id = Column(
         BigInteger,
-    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.sources.id", ondelete="RESTRICT"),
         nullable=True,
     )
@@ -704,13 +696,11 @@ class MarketFactAcquisitionCoverageRecord(Base):
     identity_key = Column(String(64), primary_key=True)
     series_id = Column(
         BigInteger,
-    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="RESTRICT"),
         nullable=False,
     )
     source_id = Column(
         BigInteger,
-    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.sources.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -783,7 +773,6 @@ class MarketDatasetSeriesRecord(Base):
     )
     series_id = Column(
         BigInteger,
-    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -828,7 +817,6 @@ class MarketProductDefinitionVersionRecord(Base):
     id = Column(String(128), primary_key=True)
     source_id = Column(
         BigInteger,
-    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.sources.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -935,13 +923,11 @@ class MarketStreamDefinitionRecord(Base):
     identity_key = Column(String(64), nullable=False)
     source_id = Column(
         BigInteger,
-    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.sources.id", ondelete="RESTRICT"),
         nullable=False,
     )
     series_id = Column(
         BigInteger,
-    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -1494,7 +1480,6 @@ class MarketStreamQualityEventRecord(Base):
     coverage_interval_id = Column(String(128), nullable=True)
     series_id = Column(
         BigInteger,
-    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="RESTRICT"),
         nullable=True,
     )
@@ -1517,7 +1502,6 @@ class MarketTradeIdentityRecord(Base):
     id = Column(String(128), primary_key=True)
     source_id = Column(
         BigInteger,
-    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.sources.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -1553,7 +1537,6 @@ class MarketBookValidityIntervalVersionRecord(Base):
     revision = Column(Integer, nullable=False)
     series_id = Column(
         BigInteger,
-    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -1607,7 +1590,6 @@ class MarketBookCheckpointManifestRecord(Base):
     id = Column(String(128), primary_key=True)
     series_id = Column(
         BigInteger,
-    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -1667,7 +1649,6 @@ class MarketBookReconstructionStateRecord(Base):
 
     series_id = Column(
         BigInteger,
-    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="CASCADE"),
         primary_key=True,
     )
@@ -1724,7 +1705,6 @@ class MarketBookOperationalRollupRecord(Base):
 
     series_id = Column(
         BigInteger,
-    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="CASCADE"),
         primary_key=True,
     )
@@ -1739,7 +1719,6 @@ class MarketBookOperationalRollupRecord(Base):
     checkpoint_high_water_id = Column(String(128), nullable=True)
     fact_high_water_commit_seq = Column(
         BigInteger,
-    ARRAY, LargeBinary,
         nullable=False,
         default=0,
         server_default="0",
@@ -1831,7 +1810,6 @@ class MarketDatasetNormalizationRefRecord(Base):
     )
     output_series_id = Column(
         BigInteger,
-    ARRAY, LargeBinary,
         ForeignKey(f"{MARKET_DATA_SCHEMA}.series.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -1981,3 +1959,14 @@ class BookSegmentBodyRecord(Base):
     storage_day = Column(Date, primary_key=True)
     manifest_id = Column(String(128), ForeignKey("market.book_segments.manifest_id"), primary_key=True)
     body = Column(LargeBinary, nullable=False)
+
+
+class BookSegmentCertificateRecord(Base):
+    """A verified source result remains tied to exact accepted bytes and replay rules."""
+
+    __tablename__ = "book_segment_certificates"
+    __table_args__ = {"schema": MARKET_DATA_SCHEMA}
+    manifest_id = Column(String(128), ForeignKey("market.book_segments.manifest_id"), primary_key=True)
+    verifier_version = Column(Text, primary_key=True)
+    digest = Column(String(64), nullable=False)
+    receipt = Column(JSONB, nullable=False)
