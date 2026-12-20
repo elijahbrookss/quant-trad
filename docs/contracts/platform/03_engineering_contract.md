@@ -1,5 +1,24 @@
 # Engineering Contract
 
+## Architectural Simplicity
+
+All agents and contributors must choose the simplest coherent design that
+satisfies demonstrated requirements. This applies across QT to existing
+components and new work. Eliminate unnecessary work before optimizing it.
+
+Give each responsibility a clear owner. Establish information once and
+reuse it while its inputs and assumptions remain valid. Recheck what can
+change. Minimize mutable state, duplication, coordination and operational
+overhead. Favor designs people can read, test and replace.
+
+Complexity must earn its continued existence. Weigh the cumulative cost of
+building, operating, changing and retiring a mechanism across the system.
+Keep an abstraction or safeguard only while a concrete need justifies it.
+Revisit earlier decisions, implementations and tests as needs change, and
+remove obsolete mechanisms. Preserve correctness, determinism and explicit
+behavioral contracts. If a requirement itself needs to change, revise it
+through its [owning authority](../README.md#authority-and-precedence) first.
+
 ## Failure Semantics
 
 - Fail loud with actionable context.
