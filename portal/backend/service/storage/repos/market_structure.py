@@ -9,6 +9,7 @@ import secrets
 import uuid
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -153,6 +154,7 @@ class StreamClaim:
     lease_generation: int
     lease_expires_at: datetime
     session_id: str
+    segmented_book: bool = False
 
     def public_dict(self) -> dict[str, Any]:
         return {
@@ -1037,6 +1039,8 @@ class PostgresMarketStructureRepository:
         lease_seconds: float,
         bounded: bool,
         resume_session_id: Optional[str] = None,
+        segment_source_only: bool = False,
+        predecessor: str | None = None,
     ) -> StreamClaim:
         owner = str(owner_id or "").strip()
         ttl = float(lease_seconds)
@@ -1134,27 +1138,61 @@ class PostgresMarketStructureRepository:
                     "expires_at": expires_at,
                 },
             )
-        channels = tuple(str(value) for value in definition["channels"])
-        return StreamClaim(
-            definition_id=str(definition["id"]),
-            definition_generation=int(definition["generation"]),
-            source_id=int(definition["source_id"]),
-            series_id=int(definition["series_id"]),
-            provider=str(definition["provider"]),
-            venue=str(definition["venue"]),
-            provider_product_id=str(definition["provider_product_id"]),
-            channels=channels,
-            auth_mode=str(definition["auth_mode"]),
-            contract_version=str(definition["contract_version"]),
-            max_spool_bytes=int(definition["max_spool_bytes"]),
-            max_segment_bytes=int(definition["max_segment_bytes"]),
-            config=dict(definition["config"] or {}),
-            owner_id=owner,
-            lease_token=token,
-            lease_generation=lease_generation,
-            lease_expires_at=expires_at,
-            session_id=session_id,
-        )
+            segmented = False
+            if segment_source_only or "level2" in definition["channels"]:
+                from .book_segments import has_segment_owner, is_segment_session
+                if (not segment_source_only and requested_session_id is None
+                        and has_segment_owner(session, definition_id=definition_id)):
+                    raise MarketStructureOwnershipError("market_book_cannot_revert_managed_session")
+                if segment_source_only and (
+                    definition["contract_version"] != L2_BOOK_FACT_VERSION
+                    or "level2" not in definition["channels"]
+                    or definition["provider"].upper() != "COINBASE"
+                    or requested_session_id is not None
+                ):
+                    raise ValueError("market_book_binding_requires_fresh_managed_session")
+                segmented = segment_source_only or is_segment_session(session, session_id=session_id)
+            channels = tuple(str(value) for value in definition["channels"])
+            claim = StreamClaim(
+                definition_id=str(definition["id"]),
+                definition_generation=int(definition["generation"]),
+                source_id=int(definition["source_id"]),
+                series_id=int(definition["series_id"]),
+                provider=str(definition["provider"]),
+                venue=str(definition["venue"]),
+                provider_product_id=str(definition["provider_product_id"]),
+                channels=channels,
+                auth_mode=str(definition["auth_mode"]),
+                contract_version=str(definition["contract_version"]),
+                max_spool_bytes=int(definition["max_spool_bytes"]),
+                max_segment_bytes=int(definition["max_segment_bytes"]),
+                config=dict(definition["config"] or {}),
+                owner_id=owner,
+                lease_token=token,
+                lease_generation=lease_generation,
+                lease_expires_at=expires_at,
+                session_id=session_id, segmented_book=segmented,
+            )
+            if segment_source_only:
+                from market_data.book_certification import book_contract
+                from .book_segments import bind_session
+                bind_session(session, claim=claim, contract=book_contract(claim), predecessor=predecessor)
+            return claim
+
+    def committed_book_segment(self, *, manifest_id):
+        from .book_segments import committed_segment
+        with db.session() as session:
+            return committed_segment(session, manifest_id=manifest_id)
+
+    def book_segment_session(self, *, session_id):
+        from .book_segments import is_segment_session
+        with db.session() as session:
+            return is_segment_session(session, session_id=session_id)
+
+    def iter_book_segments(self, *, session_id):
+        from .book_segments import session_segments
+        with db.session() as session:
+            yield from session_segments(session, session_id=session_id)
 
     def next_session_event_ordinal(self, claim: StreamClaim) -> int:
         """Return the next append-only event ordinal for a claimed session."""
@@ -1280,6 +1318,7 @@ class PostgresMarketStructureRepository:
         received_at: Optional[datetime] = None,
         reason: Optional[str] = None,
         evidence: Optional[Mapping[str, Any]] = None,
+        _session=None,
     ) -> str:
         occurred = _utc(occurred_at)
         received = _utc(received_at or occurred)
@@ -1296,7 +1335,7 @@ class PostgresMarketStructureRepository:
         }
         evidence_hash = _stable_hash(material)
         event_id = _version_id("mse", material)
-        with db.session() as session:
+        with (db.session() if _session is None else nullcontext(_session)) as session:
             self._require_fence(session, claim)
             session.execute(
                 text(
@@ -2123,6 +2162,7 @@ class PostgresMarketStructureRepository:
         sequence_before: Optional[int] = None,
         sequence_after: Optional[int] = None,
         evidence: Optional[Mapping[str, Any]] = None,
+        _session=None,
     ) -> str:
         normalized = normalize_stream_quality_classification(classification)
         detected = _utc(detected_at)
@@ -2141,7 +2181,7 @@ class PostgresMarketStructureRepository:
         }
         evidence_hash = _stable_hash(material)
         event_id = _version_id("msq", material)
-        with db.session() as session:
+        with (db.session() if _session is None else nullcontext(_session)) as session:
             self._require_fence(session, claim)
             session.execute(
                 text(
@@ -2673,6 +2713,7 @@ class PostgresMarketStructureRepository:
         final_receive_ordinal: int,
         final_event_ordinal: int,
         final_sequence_num: Optional[int],
+        source_segment: dict | None = None,
     ) -> BookIngestionOutcome:
         """Persist canonical book Facts and operational state atomically."""
 
@@ -2733,79 +2774,109 @@ class PostgresMarketStructureRepository:
             from .market_lifecycle import market_storage_lifecycle_repository
             market_storage_lifecycle_repository.acquire_publication_lock(session)
             self._require_fence(session, claim, raw_mapping_access=True)
-            for fact in (*snapshot_rows, *batch_rows):
-                if fact.series_id != claim.series_id:
-                    raise ValueError(
-                        "market_l2_ingest_invalid: canonical Fact series mismatch"
-                    )
-                mapped = session.execute(
-                    text(
-                        "SELECT 1 FROM market.raw_archive_record_mappings "
-                        "WHERE raw_record_id = :raw_record_id LIMIT 1"
-                    ),
-                    {"raw_record_id": fact.event.raw_record_id},
-                ).scalar_one_or_none()
-                if mapped is None:
-                    raise ValueError(
-                        "market_l2_archive_incomplete: raw record is not acknowledged"
-                    )
+            from .book_segments import admit_segment, is_segment_session
+            segmented = is_segment_session(session, session_id=claim.session_id)
+            if segmented != claim.segmented_book or segmented != (source_segment is not None):
+                raise MarketStructureOwnershipError("market_book_segment_policy_changed")
+            if segmented:
+                from market_data.book_certification import book_contract
+                evidence = source_segment["evidence"]
+                if evidence["contract"] != book_contract(claim):
+                    raise MarketStructureOwnershipError("market_book_source_contract_changed")
+                facts = sorted((*canonical_snapshots, *canonical_batches), key=lambda fact: (
+                    fact.provenance["_qt_l2_evidence"]["receive_ordinal"],
+                    fact.provenance["_qt_l2_evidence"]["event_ordinal"],
+                ))
+                if (any(row.series_id != claim.series_id for row in (*snapshot_rows, *batch_rows))
+                        or evidence["state_hash"] != final_state_hash
+                        or evidence["lifecycle"] != lifecycle.value
+                        or evidence["checkpoint_ids"] != [item["checkpoint"].checkpoint_id
+                                                          for item in source_segment["checkpoints"]]
+                        or sorted(evidence["validity_ids"]) != sorted(row.version_id for row in validity_rows)):
+                    raise ValueError("market_book_segment_evidence_conflict")
+                for item in source_segment["checkpoints"]:
+                    self.commit_book_checkpoint(claim, **item, _session=session)
+                inserted, max_commit_seq = admit_segment(
+                    session, claim=claim, manifest_id=source_segment["manifest_id"],
+                    facts=tuple(facts), evidence=evidence,
+                )
+                if not inserted:
+                    return BookIngestionOutcome(0, len(snapshot_rows), 0, len(batch_rows), 0, max_commit_seq)
+                inserted_snapshots, inserted_batches = len(snapshot_rows), len(batch_rows)
+            else:
+                for fact in (*snapshot_rows, *batch_rows):
+                    if fact.series_id != claim.series_id:
+                        raise ValueError(
+                            "market_l2_ingest_invalid: canonical Fact series mismatch"
+                        )
+                    mapped = session.execute(
+                        text(
+                            "SELECT 1 FROM market.raw_archive_record_mappings "
+                            "WHERE raw_record_id = :raw_record_id LIMIT 1"
+                        ),
+                        {"raw_record_id": fact.event.raw_record_id},
+                    ).scalar_one_or_none()
+                    if mapped is None:
+                        raise ValueError(
+                            "market_l2_archive_incomplete: raw record is not acknowledged"
+                        )
 
-            if canonical_snapshots:
-                outcome = market_data_repo.ingest_l2_book_facts_in_session(
-                    session,
-                    series_id=claim.series_id,
-                    source_id=claim.source_id,
-                    facts=canonical_snapshots,
-                    request={
-                        "operation": "market_l2_snapshot_stream_canonicalization",
-                        "definition_id": claim.definition_id,
-                        "session_id": claim.session_id,
-                    },
-                    source_revision=claim.contract_version,
-                    allow_corrections=False,
-                    collection_fence=self._collection_fence(claim),
-                )
-                if (
-                    outcome.corrected_count != 0
-                    or outcome.inserted_count + outcome.noop_count
-                    != len(canonical_snapshots)
-                ):
-                    raise RuntimeError(
-                        "market_l2_ingest_corrupt: canonical snapshot outcome mismatch"
+                if canonical_snapshots:
+                    outcome = market_data_repo.ingest_l2_book_facts_in_session(
+                        session,
+                        series_id=claim.series_id,
+                        source_id=claim.source_id,
+                        facts=canonical_snapshots,
+                        request={
+                            "operation": "market_l2_snapshot_stream_canonicalization",
+                            "definition_id": claim.definition_id,
+                            "session_id": claim.session_id,
+                        },
+                        source_revision=claim.contract_version,
+                        allow_corrections=False,
+                        collection_fence=self._collection_fence(claim),
                     )
-                inserted_snapshots = outcome.inserted_count
-                noop_snapshots = outcome.noop_count
-                max_commit_seq = max(max_commit_seq, outcome.max_commit_seq)
+                    if (
+                        outcome.corrected_count != 0
+                        or outcome.inserted_count + outcome.noop_count
+                        != len(canonical_snapshots)
+                    ):
+                        raise RuntimeError(
+                            "market_l2_ingest_corrupt: canonical snapshot outcome mismatch"
+                        )
+                    inserted_snapshots = outcome.inserted_count
+                    noop_snapshots = outcome.noop_count
+                    max_commit_seq = max(max_commit_seq, outcome.max_commit_seq)
 
-            if canonical_batches:
-                batch_outcome = market_data_repo.ingest_l2_book_facts_in_session(
-                    session,
-                    series_id=claim.series_id,
-                    source_id=claim.source_id,
-                    facts=canonical_batches,
-                    request={
-                        "operation": "market_l2_mutation_stream_canonicalization",
-                        "definition_id": claim.definition_id,
-                        "session_id": claim.session_id,
-                    },
-                    source_revision=claim.contract_version,
-                    allow_corrections=False,
-                    collection_fence=self._collection_fence(claim),
-                )
-                if (
-                    batch_outcome.corrected_count != 0
-                    or batch_outcome.inserted_count + batch_outcome.noop_count
-                    != len(canonical_batches)
-                ):
-                    raise RuntimeError(
-                        "market_l2_ingest_corrupt: canonical mutation outcome mismatch"
+                if canonical_batches:
+                    batch_outcome = market_data_repo.ingest_l2_book_facts_in_session(
+                        session,
+                        series_id=claim.series_id,
+                        source_id=claim.source_id,
+                        facts=canonical_batches,
+                        request={
+                            "operation": "market_l2_mutation_stream_canonicalization",
+                            "definition_id": claim.definition_id,
+                            "session_id": claim.session_id,
+                        },
+                        source_revision=claim.contract_version,
+                        allow_corrections=False,
+                        collection_fence=self._collection_fence(claim),
                     )
-                inserted_batches = batch_outcome.inserted_count
-                noop_batches = batch_outcome.noop_count
-                max_commit_seq = max(
-                    max_commit_seq,
-                    batch_outcome.max_commit_seq,
-                )
+                    if (
+                        batch_outcome.corrected_count != 0
+                        or batch_outcome.inserted_count + batch_outcome.noop_count
+                        != len(canonical_batches)
+                    ):
+                        raise RuntimeError(
+                            "market_l2_ingest_corrupt: canonical mutation outcome mismatch"
+                        )
+                    inserted_batches = batch_outcome.inserted_count
+                    noop_batches = batch_outcome.noop_count
+                    max_commit_seq = max(
+                        max_commit_seq,
+                        batch_outcome.max_commit_seq,
+                    )
 
             for validity in validity_rows:
                 inserted_validity += int(
@@ -2897,13 +2968,30 @@ class PostgresMarketStructureRepository:
                     )
                 )
 
-            _advance_book_fact_rollup(
-                session,
-                series_id=claim.series_id,
-                expected_new_fact_count=(
-                    inserted_snapshots + inserted_batches
-                ),
-            )
+            if segmented:
+                _increment_book_operational_rollup(
+                    session, series_id=claim.series_id, snapshot_delta=inserted_snapshots,
+                    batch_delta=inserted_batches,
+                    mutation_delta=sum(len(row.event.mutations) for row in batch_rows),
+                    fact_high_water_commit_seq=max_commit_seq,
+                )
+                for quality, link in source_segment["quality"]:
+                    quality_id = self.record_quality_event(claim, **quality, _session=session)
+                    if link:
+                        self.link_book_quality_event(
+                            claim, quality_event_id=quality_id, **link, _session=session)
+                self.append_session_event(
+                    claim, event_ordinal=source_segment["event_ordinal"],
+                    connection_epoch=final_connection_epoch, event_type="book_segment_canonicalized",
+                    occurred_at=datetime.fromisoformat(evidence["known_at"]),
+                    evidence={**source_segment["completion"], "book_ingest_commit_seq": max_commit_seq},
+                    _session=session,
+                )
+            else:
+                _advance_book_fact_rollup(
+                    session, series_id=claim.series_id,
+                    expected_new_fact_count=inserted_snapshots + inserted_batches,
+                )
 
             session.execute(
                 text(
@@ -2965,6 +3053,7 @@ class PostgresMarketStructureRepository:
         encoded: EncodedBookCheckpoint,
         acknowledgement: ArchiveObjectAcknowledgement,
         source_manifest_ids: Sequence[str],
+        _session=None,
     ) -> bool:
         if (
             claim.contract_version != L2_BOOK_FACT_VERSION
@@ -2988,7 +3077,7 @@ class PostgresMarketStructureRepository:
         manifests = tuple(dict.fromkeys(str(value) for value in source_manifest_ids))
         if not manifests:
             raise ValueError("market_book_checkpoint_commit_invalid: source manifests required")
-        with db.session() as session:
+        with (db.session() if _session is None else nullcontext(_session)) as session:
             self._require_fence(session, claim)
             _require_book_operational_rollup(
                 session,
@@ -3102,8 +3191,9 @@ class PostgresMarketStructureRepository:
         validity_interval_id: str,
         link_role: str,
         known_at: datetime,
+        _session=None,
     ) -> None:
-        with db.session() as session:
+        with (db.session() if _session is None else nullcontext(_session)) as session:
             self._require_fence(session, claim)
             session.execute(
                 text(
