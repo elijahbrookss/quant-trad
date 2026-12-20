@@ -10,7 +10,7 @@ from typing import Any
 
 from core.execution_control import execution_checkpoint, consume_execution_resource
 
-from market_data.book_calculation import BOOK_CALCULATION, calculate_book_window
+from market_data.book_calculation import BOOK_CALCULATION, BookResponseRequest, calculate_book_window
 from market_data.market_state import MarketStateValuationContract
 from market_data.range_evidence import is_complete_range_evidence, utc
 from market_data.contracts import (
@@ -326,6 +326,8 @@ def prepare_book_calculation(
     bands_bps: tuple[int, ...],
     calculation: str,
     storage_root=None,
+    response: BookResponseRequest | None = None,
+    store: MarketDataStore = market_data_repo,
 ) -> dict[str, Any]:
     """Build provider-free research evidence for explicit retention by a consumer.
 
@@ -343,7 +345,7 @@ def prepare_book_calculation(
             market_structure.certified_book_spans(**source),
             definition_id=definition_id, session_id=session_id, series_id=series_id,
             start=start, end=end, cutoff=cutoff, as_of_commit_seq=as_of_commit_seq,
-            contract=contract, bands_bps=bands_bps,
+            contract=contract, bands_bps=bands_bps, response=response, store=store,
         )
     computed_at = _iso(datetime.now(timezone.utc))
     encoded = json.dumps(values, default=_book_scalar, allow_nan=False, separators=(",", ":"))
