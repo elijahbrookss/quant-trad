@@ -6,7 +6,7 @@ from pathlib import Path
 from sqlalchemy import text
 
 from market_data.fact_archive import _json_bytes
-from .book_segments import _SELECT, _read, installed, object_key, body_relation
+from .book_segments import _SELECT, _read, installed, object_key, body_relation, require_directory_placement
 
 
 def has_segments(session, day):
@@ -56,6 +56,7 @@ def verify_day(archive, session, day, generic_hash, *, objects, limits, check_bu
     if not has_segments(session, day):
         return generic_hash
     from ...market.book_projection import VERIFIER_VERSION
+    require_directory_placement(session)
     if not retired:
         _attached(session, day)
     # One small commitment per segment. Do not bring live book payloads or event vectors

@@ -31,6 +31,15 @@ def has_segment_owner(session, *, definition_id):
         {"d": definition_id}))
 
 
+def require_directory_placement(session):
+    from portal.backend.db.cold_history_models import _assert_hdd_placement
+    from .cold_history import cold_layout_active
+    if cold_layout_active(session):
+        _assert_hdd_placement(session, (
+            "book_segment_sessions", "book_segments", "book_segment_certificates",
+        ), "book_history_placement_required")
+
+
 def bind_session(session, *, claim, contract, predecessor=None):
     """A new empty stream, or the terminal successor of an already managed session.
 
@@ -38,6 +47,7 @@ def bind_session(session, *, claim, contract, predecessor=None):
     This entry point cannot convert an existing deployment implicitly.
     """
     event_id(claim.session_id, 0, 1, 0)
+    require_directory_placement(session)
     session.execute(text("SELECT pg_advisory_xact_lock(:series)"), {"series": claim.series_id})
     current = session.execute(text("""
         SELECT b.* FROM market.book_segment_sessions b
@@ -98,7 +108,10 @@ def _read(row, store=None):
     else:
         raise RuntimeError("book_hot_body_missing")
     segment = BookSegment.decode(data, row["digest"])
-    if (len(data) != row["byte_count"] or _members(segment) != row["members"]
+    times = [r.fact.observation_time for r in segment.records]
+    if (row["first_observation_at"] != min(times, default=None)
+            or row["last_observation_at"] != max(times, default=None)
+            or len(data) != row["byte_count"] or _members(segment) != row["members"]
             or segment.evidence["terminal"] != row["terminal"]
             or segment.evidence["contract"] != row["contract"]
             or any(getattr(segment, key) != row[key] for key in (
@@ -255,16 +268,25 @@ def admit_segment(session, *, claim, manifest_id, facts, evidence):
 def rows_by_id(session, ids, store_factory):
     """Resolve exact positions, decode each relevant segment once per input batch."""
     groups = defaultdict(set)
-    for identity in ids:
-        sid, epoch, receive, _ = parse_event_id(identity)
-        manifest = session.scalar(text("""
-            SELECT manifest_id FROM market.book_segments WHERE session_id=:sid AND
-              connection_epoch=:epoch AND first_receive_ordinal<=:receive AND last_receive_ordinal>=:receive
-            ORDER BY first_receive_ordinal DESC LIMIT 1
-        """), {"sid": sid, "epoch": epoch, "receive": receive})
-        if not manifest:
-            raise RuntimeError("book_identity_missing")
-        groups[manifest].add(identity)
+    keys = list(ids)
+    for start in range(0, len(keys), 1000):
+        batch = keys[start:start + 1000]
+        positions = [parse_event_id(key) for key in batch]
+        rows = session.execute(text("""
+            SELECT p.idx,latest.manifest_id,latest.last_receive_ordinal >= p.ordinal AS covered
+            FROM unnest(CAST(:sids AS text[]), CAST(:epochs AS integer[]), CAST(:ords AS bigint[]))
+                WITH ORDINALITY AS p(sid,epoch,ordinal,idx)
+            LEFT JOIN LATERAL (
+                SELECT manifest_id,last_receive_ordinal FROM market.book_segments
+                WHERE session_id=p.sid AND connection_epoch=p.epoch AND first_receive_ordinal<=p.ordinal
+                ORDER BY first_receive_ordinal DESC LIMIT 1
+            ) latest ON true
+        """), {"sids": [p[0] for p in positions], "epochs": [p[1] for p in positions],
+               "ords": [p[2] for p in positions]})
+        for row in rows:
+            if not row.covered:
+                raise RuntimeError("book_identity_missing")
+            groups[row.manifest_id].add(batch[row.idx-1])
     found = {}
     for manifest, selected in groups.items():
         row = session.execute(text(_SELECT+" WHERE s.manifest_id=:id"), {"id": manifest}).mappings().one()
@@ -272,7 +294,7 @@ def rows_by_id(session, ids, store_factory):
         for record in seg.records:
             if record.fact_version_id in selected:
                 found[record.fact_version_id] = record_to_storage_row(record, series_dimensions=seg.dimensions)
-    if set(found) != set(ids):
+    if set(found) != set(keys):
         raise RuntimeError("book_position_not_accepted")
     return found
 
