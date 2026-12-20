@@ -236,7 +236,10 @@ def admit_segment(session, *, claim, manifest_id, facts, evidence):
     elif epoch == last.connection_epoch:
         valid = not last.terminal and first == last.last_receive_ordinal + 1
     else:
-        valid = last.terminal and epoch == last.connection_epoch + 1 and first == 1
+        from .market_structure import require_empty_book_epochs
+        require_empty_book_epochs(session, session_id=claim.session_id,
+                                  previous_epoch=last.connection_epoch, current_epoch=epoch)
+        valid = last.terminal and first == 1
     if not valid:
         raise RuntimeError("book_segment_noncontiguous")
     day = current_fact_storage_day(session)

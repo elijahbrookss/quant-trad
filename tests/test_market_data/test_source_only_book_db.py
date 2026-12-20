@@ -37,7 +37,7 @@ def managed(storage, tmp_path, monkeypatch):
     repo.upsert_stream_definition(
         definition_id="book-admission", source_id=source_id, series_id=series_id,
         provider=source.provider, venue=source.venue, provider_product_id="BTC-USD",
-        channels=("level2",), auth_mode="public", contract_version="market.l2_book.v1",
+        channels=("level2", "heartbeats"), auth_mode="public", contract_version="market.l2_book.v1",
         max_spool_bytes=1024**3, max_segment_bytes=1024**2,
         config={"product_definition_version_id": "segments.product.v1",
                 "provider_size_unit": "base", "base_currency": "BTC", "quote_currency": "USD"},
@@ -244,3 +244,76 @@ def test_interrupt_rejects_unacknowledged_spool(storage, managed, tmp_path):
             object_store=f.store,
         )
     assert f.repo.book_interruption(session_id=f.claim.session_id) is None
+
+
+def test_managed_runtime_reconnect_after_empty_epoch(storage, managed, tmp_path, monkeypatch):
+    """Drive the real lease, spool, queue, source projection, replay and certificate."""
+    import asyncio
+    from datetime import datetime, UTC
+    from data_providers.streams.contracts import ProviderRawMessage
+    from portal.backend.service.market.book_projection import certify_next_book_segment
+    from tests.test_market_data.test_continuous_stream_collector import _captured_l2_frames
+
+    f = managed
+    f.repo.release(f.claim)
+    monkeypatch.setattr(collector, "configured_working_root", lambda root: root)
+    monkeypatch.setattr(collector, "require_configured_working_mount", lambda _: None)
+    transport = collector.CoinbaseContinuousTransportAdapter()
+
+    class TransportFixture:
+        epoch = -1
+        stopped = False
+
+        async def connect(self):
+            self.epoch += 1
+            return self.epoch
+
+        async def subscribe(self, subscriptions):
+            assert subscriptions
+
+        async def close(self):
+            pass
+
+        async def raw_messages(self):
+            if self.epoch != 1:
+                for i, frame in enumerate(_captured_l2_frames(), 1):
+                    yield ProviderRawMessage.build(
+                        provider="COINBASE", venue="COINBASE_DIRECT",
+                        stream_session_id=self.claim.session_id, connection_epoch=self.epoch,
+                        receive_ordinal=i, received_at=datetime.now(UTC), raw_frame=frame,
+                    )
+            if self.epoch >= 2:
+                self.stopped = True
+
+    stream = TransportFixture()
+
+    def connect_fixture(claim):
+        stream.claim = claim
+        return stream
+
+    monkeypatch.setattr(transport, "create_stream", connect_fixture)
+    result = asyncio.run(asyncio.wait_for(f.runtime.run(
+        definition_id=f.claim.definition_id, owner_id="fake-provider",
+        stop_requested=lambda: stream.stopped, bounded_validation=True,
+        storage_root=tmp_path, projection=f.projection, transport=transport,
+        segment_source_only=True,
+    ), timeout=45))
+    assert result["raw_records"] == 4
+    assert result["reconnects"] == 2
+    assert result["book_features"] == result["spool_backlog_bytes"] == 0
+    assert result["book_snapshots"] == result["book_batches"] == 2
+    assert f.repo.book_interruption(session_id=f.claim.session_id)["evidence"]["digest"] is None
+    segments = list(f.repo.iter_book_segments(session_id=result["session_id"]))
+    epochs = {segment.connection_epoch for segment in segments}
+    assert epochs == {0, 2}
+    replay = f.service.replay_book_session(
+        definition_id=f.claim.definition_id, session_id=result["session_id"], storage_root=tmp_path)
+    assert replay["transport_invalidation_count"] == 1
+    assert replay["raw_record_count"] == 4
+    with storage.database.session() as session:
+        day = session.scalar(text("SELECT min(storage_day) FROM market.book_segments"))
+        for segment in segments:
+            assert certify_next_book_segment(session, store=f.store, day=day) == segment.manifest_id
+        assert certify_next_book_segment(session, store=f.store, day=day) is None
+    with pytest.raises(RuntimeError, match="unproven_empty_epoch"):
+        f.repo.require_empty_book_epochs(session_id=result["session_id"], previous_epoch=0, current_epoch=3)
