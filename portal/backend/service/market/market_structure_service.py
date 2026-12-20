@@ -2451,7 +2451,7 @@ class MarketStructureService:
         window: dict | None = None,
     ) -> Iterator[CertifiedBookSpan]:
         """Stream a verified prefix of one managed book without generating research outputs."""
-        from .book_projection import certified_projections, certified_window, prefix_hash
+        from .book_projection import VERIFIER_VERSION, certified_projections, certified_window, prefix_hash
 
         store = FilesystemRawArchiveObjectStore(Path(storage_root).expanduser().resolve() / "objects")
         scope = dict(definition_id=definition_id, session_id=session_id, store=store)
@@ -2472,6 +2472,7 @@ class MarketStructureService:
                 known_at=at, states=tuple(project.states),
                 closures=tuple(v for v in project.validity if v.closing_position is not None),
                 max_commit_seq=high_water, source_hash=segment.digest, prefix_hash=chain,
+                verifier_version=VERIFIER_VERSION,
                 contract_hash=_stable_hash(contract), valuation_hash=valuation.material_hash,
                 trade_series_id=contract["config"].get("trade_series_id"),
                 interruption=project.interruption, interrupted_at=project.interrupted_at,

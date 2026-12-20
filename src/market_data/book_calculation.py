@@ -172,13 +172,13 @@ def calculate_book_window(
         execution_checkpoint()
         if span.max_commit_seq > as_of_commit_seq or span.known_at > cutoff:
             break
-        if (span.series_id != series_id or span.session_id != session_id
+        if (not span.verifier_version or span.series_id != series_id or span.session_id != session_id
                 or span.valuation_hash != binding["valuation_hash"]
                 or not 1 <= span.first_receive_ordinal <= span.last_receive_ordinal
                 or not span.first_received_at <= span.last_received_at <= span.known_at):
             raise ValueError("book_calculation_invalid: session, receipt or valuation mismatch")
         if previous is not None and (
-            span.contract_hash != previous.contract_hash
+            span.contract_hash != previous.contract_hash or span.verifier_version != previous.verifier_version
             or span.connection_epoch < previous.connection_epoch
             or (span.connection_epoch == previous.connection_epoch
                 and span.first_receive_ordinal != previous.last_receive_ordinal + 1)
@@ -195,7 +195,7 @@ def calculate_book_window(
             "last": span.last_receive_ordinal, "max_commit_seq": span.max_commit_seq,
             "known_at": iso(span.known_at), "source_hash": _checked_identity(span.source_hash),
             "contract_hash": _checked_identity(span.contract_hash),
-            "prefix_hash": _checked_identity(span.prefix_hash),
+            "prefix_hash": _checked_identity(span.prefix_hash), "verifier_version": span.verifier_version,
         }
         bounds = [state.effective_at for state in span.states]
         close_watermark = span.known_at

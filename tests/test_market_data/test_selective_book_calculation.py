@@ -24,6 +24,7 @@ def _span(*states, first=1, last=1, commit=5, seen=2, epoch=1, closures=()):
         known_at=BASE + timedelta(seconds=seen), states=states, closures=closures,
         max_commit_seq=commit, source_hash=f"{last:064x}",
         prefix_hash="b" * 64, contract_hash="a" * 64, valuation_hash=_contract().material_hash,
+        verifier_version="market.book.source.v1",
     )
 
 
@@ -228,3 +229,30 @@ def test_response_binds_flow_trade_revision_and_book_horizon():
     records[30] = record(30, 11, canonicalize_trade_flow_feature(wrong))
     with pytest.raises(ValueError, match="exact directed trades"):
         _prepare(span, **args)
+
+
+def test_verified_window_skips_long_prefix_but_keeps_late_events_and_checks_source_chain():
+    from portal.backend.service.market.book_projection import _window_manifests, prefix_hash
+
+    rows = []
+    prior = chain = None
+    for ordinal in range(1000):
+        digest = f"{ordinal:064x}"
+        chain = prefix_hash(chain, digest)
+        # The last update is late, after a segment with no qualifying events.
+        effective = BASE + timedelta(seconds=997 if ordinal == 999 else ordinal)
+        rows.append((ordinal, digest, {
+            "digest": digest, "prefix_hash": chain, "predecessor_digest": prior,
+            "known_at": (BASE + timedelta(seconds=ordinal + 1)).isoformat(),
+            "max_commit_seq": ordinal + 1, "effective_bounds": [effective.isoformat()] * 2,
+        }))
+        prior = digest
+    args = dict(start=BASE + timedelta(seconds=997), end=BASE + timedelta(seconds=998),
+                cutoff=BASE + timedelta(seconds=1000), commit=1000, marker=None)
+    assert [id_ for id_, _ in _window_manifests(rows, **args)] == [997, 998, 999]
+    assert [id_ for id_, _ in _window_manifests(rows, **(args | {"commit": 999}))] == [997]
+    assert _window_manifests([*rows, (1000, "tail", None)], **args) is None
+    with pytest.raises(RuntimeError, match="certificate_chain_changed"):
+        _window_manifests(rows[:3] + rows[4:], **args)
+    with pytest.raises(ValueError, match="limit"):
+        _window_manifests(rows, **(args | {"start": BASE}))
