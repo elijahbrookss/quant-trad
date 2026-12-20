@@ -525,6 +525,104 @@ def _book_position_from_material(value: Mapping[str, Any]) -> BookSourcePosition
     )
 
 
+class BookCertificationScope:
+    """Bounded replay inputs under the existing maintenance transaction."""
+
+    def __init__(self, session, *, day, version, store):
+        self.session, self.version, self.store = session, version, store
+        self.pending = session.scalar(text("""
+            SELECT s.manifest_id FROM market.book_segments s
+            WHERE s.storage_day=:day AND NOT EXISTS (
+                SELECT FROM market.book_segment_certificates c
+                WHERE c.manifest_id=s.manifest_id AND c.verifier_version=:v AND c.digest=s.digest)
+            ORDER BY s.session_id,s.connection_epoch,s.first_receive_ordinal LIMIT 1
+        """), {"day": day, "v": version})
+
+    def load(self, manifest_id):
+        from .book_segments import _raw_scope, committed_segment
+
+        segment = committed_segment(self.session, manifest_id=manifest_id, store=self.store)
+        raw, mapped = _raw_scope(self.session, segment, manifest_id)
+        if any(raw[field] != getattr(segment, field) for field in (
+                "connection_epoch", "first_receive_ordinal", "last_receive_ordinal")):
+            raise RuntimeError("market_book_raw_scope_changed")
+        return segment, raw, mapped
+
+    def previous(self, segment):
+        row = self.session.execute(text("""
+            SELECT s.*, c.receipt FROM market.book_segments s
+            LEFT JOIN market.book_segment_certificates c ON s.manifest_id=c.manifest_id
+                AND c.digest=s.digest AND c.verifier_version=:v
+            WHERE s.session_id=:sid AND (s.connection_epoch,s.first_receive_ordinal)<(:ep,:first)
+            ORDER BY s.connection_epoch DESC,s.first_receive_ordinal DESC LIMIT 1
+        """), {"sid": segment.session_id, "ep": segment.connection_epoch,
+               "first": segment.first_receive_ordinal, "v": self.version}).mappings().one_or_none()
+        if row is None:
+            if segment.first_receive_ordinal != 1:
+                raise RuntimeError("market_book_missing_prefix")
+            return None
+        if not row["receipt"] or row["receipt"]["digest"] != row["digest"]:
+            raise RuntimeError("market_book_predecessor_uncertified")
+        if row["connection_epoch"] == segment.connection_epoch:
+            contiguous = not row["terminal"] and row["last_receive_ordinal"] + 1 == segment.first_receive_ordinal
+        else:
+            contiguous = (row["terminal"] and row["connection_epoch"] + 1 == segment.connection_epoch
+                          and segment.first_receive_ordinal == 1)
+        if not contiguous:
+            raise RuntimeError("market_book_segment_discontinuity")
+        return row["receipt"]
+
+    def checkpoint(self, checkpoint_id):
+        row = self.checkpoints([checkpoint_id])[checkpoint_id]
+        opening = self.session.execute(text("""
+            SELECT * FROM market.book_validity_interval_versions
+            WHERE interval_id=:interval AND revision=1
+        """), {"interval": row["validity_interval_id"]}).mappings().one()
+        return row, opening
+
+    def checkpoints(self, ids):
+        if not ids:
+            return {}
+        rows = self.session.execute(text("""
+            SELECT * FROM market.book_checkpoint_manifests WHERE id=ANY(:ids)
+        """), {"ids": ids}).mappings()
+        return {row["id"]: row for row in rows}
+
+    def prior_segments(self, segment, *, first=1, sequence=None):
+        predicate = "" if sequence is None else """
+            AND (c.receipt->>'min_sequence')::bigint <= :seq
+            AND (c.receipt->>'max_sequence')::bigint >= :seq"""
+        rows = self.session.execute(text(f"""
+            SELECT s.manifest_id FROM market.book_segments s
+            JOIN market.book_segment_certificates c ON s.manifest_id=c.manifest_id
+                AND s.digest=c.digest AND c.verifier_version=:v
+            WHERE s.session_id=:sid AND s.connection_epoch=:ep
+                AND s.last_receive_ordinal>=:start AND s.first_receive_ordinal<:stop
+                {predicate} ORDER BY s.first_receive_ordinal
+        """).execution_options(yield_per=4), {
+            "sid": segment.session_id, "ep": segment.connection_epoch, "start": first,
+            "stop": segment.first_receive_ordinal, "v": self.version, "seq": sequence,
+        })
+        try:
+            for manifest_id in rows.scalars():
+                yield self.load(manifest_id)
+        finally:
+            rows.close()
+
+    def save(self, segment, receipt):
+        self.session.execute(text("""
+            INSERT INTO market.book_segment_certificates(manifest_id,verifier_version,digest,receipt)
+            VALUES (:id,:v,:digest,CAST(:receipt AS jsonb)) ON CONFLICT DO NOTHING
+        """), {"id": segment.manifest_id, "v": self.version, "digest": segment.digest,
+               "receipt": json.dumps(receipt)})
+        saved = self.session.scalar(text("""
+            SELECT receipt FROM market.book_segment_certificates
+            WHERE manifest_id=:id AND verifier_version=:v AND digest=:digest
+        """), {"id": segment.manifest_id, "v": self.version, "digest": segment.digest})
+        if saved != receipt:
+            raise RuntimeError("market_book_certificate_conflict")
+
+
 class PostgresMarketStructureRepository:
     """One transactional authority for stream facts and projections."""
 
@@ -1189,10 +1287,10 @@ class PostgresMarketStructureRepository:
         with db.session() as session:
             return is_segment_session(session, session_id=session_id)
 
-    def iter_book_segments(self, *, session_id):
+    def iter_book_segments(self, *, session_id, store=None):
         from .book_segments import session_segments
         with db.session() as session:
-            yield from session_segments(session, session_id=session_id)
+            yield from session_segments(session, session_id=session_id, store=store)
 
     def next_session_event_ordinal(self, claim: StreamClaim) -> int:
         """Return the next append-only event ordinal for a claimed session."""

@@ -94,3 +94,25 @@ def test_segment_admission_and_source_replay(storage, managed, tmp_path):
     assert replay["checkpoint_delta_equal"] is True
     assert replay["features"]["persisted_equal"] is None
     assert replay["mutation_batch_count"] == 1
+
+    from portal.backend.service.market.book_projection import certify_next_book_segment
+    with storage.database.session() as session:
+        day = session.scalar(text("SELECT min(storage_day) FROM market.book_segments"))
+        first = certify_next_book_segment(session, store=f.store, day=day)
+        assert first
+        session.rollback()
+    for expected in (first, True, None):
+        with storage.database.session() as session:
+            result = certify_next_book_segment(session, store=f.store, day=day)
+            if expected is True:
+                assert result and result != first
+            else:
+                assert result == expected
+    with storage.database.session() as session:
+        receipts = session.scalars(text("""
+            SELECT c.receipt FROM market.book_segment_certificates c
+            JOIN market.book_segments s USING(manifest_id) ORDER BY s.first_receive_ordinal
+        """)).all()
+        assert len(receipts) == 2
+        assert receipts[0]["digest"] == receipts[1]["predecessor_digest"]
+        assert receipts[0]["checkpoint_ids"] == [receipts[1]["checkpoint_id"]]

@@ -145,6 +145,7 @@ def reduce_frames(
     reducer: Level2BookReconstructor, records: Sequence[RawStreamRecord], *,
     before=(), after=(), last_sequence_num=None, terminal=False,
     stored=None, previous_clock=None, include_states=True, check_delta=None,
+    skip_through=None, hydrate=None,
 ) -> BookProjection:
     first = records[0]
     contract = reducer.contract
@@ -152,6 +153,14 @@ def reduce_frames(
     last_position = None
     closed_at = None
     decisions = []
+    skip_decisions = 0
+    if skip_through is not None:
+        # A verified checkpoint already includes the snapshot/update at its cut.
+        # Replay only later decisions, including terminal controls on that frame.
+        skip_decisions = sum(
+            (item["receive_ordinal"], item["event_ordinal"]) <= skip_through
+            for item in stored["decisions"]
+        )
     if stored is not None:
         if _raw_digest(records) != stored["raw_hash"]:
             raise RuntimeError("market_book_segment_raw_mismatch")
@@ -237,6 +246,8 @@ def reduce_frames(
             None,
         )
         for quality in quality_by_ordinal.get(record.receive_ordinal, []):
+            if skip_through and record.receive_ordinal <= skip_through[0]:
+                continue
             if not bool(quality.get("invalidating")):
                 direct_quality.append(quality)
                 continue
@@ -272,6 +283,18 @@ def reduce_frames(
                 "market_l2_update",
             }:
                 continue
+            if skip_through:
+                ordinal = int(event.payload.get("event_ordinal") or 0)
+                if (record.receive_ordinal, ordinal) <= skip_through:
+                    max_event_ordinal_by_receive[record.receive_ordinal] = ordinal
+                    if (hydrate and event.payload.get("updates")):
+                        prior = translate_coinbase_l2_event(
+                            event, raw_record=record, contract=contract, accepted_at=record.received_at,
+                        )
+                        hydrate(prior)
+                        if reducer.previous_delivery(prior) is None:
+                            reducer.remember_delivery(prior, prior.provider_material_hash)
+                    continue
             empty_snapshot = _empty_level2_snapshot_boundary(
                 event=event,
                 record=record,
@@ -314,9 +337,9 @@ def reduce_frames(
                 continue
             accepted_at = datetime.now(UTC)
             if stored is not None:
-                if len(decisions) >= len(stored["decisions"]):
+                if skip_decisions + len(decisions) >= len(stored["decisions"]):
                     raise RuntimeError("market_book_decision_missing")
-                accepted_at = datetime.fromisoformat(stored["decisions"][len(decisions)]["accepted_at"])
+                accepted_at = datetime.fromisoformat(stored["decisions"][skip_decisions + len(decisions)]["accepted_at"])
             elif previous_clock is not None:
                 probe = translate_coinbase_l2_event(
                     event, raw_record=record, contract=contract, accepted_at=record.received_at)
@@ -332,6 +355,9 @@ def reduce_frames(
                 max_event_ordinal_by_receive.get(record.receive_ordinal, -1),
             )
             prior_lifecycle = reducer.lifecycle
+            if hydrate:
+                hydrate(fact)
+            prior = reducer.previous_delivery(fact) if check_delta else None
             result = reducer.process(fact)
             decisions.append({
                 "receive_ordinal": record.receive_ordinal, "event_ordinal": fact.position.event_ordinal,
@@ -339,7 +365,7 @@ def reduce_frames(
                 "quality_hashes": [item.evidence_hash for item in result.quality],
             })
             if check_delta:
-                check_delta("process", result, fact)
+                check_delta("process", result, fact, prior=prior)
             collect(result)
             last_position = fact.position
             if (
@@ -423,7 +449,12 @@ def reduce_frames(
         "state_hash": reducer.current_state_hash,
         "lifecycle": reducer.lifecycle.value,
     }
-    if stored is not None and any(stored[key] != value for key, value in evidence.items()):
+    if skip_through:
+        if (stored["decisions"][skip_decisions:] != decisions
+                or stored["state_hash"] != reducer.current_state_hash
+                or stored["lifecycle"] != reducer.lifecycle.value):
+            raise RuntimeError("market_book_checkpoint_tail_mismatch")
+    elif stored is not None and any(stored[key] != value for key, value in evidence.items()):
         raise RuntimeError("market_book_source_reconciliation_failed")
     return BookProjection(
         snapshots, batches, validity_versions, book_checkpoints, valid_states,
@@ -487,6 +518,25 @@ def _certify_checkpoint(reducer, checkpoint, expected, store):
     )
 
 
+def _check_deltas(reducer, checkpoints, store):
+    resumed = None
+    def check_delta(method, expected, *args, prior=None, **kwargs):
+        nonlocal resumed
+        if resumed is not None:
+            if prior is not None:
+                resumed.remember_delivery(args[0], prior)
+            replayed = getattr(resumed, method)(*args, **kwargs)
+            if (replayed != expected or resumed.current_state_hash != reducer.current_state_hash
+                    or resumed.lifecycle != reducer.lifecycle):
+                raise RuntimeError("market_book_replay_invalid: checkpoint-plus-delta differs")
+        for checkpoint in expected.checkpoints:
+            resumed = _certify_checkpoint(
+                reducer, checkpoint, checkpoints.pop(checkpoint.checkpoint_id, None), store,
+            )
+
+    return check_delta
+
+
 def certified_projections(repository, *, definition_id, session_id, store, stop_before=None):
     """Walk a committed session and independently reproduce its typed admissions.
 
@@ -498,23 +548,11 @@ def certified_projections(repository, *, definition_id, session_id, store, stop_
     scope = dict(definition_id=definition_id, session_id=session_id)
     frames = _read_frames(repository.list_session_manifests(**scope), store)
     checkpoints = {row["id"]: row for row in repository.list_book_checkpoints(**scope)}
-    frozen = previous = resumed = None
+    frozen = previous = None
     last_seq = 0
     known_at = None
 
-    def check_delta(method, expected, *args, **kwargs):
-        nonlocal resumed
-        if resumed is not None:
-            replayed = getattr(resumed, method)(*args, **kwargs)
-            if (replayed != expected or resumed.current_state_hash != reducer.current_state_hash
-                    or resumed.lifecycle != reducer.lifecycle):
-                raise RuntimeError("market_book_replay_invalid: checkpoint-plus-delta differs")
-        for checkpoint in expected.checkpoints:
-            resumed = _certify_checkpoint(
-                reducer, checkpoint, checkpoints.pop(checkpoint.checkpoint_id, None), store,
-            )
-
-    for segment in repository.iter_book_segments(session_id=session_id):
+    for segment in repository.iter_book_segments(session_id=session_id, store=store):
         if segment.definition_id != definition_id or segment.session_id != session_id:
             raise RuntimeError("market_book_replay_invalid: session scope changed")
         if stop_before and (segment.connection_epoch, segment.first_receive_ordinal) >= stop_before:
@@ -533,7 +571,7 @@ def certified_projections(repository, *, definition_id, session_id, store, stop_
                 raise RuntimeError("market_book_replay_invalid: unclosed or reordered epoch")
             product, _ = unpack_book_contract(contract)
             reducer = Level2BookReconstructor(series_id=segment.series_id, contract=product)
-            resumed = None
+            check_delta = _check_deltas(reducer, checkpoints, store)
         elif previous.evidence["terminal"] or previous.last_receive_ordinal + 1 != segment.first_receive_ordinal:
             raise RuntimeError("market_book_replay_invalid: segment discontinuity")
         records = []
@@ -551,15 +589,146 @@ def certified_projections(repository, *, definition_id, session_id, store, stop_
         for batch in objects:
             batch.assert_unchanged()
         at = datetime.fromisoformat(evidence["known_at"])
-        if (at.tzinfo is None or known_at is not None and at < known_at
-                or segment.records and segment.records[0].market_commit_seq <= last_seq
-                or any(r.received_at > at for r in records)
-                or any(row.fact.known_at > at for row in segment.records)
-                or any(v.known_at > at for v in project.validity)):
-            raise RuntimeError("market_book_replay_invalid: noncausal source receipt")
+        _check_clock(segment, project, records, at, last_seq, known_at)
         last_seq = max(last_seq, segment.max_commit_seq)
         known_at = at
         previous = segment
         yield segment, project, records, reducer, last_seq, known_at
     if not stop_before and (previous is None or checkpoints or next(frames, None) is not None):
         raise RuntimeError("market_book_replay_invalid: unaccounted raw or checkpoint scope")
+
+
+def _check_clock(segment, project, records, at, last_seq, known_at):
+    if (at.tzinfo is None or known_at is not None and at < known_at
+            or segment.records and segment.records[0].market_commit_seq <= last_seq
+            or any(r.received_at > at for r in records)
+            or any(row.fact.known_at > at for row in segment.records)
+            or any(v.known_at > at for v in project.validity)
+            or any(q.known_at > at for q in project.book_quality)
+            or any(datetime.fromisoformat(q["detected_at"]) > at for q in segment.evidence["controls"])
+            or any(datetime.fromisoformat(q["accepted_at"]) > at for q in segment.evidence["decisions"])):
+        raise RuntimeError("market_book_replay_invalid: noncausal source receipt")
+
+
+VERIFIER_VERSION = "market.book.source.v1"
+
+
+def _mapped_frames(store, segment, raw, mapped):
+    frames = [record for record, _ in _read_frames([raw], store)]
+    if any(record.session_id != segment.session_id or record.definition_id != segment.definition_id
+           or record.provider_product_id != segment.evidence["contract"]["provider_product_id"]
+           or mapped[record.receive_ordinal] != record.raw_record_id for record in frames):
+        raise RuntimeError("market_book_raw_mapping_mismatch")
+    return frames
+
+
+def _delivery_lookup(scope, segment, reducer, highwater, sequences):
+    # A book checkpoint has typed levels but no epoch-wide duplicate registry.
+    # Only consult prior certified raw when a sequence can predate the checkpoint.
+    def hydrate(fact):
+        pos = fact.position
+        sequence = pos.provider_sequence_num
+        if sequence is None:
+            return
+        sequences.append(sequence)
+        if highwater is None or sequence > highwater or reducer.previous_delivery(fact) is not None:
+            return
+        parser = CoinbaseMessageParser(symbol_by_product_id={
+            pos.provider_product_id: pos.provider_product_id,
+        })
+        for prior in scope.prior_segments(segment, sequence=sequence):
+            for raw in _mapped_frames(scope.store, *prior):
+                for event in parser.parse_raw(raw.raw_frame, received_at=raw.received_at.isoformat(),
+                                              raw_ref={"raw_record_id": raw.raw_record_id}):
+                    if (event.provider_sequence_num == sequence and event.payload.get("updates")
+                            and event.event_kind in {"market_l2_snapshot", "market_l2_update"}
+                            and int(event.payload.get("event_ordinal") or 0) == pos.event_ordinal):
+                        original = translate_coinbase_l2_event(
+                            event, raw_record=raw, contract=reducer.contract, accepted_at=raw.received_at,
+                        )
+                        reducer.remember_delivery(fact, original.provider_material_hash)
+                        return
+    return hydrate
+
+
+def _restore_previous(scope, segment, product, previous):
+    from market_data.book_archive import restore_book_checkpoint_parquet
+
+    if not previous or previous["lifecycle"] != BookLifecycle.VALID.value:
+        reducer = Level2BookReconstructor(series_id=segment.series_id, contract=product)
+        if previous:
+            reducer.lifecycle = BookLifecycle(previous["lifecycle"])
+        return reducer
+
+    row, opening = scope.checkpoint(previous["checkpoint_id"])
+    if (row["session_id"] != segment.session_id or row["series_id"] != segment.series_id
+            or row["connection_epoch"] != segment.connection_epoch):
+        raise RuntimeError("market_book_checkpoint_scope_changed")
+    checkpoint, reducer = restore_book_checkpoint_parquet(
+        scope.store.local_path(row["object_key"]), expected=row, opening=opening,
+        definition_id=segment.definition_id, contract=product,
+    )
+    cursor = checkpoint.source_position.receive_ordinal
+    cut = (cursor, checkpoint.source_position.event_ordinal)
+    for prior, raw, mapped in scope.prior_segments(segment, first=cursor):
+        if (cut is not None and prior.first_receive_ordinal > cursor
+                or cut is None and prior.first_receive_ordinal != cursor):
+            raise RuntimeError("market_book_checkpoint_tail_gap")
+        frames = _mapped_frames(scope.store, prior, raw, mapped)
+        prefix = scope.previous(prior)
+        highwater = (prefix["sequence_highwater"] if prefix
+                     and prefix["connection_epoch"] == prior.connection_epoch else None)
+        reduce_frames(
+            reducer, frames, stored=prior.evidence, skip_through=cut, include_states=False,
+            hydrate=_delivery_lookup(scope, prior, reducer, highwater, []),
+        )
+        cursor = prior.last_receive_ordinal + 1
+        cut = None
+    if (cursor != segment.first_receive_ordinal or previous["state_hash"] != reducer.current_state_hash
+            or previous["lifecycle"] != reducer.lifecycle.value):
+        raise RuntimeError("market_book_checkpoint_tail_changed")
+    return reducer
+
+
+def certify_next_book_segment(session, *, store, day):
+    """Certify one immutable source span. The maintenance caller owns commit."""
+    from market_data.book_certification import unpack_book_contract
+    from ..storage.repos.market_structure import BookCertificationScope
+
+    scope = BookCertificationScope(session, day=day, store=store, version=VERIFIER_VERSION)
+    if scope.pending is None:
+        return None
+    segment, raw, mapped = scope.load(scope.pending)
+    previous = scope.previous(segment)
+    evidence = segment.evidence
+    product, _ = unpack_book_contract(evidence["contract"])
+    prefix = previous if previous and previous["connection_epoch"] == segment.connection_epoch else {}
+    reducer = _restore_previous(scope, segment, product, prefix)
+    frames = _mapped_frames(store, segment, raw, mapped)
+    checkpoints = scope.checkpoints(evidence["checkpoint_ids"])
+    sequences = []
+    highwater = prefix.get("sequence_highwater")
+    project = reduce_frames(
+        reducer, frames, stored=evidence, include_states=False,
+        hydrate=_delivery_lookup(scope, segment, reducer, highwater, sequences),
+        check_delta=_check_deltas(reducer, checkpoints, store),
+    )
+    reconcile_accepted_rows(segment, project)
+    if checkpoints:
+        raise RuntimeError("market_book_checkpoint_surplus")
+    last_seq = previous["max_commit_seq"] if previous else 0
+    _check_clock(segment, project, frames, datetime.fromisoformat(evidence["known_at"]), last_seq,
+                 datetime.fromisoformat(previous["known_at"]) if previous else None)
+    receipt = {
+        "digest": segment.digest, "predecessor_digest": previous["digest"] if previous else None,
+        "connection_epoch": segment.connection_epoch, "raw_sha256": raw["object_sha256"],
+        "checkpoint_ids": evidence["checkpoint_ids"], "known_at": evidence["known_at"],
+        "checkpoint_id": (evidence["checkpoint_ids"][-1] if evidence["checkpoint_ids"]
+                          else prefix.get("checkpoint_id")),
+        "state_hash": evidence["state_hash"], "lifecycle": evidence["lifecycle"],
+        "max_commit_seq": max(last_seq, segment.max_commit_seq),
+        "min_sequence": min(sequences, default=None), "max_sequence": max(sequences, default=None),
+        "sequence_highwater": max(sequences + ([highwater] if highwater is not None else []), default=None),
+    }
+    scope.save(segment, receipt)
+    return segment.manifest_id
