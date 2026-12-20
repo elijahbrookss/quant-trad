@@ -40,8 +40,8 @@ def require_directory_placement(session):
         ), "book_history_placement_required")
 
 
-def bind_session(session, *, claim, contract, predecessor=None):
-    """A new empty stream, or the terminal successor of an already managed session.
+def bind_session(session, *, claim, contract, predecessor=None, legacy_completion_id=None):
+    """New stream, fenced initial handoff or a successor of a managed session.
 
     A legacy production conversion requires its own approved, reconciled fence.
     This entry point cannot convert an existing deployment implicitly.
@@ -59,19 +59,21 @@ def bind_session(session, *, claim, contract, predecessor=None):
             or contract.get("series_id") != claim.series_id
             or contract.get("delivery") != "source_only"):
         raise ValueError("book_binding_contract_mismatch")
+    if legacy_completion_id is not None and (current or predecessor):
+        raise RuntimeError("book_legacy_boundary_not_first")
     if current and current["session_id"] == claim.session_id:
         if (current["contract"] != contract or current["source_id"] != claim.source_id
                 or current["series_id"] != claim.series_id):
             raise RuntimeError("book_binding_resume_mismatch")
         return
-    if current is None:
+    if current is None and legacy_completion_id is None:
         if predecessor is not None or session.scalar(text("""
             SELECT EXISTS (SELECT FROM market.stream_session_events
                   WHERE definition_id=:d AND session_id<>:sid)
                 OR EXISTS (SELECT FROM market.raw_archive_manifests WHERE definition_id=:d)
         """), {"d": claim.definition_id, "sid": claim.session_id}):
             raise RuntimeError("book_legacy_boundary_requires_reconciliation")
-    else:
+    elif current:
         from .market_structure import interrupted_book_session
         if predecessor != current["session_id"]:
             raise RuntimeError("book_binding_predecessor_open")
@@ -84,7 +86,8 @@ def bind_session(session, *, claim, contract, predecessor=None):
             raise RuntimeError("book_binding_predecessor_open")
     session.execute(insert(BookSegmentSessionRecord.__table__).values(
         session_id=claim.session_id, definition_id=claim.definition_id, series_id=claim.series_id,
-        source_id=claim.source_id, contract=contract, predecessor=predecessor))
+        source_id=claim.source_id, contract=contract, predecessor=predecessor,
+        legacy_completion_id=legacy_completion_id))
 
 
 def _members(segment):

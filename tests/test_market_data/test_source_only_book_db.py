@@ -18,6 +18,10 @@ pytestmark = pytest.mark.db
 
 @pytest.fixture
 def managed(storage, tmp_path, monkeypatch):
+    return _make_book(storage, tmp_path, monkeypatch, segmented=True)
+
+
+def _make_book(storage, tmp_path, monkeypatch, *, segmented):
     monkeypatch.setattr(market_structure, "db", storage.database)
     repo = market_structure.market_structure_repository
     source = SourceIdentity(provider="COINBASE", venue="COINBASE_DIRECT",
@@ -34,16 +38,23 @@ def managed(storage, tmp_path, monkeypatch):
         provider_size_unit="base", contract_size=None, price_increment=None, base_increment=None,
         effective_at=BASE, received_at=BASE, provenance={"fixture": "segments"},
     )
+    features = {}
+    if not segmented:
+        from market_data.market_state import BBO_FACT_TYPE, BBO_FACT_VERSION, DEPTH_FACT_TYPE, DEPTH_FACT_VERSION
+        for key, family, version in (("bbo_series_id", BBO_FACT_TYPE, BBO_FACT_VERSION),
+                                     ("depth_series_id", DEPTH_FACT_TYPE, DEPTH_FACT_VERSION)):
+            features[key] = storage.repo.register_series(instrument_id="storage-fixture", fact_type=family,
+                                                          contract_version=version, timeframe_seconds=1)
     repo.upsert_stream_definition(
         definition_id="book-admission", source_id=source_id, series_id=series_id,
         provider=source.provider, venue=source.venue, provider_product_id="BTC-USD",
         channels=("level2", "heartbeats"), auth_mode="public", contract_version="market.l2_book.v1",
         max_spool_bytes=1024**3, max_segment_bytes=1024**2,
-        config={"product_definition_version_id": "segments.product.v1",
+        config={**features, "product_definition_version_id": "segments.product.v1",
                 "provider_size_unit": "base", "base_currency": "BTC", "quote_currency": "USD"},
     )
     claim = repo.claim_stream(definition_id="book-admission", owner_id="book-fixture",
-                              lease_seconds=600, bounded=True, segment_source_only=True)
+                              lease_seconds=600, bounded=True, segment_source_only=segmented)
     return SimpleNamespace(
         source=source, claim=claim, repo=repo,
         runtime=collector.ContinuousMarketStructureCollector(repository=repo),
