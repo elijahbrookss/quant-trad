@@ -844,6 +844,15 @@ class Level2BookReconstructor:
             quality=(quality,),
         )
 
+    def previous_delivery(self, event: L2EventFact) -> Optional[str]:
+        """The first provider delivery for this key, including rejected events."""
+        return self._seen_events.get(self._event_key(event))
+
+    def remember_delivery(self, event: L2EventFact, provider_hash: str) -> None:
+        """Hydrate a verified pre-checkpoint delivery without applying it again."""
+        if self._seen_events.setdefault(self._event_key(event), provider_hash) != provider_hash:
+            raise ValueError("market_l2_checkpoint_duplicate_history_conflict")
+
     def process(self, event: L2EventFact) -> BookApplyResult:
         if event.position.provider_product_id != self.contract.provider_product_id:
             raise ValueError("market_l2_reconstructor_invalid: product mismatch")
