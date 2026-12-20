@@ -128,6 +128,7 @@ def retire_bodies(session, day, expected_oid):
             raise RuntimeError("book_day_appeared_during_retirement")
         return 0
     name = body_relation(day)
+    session.execute(text("LOCK TABLE ONLY market.book_segment_bodies IN ACCESS EXCLUSIVE MODE NOWAIT"))
     session.execute(text(f"LOCK TABLE {name} IN ACCESS EXCLUSIVE MODE NOWAIT"))
     if _attached(session, day) != expected_oid:
         raise RuntimeError("book_day_changed_during_retirement")

@@ -452,9 +452,10 @@ class PostgresCanonicalFactReclamationRepository:
                 lock_header_namespace(session)
                 require_oldest_header_day(session, day)
             # Exact generated daily relation only; no CASCADE or row DELETE.
-            session.execute(text(f'DROP TABLE market."{name}"'))
             if cold_layout:
                 size += retire_bodies(session, day, segment_oid)
+            session.execute(text(f'DROP TABLE market."{name}"'))
+            if cold_layout:
                 header_size = drop_verified_header(session, name=fact_header_partition_name(day),
                                                    oid=header_oid, storage_day=day)
                 session.execute(text("""

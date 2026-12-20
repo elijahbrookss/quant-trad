@@ -30,6 +30,14 @@ def test_closed_legacy_source_fenced_once(storage, tmp_path, monkeypatch):
                                           lease_seconds=600)
     with pytest.raises(RuntimeError, match="terminal_mismatch"):
         switch("wrong")
+    # An unacknowledged predecessor cannot be made invisible by a new owner.
+    spool = tmp_path/"spool"/prior.definition_id
+    spool.mkdir(exist_ok=True, parents=True)
+    pending = spool/"unacknowledged.sealed"
+    pending.write_bytes(b"fixture")
+    with pytest.raises(RuntimeError, match="pending_spool"):
+        switch(closing)
+    pending.rename(tmp_path/"withheld-fixture")
     f.claim = switch(closing)
     assert f.claim.segmented_book and prior.session_id != f.claim.session_id
     assert f.claim.lease_generation == prior.lease_generation + 1

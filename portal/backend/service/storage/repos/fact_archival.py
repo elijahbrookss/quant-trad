@@ -1649,10 +1649,17 @@ class PostgresCanonicalFactArchiveRepository:
                   ON receipts.manifest_id=pages.id AND receipts.verifier_version=:version
                 WHERE pages.storage_day=:day
             """), {"day": day, "version": FACT_ARCHIVE_VERIFIER_VERSION}).mappings().one()
+            from ...market.book_projection import VERIFIER_VERSION as book_version
             from .book_segment_retention import has_segments
-            if (counts["page_count"] == counts["verified_page_count"]
+            books = has_segments(session, day)
+            missing_book = books and session.scalar(text("""
+                SELECT EXISTS(SELECT FROM market.book_segments s WHERE s.storage_day=:day AND NOT EXISTS (
+                    SELECT FROM market.book_segment_certificates c WHERE c.manifest_id=s.manifest_id
+                        AND c.digest=s.digest AND c.verifier_version=:v))
+            """), {"day": day, "v": book_version})
+            if (not missing_book and counts["page_count"] == counts["verified_page_count"]
                     and (counts["page_count"] or partition["manifest_set_hash"] == _partition_manifest_set_hash(day, 0, [])
-                         or has_segments(session, day))):
+                         or books)):
                 raise RuntimeError(f"canonical_archive_verification_not_stale: storage_day={day}")
             self._check_budget()
             session.execute(text("""
@@ -2111,23 +2118,7 @@ class PostgresCanonicalFactArchiveRepository:
             type(expected_page_count) is not int or not 0 <= expected_page_count <= limits.max_pages
         ):
             raise ValueError("canonical_archive_verify_page_scope_invalid")
-        from .book_segment_retention import has_segments, publish_next
-        # One commit per fully certified capture unit. A yield never loses the prefix.
-        with self.database.session() as session:
-            managed = has_segments(session, day)
-        if managed:
-            for _ in range(64):
-                self._check_budget()
-                with self.database.session() as session:
-                    partition = self._lock(session, day)
-                    if partition["state"] != "sealed" or not publish_next(self, session, day):
-                        break
-            else:
-                return {"status": "book_segments_published", "storage_day": day, "segments": 64}
-        with self.database.session() as session:
-            partition = self._lock(session, day)
-            if partition["state"] not in {"sealed", "verified"}:
-                raise RuntimeError(f"canonical_archive_partition_not_sealed: storage_day={day} state={partition['state']}")
+        def require_selected_scope(session, partition):
             if expected_page_count is not None:
                 observed = session.execute(text("""
                     WITH selected AS MATERIALIZED (
@@ -2151,6 +2142,27 @@ class PostgresCanonicalFactArchiveRepository:
                          "version": FACT_ARCHIVE_VERIFIER_VERSION}).one()
                 if partition["state"] != "sealed" or tuple(observed) != (expected_page_count, expected_page_count):
                     raise RuntimeError(f"canonical_archive_verify_page_scope_changed: storage_day={day}")
+
+        from .book_segment_retention import has_segments, publish_next
+        # One commit per fully certified capture unit. A yield never loses the prefix.
+        with self.database.session() as session:
+            managed = has_segments(session, day)
+        if managed:
+            for step in range(64):
+                self._check_budget()
+                with self.database.session() as session:
+                    partition = self._lock(session, day)
+                    if step == 0:
+                        require_selected_scope(session, partition)
+                    if partition["state"] != "sealed" or not publish_next(self, session, day):
+                        break
+            else:
+                return {"status": "book_segments_published", "storage_day": day, "segments": 64}
+        with self.database.session() as session:
+            partition = self._lock(session, day)
+            if partition["state"] not in {"sealed", "verified"}:
+                raise RuntimeError(f"canonical_archive_partition_not_sealed: storage_day={day} state={partition['state']}")
+            require_selected_scope(session, partition)
             objects = ArchiveVerificationBatch(self.object_store, limits=limits, check_budget=self.check_budget)
             with objects.distinct_references():
                 evidence = self._partition_evidence(

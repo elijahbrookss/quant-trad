@@ -1484,7 +1484,7 @@ class PostgresMarketStructureRepository:
             return claim
 
     def require_empty_book_epochs(self, **scope):
-        with (nullcontext(_handoff[0]) if _handoff else db.session()) as session:
+        with db.session() as session:
             require_empty_book_epochs(session, **scope)
 
     def book_interruption(self, *, session_id):

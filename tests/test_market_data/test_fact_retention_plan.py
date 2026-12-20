@@ -246,3 +246,17 @@ def test_known_failing_whole_day_is_blocked_without_starving_smaller_work(state)
                                      "archive_verification_object_budget_exceeded",
                                      "canonical_archive_partition_page_budget_exceeded"}
     assert small["eligible"] and small["action"] == "verify_partition"
+
+
+def test_pending_book_files_require_publication_headroom_and_current_receipts():
+    day = _row(state="sealed", expected_rows=0, managed_book=True, spans=2, certified=1, span_bytes=4097)
+    policy = CanonicalFactRetentionPolicy(max_verification_bytes=4096)
+    action = _plan([day], policy=policy, filesystem=_filesystem(available_bytes=0))["actions"][0]
+    assert action["action"] == "verify_partition"
+    assert "archive_free_reserve_reached" in action["blockers"]
+    assert "archive_verification_byte_budget_exceeded" in action["blockers"]
+    stale = dict(day, state="verified")
+    assert _plan([stale])["actions"][0]["action"] == "restart_verification"
+    current = dict(stale, certified=2)
+    action = _plan([current], filesystem=_filesystem(available_bytes=0))["actions"][0]
+    assert action["action"] == "reclaim_partition" and action["eligible"]

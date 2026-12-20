@@ -191,12 +191,22 @@ class PostgresCanonicalFactRetentionRepository:
                           if after_storage_day is None or row["storage_day"] > after_storage_day]
             deferred = len(candidates) > policy.max_candidate_partitions
             candidates = candidates[:policy.max_candidate_partitions]
+            from ...market.book_projection import VERIFIER_VERSION as book_version
             for row in candidates:
                 row["fact_types"] = list(query(
                     text(FACT_STORAGE_FAMILIES_SQL), {"day": row["storage_day"]}
                 ).scalars())
-                if row["managed_book"] and "market.l2_book" not in row["fact_types"]:
-                    row["fact_types"].append("market.l2_book")
+                if row["managed_book"]:
+                    if "market.l2_book" not in row["fact_types"]:
+                        row["fact_types"].append("market.l2_book")
+                    if row["state"] in {"sealed","verified"} and row["archived_rows"] == row["expected_rows"]:
+                        row.update(query(text("""
+                            SELECT count(*) AS spans, COALESCE(sum(s.byte_count),0) AS span_bytes,
+                                   count(c.manifest_id) AS certified
+                            FROM market.book_segments s
+                            LEFT JOIN market.book_segment_certificates c ON c.manifest_id=s.manifest_id
+                              AND c.digest=s.digest AND c.verifier_version=:v WHERE s.storage_day=:day
+                        """), {"v": book_version, "day": row["storage_day"]}).mappings().one())
                 if len(row["fact_types"]) > 256:
                     raise RuntimeError(f"canonical_retention_family_budget_exceeded: storage_day={row['storage_day']}")
                 row.update(query(RETENTION_PAGE_COUNTS_QUERY, {
@@ -265,6 +275,7 @@ class PostgresCanonicalFactRetentionRepository:
                 if row["archived_rows"] != row["expected_rows"]:
                     raise RuntimeError(f"canonical_retention_progress_invalid: storage_day={day} verified source coverage disagrees")
                 stale = (row["verified_page_count"] != row["page_count"]
+                         or row.get("certified", 0) != row.get("spans", 0)
                          or (row["page_count"] == 0 and not row.get("managed_book")
                              and row["manifest_set_hash"] != _partition_manifest_set_hash(day, 0, [])))
                 action = "restart_verification" if stale else "reclaim_partition"
@@ -277,9 +288,9 @@ class PostgresCanonicalFactRetentionRepository:
             if action in {"verify_partition", "reclaim_partition"}:
                 if row["page_count"] > policy.max_verification_pages:
                     blockers.append("canonical_archive_partition_page_budget_exceeded")
-                if row["page_count"] > policy.max_verification_objects:
+                if row["page_count"] + row.get("spans", 0) > policy.max_verification_objects:
                     blockers.append("archive_verification_object_budget_exceeded")
-                if page_bytes > policy.max_verification_bytes:
+                if page_bytes + row.get("span_bytes", 0) > policy.max_verification_bytes:
                     blockers.append("archive_verification_byte_budget_exceeded")
             if action == "reclaim_partition" and (
                     legacy_header_present or (oldest_header_day is not None and day > oldest_header_day)):
@@ -287,7 +298,8 @@ class PostgresCanonicalFactRetentionRepository:
             # Lack of HDD headroom blocks publication, not byte-preserving
             # reclamation of an already verified copy. Every action still
             # requires an available writable archive mount before execution.
-            blockers.extend(item for item in archive_blockers if action in {"seal_partition", "stage_page"}
+            publishing_book = (action == "verify_partition" and row.get("spans", 0) > row.get("certified", 0))
+            blockers.extend(item for item in archive_blockers if publishing_book or action in {"seal_partition", "stage_page"}
                             or item in {"archive_mount_unavailable", "archive_mount_read_only"})
             actions.append({
                 "action": action, "storage_day": day.isoformat(), "state": row["state"],
@@ -301,6 +313,8 @@ class PostgresCanonicalFactRetentionRepository:
                 "page_count": int(row["page_count"]), "verified_page_count": int(row["verified_page_count"]),
                 "manifest_set_hash": row.get("manifest_set_hash"),
                 "canonical_page_bytes": page_bytes,
+                "book_segments": row.get("spans", 0), "book_verified": row.get("certified", 0),
+                "book_bytes": int(row.get("span_bytes", 0)),
             })
         if hot_pressure:
             actions.sort(key=lambda row: (row["action"] != "reclaim_partition", not row["eligible"], row["storage_day"]))

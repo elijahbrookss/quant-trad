@@ -3,7 +3,7 @@ from datetime import timedelta
 
 import pytest
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from market_data.book_segments import event_id
 from market_data.canonical_storage import record_from_storage_row
@@ -61,7 +61,7 @@ def test_day_owns_all_serving_formats_or_keeps_them_hot(storage, managed, tmp_pa
         before = reader.read_rows_by_ids(session, keys)
     _check_reference(storage, keys[0])
     with pytest.raises(IntegrityError, match="book_position_missing"):
-        _check_reference(storage, event_id(f.claim.session_id, 0, 3, 0))
+        _check_reference(storage, event_id(f.claim.session_id, 1, 3, 0))
     archive = PostgresCanonicalFactArchiveRepository(database=storage.database, object_store=f.store,
                                                       temporary_directory=tmp_path / "staging")
     result = _archive_day(archive, day)
@@ -86,6 +86,13 @@ def test_day_owns_all_serving_formats_or_keeps_them_hot(storage, managed, tmp_pa
             assert reader.read_rows_by_ids(session, keys) == before
     finally:
         hidden.rename(target)
+    with storage.database.session() as other:
+        other.execute(text(f"SELECT 1 FROM {book_segments.body_relation(day)} LIMIT 1")).one()
+        with pytest.raises(DBAPIError) as conflict:
+            advance()
+        assert conflict.value.orig.pgcode == "55P03"
+        assert not other.scalar(text("SELECT EXISTS(SELECT FROM market.cold_fact_retired_days)"))
+        assert reader.read_rows_by_ids(other, keys) == before
     assert advance() == "partition_reclaimed"
     _check_reference(storage, keys[0])
     with storage.database.session() as session:
