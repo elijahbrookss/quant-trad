@@ -52,7 +52,13 @@ def test_native_prune_timeout_and_held_writer(storage, tmp_path, monkeypatch):
         session.execute(text("CREATE INDEX idx_identity_prune_fixture_day ON market.fact_identities(storage_day,id)"))
         session.execute(text("UPDATE market.fact_storage_state SET layout_version=:layout"),
                         {"layout": COLD_HISTORY_LAYOUT_VERSION})
-    assert reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True)["status"] == "cold_page_admitted"
+    with db.session() as session:
+        pages = session.scalar(text("SELECT count(*) FROM market.fact_archive_manifests WHERE storage_day=:d"),
+                               {"d": day})
+    assert pages > 0
+    for _ in range(pages):
+        result = reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True)
+        assert result["status"] == "cold_page_admitted"
     assert reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True)["status"] == "partition_reclaimed"
 
     def state():

@@ -73,6 +73,7 @@ class CanonicalFactRetentionExecutor:
         self._cursor = None
         self._retry_states = {}
         self._prefer_cold_prune = True
+        self._prune_rows = 32
         self._run_lock = Lock()
         self._archive = None
         self._archive_action = None
@@ -734,22 +735,58 @@ class CanonicalFactRetentionExecutor:
             return deadline - monotonic()
 
         def prune_one():
-            # Advance the other lane even when this attempt exhausts its time budget.
+            # A decision owns bounded independent commits. A cancellation can
+            # only roll back the current transaction, never earlier removals.
             self._prefer_cold_prune = False
-            try:
-                cleanup = prune_oldest_retired_identities(self.repository.database, deadline=check_budget)
-            except MarketStorageLifecycleBusyError:
-                logger.info("canonical_cold_identity_cleanup_deferred | reason=lifecycle_busy")
+            began = monotonic()
+            total, commits = 0, 0
+            last = None
+            while commits < 32 and total < 10_000:
+                rows = min(self._prune_rows, 10_000 - total)
+                batch_start = monotonic()
+                try:
+                    cleanup = prune_oldest_retired_identities(
+                        self.repository.database, deadline=check_budget, max_rows=rows)
+                except MarketStorageLifecycleBusyError:
+                    logger.info("canonical_cold_identity_cleanup_deferred | reason=lifecycle_busy")
+                    break
+                except Exception as exc:
+                    original = getattr(exc, "orig", None)
+                    sqlstate = getattr(original, "pgcode", None)
+                    if sqlstate not in {"55P03", "57014"}:
+                        raise
+                    if (sqlstate == "57014" and not getattr(exc, "connection_invalidated", False)
+                            and getattr(getattr(original, "diag", None), "message_primary", None)
+                            == "canceling statement due to statement timeout"):
+                        self._prune_rows = max(1, rows // 2)
+                    statement = getattr(exc, "statement", "") or ""
+                    phase = ("probe" if "WITH chosen AS MATERIALIZED" in statement else
+                             "delete" if "DELETE FROM market.fact_identities" in statement else "fence")
+                    logger.warning(
+                        "canonical_cold_identity_cleanup_deferred | sqlstate=%s phase=%s rows=%s next_rows=%s",
+                        sqlstate, phase, rows, self._prune_rows,
+                    )
+                    break
+                if cleanup is None:
+                    break
+                last = cleanup
+                total += cleanup["rows_removed"]
+                commits += 1
+                now = monotonic()
+                logger.info(
+                    "canonical_cold_identity_cleanup_committed | storage_day=%s removed=%s complete=%s seconds=%.6f",
+                    cleanup["storage_day"], cleanup["rows_removed"], cleanup["day_complete"], now - batch_start,
+                )
+                if cleanup["day_complete"] or now - began >= 4:
+                    break
+                # Grow only on a full, fast batch with substantial margin under
+                # the one-second statement cap. Never grow on a lock refusal.
+                if now - batch_start < 0.2 and rows == self._prune_rows:
+                    self._prune_rows = min(1024, rows * 2)
+            if last is None:
                 return False
-            except Exception as exc:
-                sqlstate = getattr(getattr(exc, "orig", None), "pgcode", None)
-                if sqlstate not in {"55P03", "57014"}:
-                    raise
-                logger.info("canonical_cold_identity_cleanup_deferred | sqlstate=%s", sqlstate)
-                return False
-            if cleanup is None:
-                return False
-            outcomes.append({**cleanup, "action": "prune_cold_identities"})
+            outcomes.append({**last, "action": "prune_cold_identities", "rows_removed": total,
+                             "committed_batches": commits})
             return True
 
         remaining_steps = policy.max_steps_per_run

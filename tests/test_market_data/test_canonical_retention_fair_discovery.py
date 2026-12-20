@@ -168,9 +168,9 @@ def test_cold_history_and_registry_cleanup_both_progress_under_constant_backlog(
     clock = [100.0]
     monkeypatch.setattr(module, "monotonic", lambda: clock[0])
 
-    def prune(database, *, deadline):
+    def prune(database, *, deadline, max_rows):
         calls.append("prune")
-        return {"status": "cold_identity_pruned", "rows_removed": 10_000}
+        return {"status": "cold_identity_pruned", "storage_day": "2026-09-20", "rows_removed": max_rows, "day_complete": True}
 
     def archive(**kwargs):
         calls.append("verify")
@@ -190,11 +190,59 @@ def test_cold_registry_cleanup_uses_spare_run_when_the_archive_scan_is_complete(
     executor = module.CanonicalFactRetentionExecutor(repository=SimpleNamespace(plan=lambda **_: planned, database=object()))
     calls = []
 
-    def prune(database, *, deadline):
+    def prune(database, *, deadline, max_rows):
         calls.append("prune")
-        return {"status": "cold_identity_pruned", "rows_removed": 10_000}
+        return {"status": "cold_identity_pruned", "storage_day": "2026-09-20", "rows_removed": max_rows, "day_complete": True}
 
     monkeypatch.setattr(module, "prune_oldest_retired_identities", prune)
     policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_steps_per_run=2)
     executor.run(policy=policy, storage_root=tmp_path, execute=True)
     assert calls == ["prune", "prune"]
+
+
+def test_cleanup_adapts_timeout_without_losing_commits_or_starving_worker(tmp_path, monkeypatch):
+    planned = _plan([_item("verify_page")]) | {"cold_layout": True}
+    executor = module.CanonicalFactRetentionExecutor(repository=SimpleNamespace(plan=lambda **_: planned, database=object()))
+    attempts = []
+
+    def prune(database, *, deadline, max_rows):
+        attempts.append(max_rows)
+        if len(attempts) in {2, 3}:
+            original = RuntimeError()
+            original.pgcode = "57014" if len(attempts) == 2 else "55P03"
+            original.diag = SimpleNamespace(message_primary="canceling statement due to statement timeout")
+            raise OperationalError("WITH chosen AS MATERIALIZED", {}, original)
+        return {"storage_day": "2026-09-20", "status": "cold_identity_pruned",
+                "rows_removed": max_rows, "day_complete": len(attempts) == 4}
+
+    monkeypatch.setattr(module, "monotonic", lambda: 1.)
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", prune)
+    monkeypatch.setattr(executor, "_execute_step", lambda **kw: {"status": "page_verified"})
+    run = executor.run(policy=CanonicalFactRetentionPolicy(execution_enabled=True, max_steps_per_run=4),
+                       storage_root=tmp_path, execute=True)
+    assert attempts == [32, 64, 32, 32]
+    assert [r["status"] for r in run["outcomes"]] == [
+        "cold_identity_pruned", "page_verified", "page_verified", "cold_identity_pruned"]
+    assert run["outcomes"][0]["rows_removed"] == 32
+    assert run["outcomes"][0]["committed_batches"] == 1
+    assert run["outcomes"][-1]["day_complete"]
+
+
+def test_cleanup_batches_release_fence_between_commits_and_yield_to_day_work(tmp_path, monkeypatch):
+    planned = _plan([_item("verify_page")]) | {"cold_layout": True}
+    executor = module.CanonicalFactRetentionExecutor(repository=SimpleNamespace(plan=lambda **_: planned, database=object()))
+    clock = [0.]
+
+    def prune(database, *, deadline, max_rows):
+        clock[0] += 0.5
+        return {"storage_day": "2026-09-20", "status": "cold_identity_pruned",
+                "rows_removed": max_rows, "day_complete": False}
+
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", prune)
+    monkeypatch.setattr(executor, "_execute_step", lambda **kw: {"status": "page_verified"})
+    run = executor.run(policy=CanonicalFactRetentionPolicy(execution_enabled=True, max_steps_per_run=2),
+                       storage_root=tmp_path, execute=True)
+    assert run["outcomes"][0]["committed_batches"] == 8
+    assert run["outcomes"][0]["rows_removed"] == 8 * 32
+    assert run["outcomes"][1]["status"] == "page_verified"
