@@ -35,7 +35,7 @@ _book_sessions = ColdBookSessionFactRecord.__table__
 _BATCH_SIZE = 1000
 # Each staged row touches several random HDD index leaves under a one-second
 # statement limit. Keep the entire page atomic, even across many statements.
-_STAGED_BATCH_SIZE = 4
+_STAGED_BATCH_SIZE = 16
 
 
 _PAGE_VISIBILITY = text(cold_page_is_visible("market.cold_fact_pages"))
@@ -260,7 +260,8 @@ class PostgresColdHistory:
                 write(_normalization_specs, specs, size)
                 write(_book_sessions, _book_session_records(batch), size)
 
-            write(_page_series, catalog_rows, _STAGED_BATCH_SIZE if staged else _BATCH_SIZE)
+            staged_size = _STAGED_BATCH_SIZE
+            write(_page_series, catalog_rows, min(4, staged_size) if staged else _BATCH_SIZE)
             group = 64 if staged else _BATCH_SIZE
             for offset in range(0, len(rows), group):
                 batch = rows[offset:offset + group]
@@ -270,14 +271,17 @@ class PostgresColdHistory:
                 # A cold index miss may cancel one short INSERT. Roll back
                 # the group, not the page. No group is independently visible.
                 # Only server statement timeouts qualify, never user cancels.
-                for attempt, size in enumerate((_STAGED_BATCH_SIZE, 1, 1)):
+                # Keep the smaller successful size for the rest of this page.
+                sizes = (staged_size, 4, 1, 1) if staged_size > 4 else (staged_size, 1, 1)
+                for attempt, size in enumerate(sizes):
                     try:
                         with session.begin_nested():
                             publish_group(offset, batch, size)
+                        staged_size = size
                         break
                     except DBAPIError as exc:
                         primary = getattr(getattr(exc.orig, "diag", None), "message_primary", None)
-                        if (attempt == 2 or exc.connection_invalidated
+                        if (attempt == len(sizes) - 1 or exc.connection_invalidated
                                 or getattr(exc.orig, "pgcode", None) != "57014"
                                 or primary != "canceling statement due to statement timeout"):
                             raise

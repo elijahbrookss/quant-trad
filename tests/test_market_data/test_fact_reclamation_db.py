@@ -146,6 +146,12 @@ def test_cold_daily_retirement_publishes_and_prunes_exactly(storage, tmp_path, m
     assert reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True)["status"] == "cold_page_admitted"
     with storage.database.session() as session:
         assert not cold_storage.cold_history(session).read_by_ids(session, identities, require_all=False)
+    from market_data.archive_verification import ArchiveVerificationLimits
+    with pytest.raises(RuntimeError, match="archive_verification_byte_budget_exceeded: bytes_at_least="):
+        reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True,
+                                    verification_limits=ArchiveVerificationLimits(max_bytes=1))
+    assert _physical(storage, day)["header_rows"] == len(identities)
+    assert archive.inspect_partition(day)["state"] == "verified"
     original_drop = fact_reclamation.drop_verified_header
 
     def interrupt_after_drop(executor, **scope):
@@ -188,6 +194,21 @@ def test_cold_daily_retirement_publishes_and_prunes_exactly(storage, tmp_path, m
     assert _ingest(storage, same).noop_count == 1
     _ingest(storage, replace(same, known_at=BASE + timedelta(seconds=2), accepted_at=BASE + timedelta(seconds=2),
                              payload={**same.payload, "rate": "0.3", "raw_rate": "0.3"}))
+    from portal.backend.service.storage.repos import cold_retirement
+    candidates = cold_retirement._prune_candidates
+
+    def stale_probe(session, day, max_rows):
+        return candidates(session, day, max_rows) + ["not-a-retired-identity"]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cold_retirement, "_prune_candidates", stale_probe)
+        with pytest.raises(RuntimeError, match="cold_fact_identity_prune_scope_changed"):
+            prune_oldest_retired_identities(storage.database, deadline=lambda: None)
+    with storage.database.session() as session:
+        assert session.scalar(text("SELECT count(*) FROM market.fact_identities WHERE storage_day=:day"),
+                              {"day": day}) == len(identities)
+        assert not session.scalar(text("SELECT EXISTS (SELECT FROM market.cold_fact_pruned_days WHERE storage_day=:day)"),
+                                  {"day": day})
     cleanup = prune_oldest_retired_identities(storage.database, deadline=lambda: None)
     assert cleanup["day_complete"] and cleanup["rows_removed"] == len(identities)
     assert prune_oldest_retired_identities(storage.database, deadline=lambda: None) is None

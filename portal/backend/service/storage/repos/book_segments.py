@@ -61,11 +61,17 @@ def bind_session(session, *, claim, contract, predecessor=None):
                 OR EXISTS (SELECT FROM market.raw_archive_manifests WHERE definition_id=:d)
         """), {"d": claim.definition_id, "sid": claim.session_id}):
             raise RuntimeError("book_legacy_boundary_requires_reconciliation")
-    elif predecessor != current["session_id"] or not session.scalar(text("""
-        SELECT terminal FROM market.book_segments WHERE session_id=:sid
-        ORDER BY connection_epoch DESC,first_receive_ordinal DESC LIMIT 1
-    """), {"sid": predecessor}):
-        raise RuntimeError("book_binding_predecessor_open")
+    else:
+        from .market_structure import interrupted_book_session
+        if predecessor != current["session_id"]:
+            raise RuntimeError("book_binding_predecessor_open")
+        last = session.execute(text("""
+            SELECT terminal,digest FROM market.book_segments WHERE session_id=:sid
+            ORDER BY connection_epoch DESC,first_receive_ordinal DESC LIMIT 1
+        """), {"sid": predecessor}).first()
+        if not (last and last.terminal) and not interrupted_book_session(
+                session, session_id=predecessor, digest=last.digest if last else None):
+            raise RuntimeError("book_binding_predecessor_open")
     session.execute(insert(BookSegmentSessionRecord.__table__).values(
         session_id=claim.session_id, definition_id=claim.definition_id, series_id=claim.series_id,
         source_id=claim.source_id, contract=contract, predecessor=predecessor))

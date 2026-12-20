@@ -1,0 +1,100 @@
+"""A mixed or segment-only day transfers once, including its terminal controls."""
+from datetime import timedelta
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+
+from market_data.book_segments import event_id
+from market_data.canonical_storage import record_from_storage_row
+from portal.backend.db.cold_history_models import COLD_HISTORY_LAYOUT_VERSION
+from portal.backend.db.cold_retirement_schema import prepare_cold_dependency_bindings
+from portal.backend.service.storage.repos import book_segments, market_data
+from portal.backend.service.storage.repos.fact_archival import PostgresCanonicalFactArchiveRepository
+from portal.backend.service.storage.repos.fact_reclamation import PostgresCanonicalFactReclamationRepository
+from portal.backend.service.storage.repos.fact_storage import PostgresCanonicalFactStorageRepository
+from tests.test_market_data.test_canonical_cold_activate_db import _configure_fixture_catalog
+from tests.test_market_data.test_fact_derived_retention_db import _archive_day
+from tests.test_market_data.test_fact_storage_tiers_db import BASE, _ingest, _placement, storage
+from tests.test_market_data.test_source_only_book_db import managed, _capture, SNAPSHOT, UPDATE
+
+pytestmark = pytest.mark.db
+
+
+def _check_reference(storage, identity):
+    with storage.database.session() as session:
+        session.execute(text("CREATE TEMP TABLE probe(fact_version_id text) ON COMMIT DROP"))
+        session.execute(text("CREATE TRIGGER ref AFTER INSERT ON probe FOR EACH ROW "
+                             "EXECUTE FUNCTION market.require_hot_or_cold_fact()"))
+        session.execute(text("INSERT INTO probe VALUES(:id)"), {"id": identity})
+
+
+@pytest.mark.parametrize("ordinary", [True, False])
+def test_day_owns_all_serving_formats_or_keeps_them_hot(storage, managed, tmp_path, monkeypatch, ordinary):
+    f = managed
+    monkeypatch.setenv("MARKET_STRUCTURE_STORAGE_ROOT", str(tmp_path))
+    day = storage.today - timedelta(days=2)
+    _placement(monkeypatch, day)
+    monkeypatch.setattr(book_segments, "current_fact_storage_day", market_data.current_fact_storage_day)
+    reader = PostgresCanonicalFactStorageRepository(object_store_factory=lambda: f.store,
+                                                     read_cache_factory=lambda: None)
+    monkeypatch.setattr(market_data, "canonical_fact_storage_repository", reader)
+    if ordinary:
+        _ingest(storage)
+    _capture(f, tmp_path, [SNAPSHOT, UPDATE])
+    _capture(f, tmp_path, [(3, "heartbeats", 2, None, [])], ordinal=1, terminal=True)
+    scope = dict(definition_id=f.claim.definition_id, session_id=f.claim.session_id, storage_root=tmp_path)
+    original = f.service.replay_book_session(**scope)
+    with storage.database.session() as session:
+        identity = session.scalar(text("""
+            SELECT control.system_identifier::text || '/' || db.oid::text
+            FROM pg_control_system() AS control CROSS JOIN pg_database AS db
+            WHERE db.datname=current_database()
+        """))
+        _configure_fixture_catalog(session.connection(), identity, f.store.root)
+        prepare_cold_dependency_bindings(session.connection())
+        session.execute(text("UPDATE market.fact_storage_state SET layout_version=:layout"),
+                        {"layout": COLD_HISTORY_LAYOUT_VERSION})
+        keys = [r.fact_version_id for r in book_segments.session_records(session, session_id=f.claim.session_id)]
+        if ordinary:
+            keys.append(session.scalar(text("SELECT id FROM market.fact_identities LIMIT 1")))
+        before = reader.read_rows_by_ids(session, keys)
+    _check_reference(storage, keys[0])
+    with pytest.raises(IntegrityError, match="book_position_missing"):
+        _check_reference(storage, event_id(f.claim.session_id, 0, 3, 0))
+    archive = PostgresCanonicalFactArchiveRepository(database=storage.database, object_store=f.store,
+                                                      temporary_directory=tmp_path / "staging")
+    result = _archive_day(archive, day)
+    assert result["status"] == "partition_verified"
+    reclaim = PostgresCanonicalFactReclamationRepository(archive_repository=archive, enabled=True)
+    def advance():
+        return reclaim.reclaim_partition(day, eligible_before=storage.today, execute=True)["status"]
+    if ordinary:
+        assert advance() == "cold_page_admitted"
+    with storage.database.session() as session:
+        digest = session.scalar(text("SELECT digest FROM market.book_segments WHERE terminal"))
+        assert session.scalar(text("SELECT count(*) FROM market.book_segment_certificates")) == 2
+    target = f.store.local_path(book_segments.object_key(digest))
+    # Simulate a missing terminal file only in the test's own disposable archive.
+    hidden = target.with_suffix(".unavailable")
+    target.rename(hidden)
+    try:
+        with pytest.raises((FileNotFoundError, RuntimeError), match="unavailable|No such file|missing"):
+            advance()
+        with storage.database.session() as session:
+            assert not session.scalar(text("SELECT EXISTS(SELECT FROM market.cold_fact_retired_days)"))
+            assert reader.read_rows_by_ids(session, keys) == before
+    finally:
+        hidden.rename(target)
+    assert advance() == "partition_reclaimed"
+    _check_reference(storage, keys[0])
+    with storage.database.session() as session:
+        assert session.scalar(text("SELECT to_regclass(:n)"), {"n": book_segments.body_relation(day)}) is None
+        after = reader.read_rows_by_ids(session, keys)
+        for key in keys:
+            differences = {f for f in set(after[key]) | set(before[key])
+                           if after[key].get(f) != before[key].get(f)}
+            # The generic hot reader also exposes its physical partition date.
+            assert differences <= ({"storage_day"} if ordinary and key == keys[-1] else set())
+            assert record_from_storage_row(before[key]) == record_from_storage_row(after[key])
+    assert original == f.service.replay_book_session(**scope)

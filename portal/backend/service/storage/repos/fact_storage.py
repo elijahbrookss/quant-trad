@@ -327,6 +327,15 @@ class PostgresCanonicalFactStorageRepository:
     def read_rows_by_ids(self, session, fact_ids: Sequence[str], *,
                          _decoded_page: CanonicalArchiveReadPage | None = None) -> dict[str, dict[str, Any]]:
         """Hydrate an already selected immutable identity set in bounded SQL batches."""
+        from market_data.book_segments import PREFIX
+        managed = {key for key in fact_ids if key.startswith(PREFIX)}
+        if managed:
+            from .book_segments import rows_by_id
+            result = rows_by_id(session, managed, self.object_store_factory)
+            other = [key for key in fact_ids if key not in managed]
+            if other:
+                result.update(self.read_rows_by_ids(session, other, _decoded_page=_decoded_page))
+            return result
         if _decoded_page is not None or len(fact_ids) <= 1000:
             return self._read_rows_by_ids(session, fact_ids, _decoded_page)
         decoded_page = CanonicalArchiveReadPage()
