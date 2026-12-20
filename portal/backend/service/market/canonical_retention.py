@@ -597,7 +597,8 @@ class CanonicalFactRetentionExecutor:
                     outcome["reason"] = outcome.pop("error")
             outcomes.append(outcome)
             if outcome["status"] != _SELECTED_SUCCESS[expected_action]:
-                status, failure_count = outcome["status"], 1
+                status = outcome["status"]
+                failure_count = int(outcome.get("actual_status") != "book_segments_published")
                 break
         finished = monotonic()
         result = {
@@ -664,6 +665,10 @@ class CanonicalFactRetentionExecutor:
             )
             if outcome.get("status") == _SELECTED_SUCCESS[expected_action]:
                 return {**outcome, **scope}
+            if expected_action == "verify_partition" and outcome.get("status") == "book_segments_published":
+                return {**outcome, **scope, "status": "deferred", "actual_status": outcome["status"],
+                        "reason": "canonical_retention_book_progress",
+                        "prerequisite_commit_count": outcome["segments"]}
             return {
                 **outcome, **scope, "status": "failed", "actual_status": outcome.get("status"),
                 "error": (
@@ -696,6 +701,7 @@ class CanonicalFactRetentionExecutor:
         retry_followthrough = False
         budget_followthrough = {}
         staged_day = None
+        staging_reason = None
         fresh_day = None
         if not explicit_cursor and self._retry_states:
             due = [state for state in self._retry_states.values()
@@ -708,7 +714,7 @@ class CanonicalFactRetentionExecutor:
                 # The existing cooldown, fresh-plan admission and one selected
                 # retry per run remain unchanged; storage day breaks ties.
                 retry_day = min(due, key=lambda item: (
-                    item.reason not in {"cold_page_admitted", "whole_day_ready"}, item.next_eligible_at, item.storage_day,
+                    item.reason not in {"cold_page_admitted", "book_segments_published", "whole_day_ready"}, item.next_eligible_at, item.storage_day,
                 )).storage_day
                 cursor = retry_day - timedelta(days=1)
             elif cursor is None:
@@ -925,8 +931,8 @@ class CanonicalFactRetentionExecutor:
                 observe(stage="step_finished", completed_steps=len(outcomes),
                         storage_day=day.isoformat(), action=item["action"],
                         status=result.get("status"))
-                if result["status"] == "cold_page_admitted":
-                    staged_day = day
+                if result["status"] in {"cold_page_admitted", "book_segments_published"}:
+                    staged_day, staging_reason = day, result["status"]
                 if result["status"] in {"partition_reclaimed", "already_reclaimed"}:
                     cursor = day
                     self._clear_retry(day)
@@ -1058,7 +1064,7 @@ class CanonicalFactRetentionExecutor:
             # Committed progress can resume at the next natural worker tick.
             state = self._retry_states.get(fresh_day or staged_day)
             if state is not None and state.reason in {"partition_followthrough", "time_budget"}:
-                state.reason = "whole_day_ready" if fresh_day else "cold_page_admitted"
+                state.reason = "whole_day_ready" if fresh_day else staging_reason
                 state.next_eligible_at = monotonic()
                 logger.info("canonical_retention_staging_continue | storage_day=%s reason=%s",
                             state.storage_day, state.reason)

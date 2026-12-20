@@ -29,11 +29,10 @@ def _check_reference(storage, identity):
         session.execute(text("INSERT INTO probe VALUES(:id)"), {"id": identity})
 
 
-@pytest.mark.parametrize("ordinary", [True, False])
-def test_day_owns_all_serving_formats_or_keeps_them_hot(storage, managed, tmp_path, monkeypatch, ordinary):
+def _prepare_day(storage, managed, tmp_path, monkeypatch, ordinary):
     f = managed
     monkeypatch.setenv("MARKET_STRUCTURE_STORAGE_ROOT", str(tmp_path))
-    day = storage.today - timedelta(days=2)
+    day = storage.today - timedelta(days=16)
     _placement(monkeypatch, day)
     monkeypatch.setattr(book_segments, "current_fact_storage_day", market_data.current_fact_storage_day)
     reader = PostgresCanonicalFactStorageRepository(object_store_factory=lambda: f.store,
@@ -59,6 +58,13 @@ def test_day_owns_all_serving_formats_or_keeps_them_hot(storage, managed, tmp_pa
         if ordinary:
             keys.append(session.scalar(text("SELECT id FROM market.fact_identities LIMIT 1")))
         before = reader.read_rows_by_ids(session, keys)
+    return day, reader, keys, before, original, scope
+
+
+@pytest.mark.parametrize("ordinary", [True, False])
+def test_day_owns_all_serving_formats_or_keeps_them_hot(storage, managed, tmp_path, monkeypatch, ordinary):
+    f = managed
+    day, reader, keys, before, original, scope = _prepare_day(storage, managed, tmp_path, monkeypatch, ordinary)
     _check_reference(storage, keys[0])
     with pytest.raises(IntegrityError, match="book_position_missing"):
         _check_reference(storage, event_id(f.claim.session_id, 1, 3, 0))
@@ -105,3 +111,41 @@ def test_day_owns_all_serving_formats_or_keeps_them_hot(storage, managed, tmp_pa
             assert differences <= ({"storage_day"} if ordinary and key == keys[-1] else set())
             assert record_from_storage_row(before[key]) == record_from_storage_row(after[key])
     assert original == f.service.replay_book_session(**scope)
+
+@pytest.mark.parametrize("ordinary", [True, False])
+def test_existing_worker_plans_and_finishes_book_days(storage, managed, tmp_path, monkeypatch, ordinary):
+    from core.market_storage_lifecycle import CanonicalFactRetentionPolicy
+    from portal.backend.service.market.canonical_retention import CanonicalFactRetentionExecutor
+    from portal.backend.service.storage.repos.fact_retention import PostgresCanonicalFactRetentionRepository
+
+    day, reader, keys, before, original, scope = _prepare_day(storage, managed, tmp_path, monkeypatch, ordinary)
+    policy = CanonicalFactRetentionPolicy(
+        execution_enabled=True, hot_days=14, max_steps_per_run=16, max_run_seconds=600,
+        execution_statement_timeout_ms=60_000, max_handoff_seconds=60,
+        max_verification_objects=32768, max_verification_pages=5000, max_verification_bytes=4*1024**3)
+    from dataclasses import replace
+    from portal.backend.service.storage.repos.fact_retention import require_hot_window_elapsed
+    with storage.database.session() as session:
+        with pytest.raises(RuntimeError, match="hot_window_not_elapsed"):
+            require_hot_window_elapsed(session, {"storage_day": day}, policy=replace(
+                policy, hot_days_by_fact_type={"market.l2_book": 20}))
+    planner = PostgresCanonicalFactRetentionRepository(database=storage.database)
+    worker = CanonicalFactRetentionExecutor(repository=planner)
+    statuses = []
+    for _ in range(8):
+        result = worker.run(policy=policy, storage_root=tmp_path, execute=True)
+        assert not result["failure_count"], result["outcomes"]
+        statuses.extend(item["status"] for item in result["outcomes"])
+        with storage.database.session() as session:
+            if session.scalar(text("SELECT 1 FROM market.cold_fact_pruned_days WHERE storage_day=:day"),
+                              {"day": day}):
+                break
+    else:
+        pytest.fail(f"worker never finished book identity cleanup: {statuses}")
+    assert "partition_verified" in statuses and "partition_reclaimed" in statuses
+    with storage.database.session() as session:
+        assert session.scalar(text("SELECT to_regclass(:n)"), {"n": book_segments.body_relation(day)}) is None
+        after = reader.read_rows_by_ids(session, keys)
+        for key in keys:
+            assert record_from_storage_row(before[key]) == record_from_storage_row(after[key])
+    assert original == managed.service.replay_book_session(**scope)

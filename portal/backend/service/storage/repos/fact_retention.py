@@ -65,7 +65,11 @@ FACT_STORAGE_FAMILIES_SQL = """
         ) AS next_family
         WHERE families.ordinal < 257
     )
-    SELECT fact_type FROM families ORDER BY fact_type
+    SELECT fact_type FROM families
+    UNION SELECT 'market.l2_book' WHERE EXISTS (
+        SELECT FROM market.book_segments WHERE storage_day=:day
+    )
+    ORDER BY fact_type LIMIT 257
 """
 
 RETENTION_SIZE_INVENTORY_QUERY = text("""
@@ -200,9 +204,10 @@ class PostgresCanonicalFactRetentionRepository:
                 row["fact_types"] = list(query(
                     text(FACT_STORAGE_FAMILIES_SQL), {"day": row["storage_day"]}
                 ).scalars())
+                row.update(query(RETENTION_PAGE_COUNTS_QUERY, {
+                    "day": row["storage_day"], "version": FACT_ARCHIVE_VERIFIER_VERSION,
+                }).mappings().one())
                 if row["managed_book"]:
-                    if "market.l2_book" not in row["fact_types"]:
-                        row["fact_types"].append("market.l2_book")
                     if row["state"] in {"sealed","verified"} and row["archived_rows"] == row["expected_rows"]:
                         row.update(query(text("""
                             SELECT count(*) AS spans, COALESCE(sum(s.byte_count),0) AS span_bytes,
@@ -213,9 +218,6 @@ class PostgresCanonicalFactRetentionRepository:
                         """), {"v": book_version, "day": row["storage_day"]}).mappings().one())
                 if len(row["fact_types"]) > 256:
                     raise RuntimeError(f"canonical_retention_family_budget_exceeded: storage_day={row['storage_day']}")
-                row.update(query(RETENTION_PAGE_COUNTS_QUERY, {
-                    "day": row["storage_day"], "version": FACT_ARCHIVE_VERIFIER_VERSION,
-                }).mappings().one())
             return {**sizes, "partitions": candidates, "cold_layout": cold_layout,
                     "next_after_storage_day": candidates[-1]["storage_day"] if deferred else None}
 
