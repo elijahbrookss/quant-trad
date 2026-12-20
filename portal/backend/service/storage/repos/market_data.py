@@ -1420,6 +1420,14 @@ class PostgresMarketDataRepository:
                 )
             ).scalar_one()
         )
+        from .book_segments import installed
+        if installed(session):
+            hot = max(hot, session.scalar(text("""
+                SELECT COALESCE(max(latest.seq),0) FROM market.series ser CROSS JOIN LATERAL (
+                    SELECT max_commit_seq AS seq FROM market.book_segments
+                    WHERE series_id=ser.id ORDER BY max_commit_seq DESC LIMIT 1
+                ) latest
+            """)))
         if not cold_layout_active(session):
             return hot
         cold = session.execute(text(f"""
@@ -1434,6 +1442,11 @@ class PostgresMarketDataRepository:
             "SELECT COALESCE(MAX(market_commit_seq), 0) "
             "FROM market.fact_versions WHERE series_id=:series_id"
         ), {"series_id": series_id}).scalar_one()
+        from .book_segments import installed
+        if installed(session):
+            hot = max(hot, session.scalar(text("""
+                SELECT COALESCE(max(max_commit_seq),0) FROM market.book_segments WHERE series_id=:id
+            """), {"id": series_id}))
         if not cold_layout_active(session):
             return int(hot)
         cold = session.execute(text(f"""
@@ -3127,6 +3140,10 @@ class PostgresMarketDataRepository:
         execution_checkpoint()
         storage_repository = storage_repository or canonical_fact_storage_repository
         cold_active = cold_layout_active(session)
+        from .book_segments import installed, range_rows
+        managed = installed(session) and session.scalar(text(
+            "SELECT EXISTS (SELECT FROM market.book_segment_sessions WHERE series_id=:series)"
+        ), {"series": series_id})
         selection_sql, params = PostgresMarketDataRepository._canonical_selection_sql(
             series_id=series_id, start=start, end=end,
             as_of_commit_seq=as_of_commit_seq, known_at_lte=known_at_lte,
@@ -3152,7 +3169,7 @@ class PostgresMarketDataRepository:
                     break
                 execution_checkpoint()
                 hydrated = storage_repository.hydrate_rows(session, list(rows))
-                if not causal_at_interval_close and not cold_active:
+                if not causal_at_interval_close and not cold_active and not managed:
                     yield from hydrated
                 else:
                     eligible.extend(hydrated)
@@ -3160,6 +3177,15 @@ class PostgresMarketDataRepository:
             if control is not None:
                 control.unregister(result)
             result.close()
+        if managed:
+            eligible.extend(range_rows(session, series_id=series_id, start=start, end=end,
+                                       store_factory=storage_repository.object_store_factory))
+            if not cold_active:
+                yield from select_fact_rows(eligible, (), series_id=series_id, start=start, end=end,
+                    as_of_commit_seq=as_of_commit_seq, known_at_lte=known_at_lte,
+                    source_identity_keys=source_identity_keys, latest_only=latest_only,
+                    include_invalidated=include_invalidated, causal_at_interval_close=causal_at_interval_close)
+                return
         if cold_active:
             repository = storage_repository.cold_history(session)
             page_scope = dict(series_id=series_id, start=start, end=end, as_of_commit_seq=as_of_commit_seq)

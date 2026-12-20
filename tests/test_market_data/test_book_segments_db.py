@@ -1,0 +1,63 @@
+"""Real PostgreSQL admission with captured frames, without a network provider."""
+from datetime import timedelta
+import pytest
+from sqlalchemy import text
+from market_data.book_segments import event_id, fact_position
+from portal.backend.service.storage.repos import book_segments as segments
+from portal.backend.service.storage.repos.fact_storage import PostgresCanonicalFactStorageRepository
+from tests.test_market_data.test_fact_raw_lineage_db import _raw_book_fixture
+from tests.test_market_data.test_fact_storage_tiers_db import storage, BASE
+
+pytestmark = pytest.mark.db
+
+
+def _fixture(storage, tmp_path, monkeypatch):
+    contract = {"delivery": "source_only", "parser": "fixture.v1"}
+    f = _raw_book_fixture(storage, tmp_path, monkeypatch, segment_contract=contract)
+    f.items = []
+    for i, manifest in enumerate(f.manifests, 1):
+        facts = [x for x in f.facts if fact_position(x)[2] == i]
+        decisions = [dict(receive_ordinal=i, event_ordinal=fact_position(x)[3],
+                          accepted_at=x.accepted_at.isoformat(), accepted=True) for x in facts]
+        f.items.append(dict(claim=f.claim, manifest_id=manifest, facts=facts,
+                            evidence=dict(contract=contract,terminal=i == 3,
+                                          controls=[], decisions=decisions,checkpoint_ids=[])))
+    return f
+
+
+def test_committed_position_retry_continuity_and_causal_reads(storage, tmp_path, monkeypatch):
+    f = _fixture(storage, tmp_path, monkeypatch)
+    with pytest.raises(RuntimeError, match="noncontiguous"), storage.database.session() as session:
+        segments.admit_segment(session, **f.items[1])
+    with pytest.raises(RuntimeError, match="abort"), storage.database.session() as session:
+        assert segments.admit_segment(session, **f.items[0])[0]
+        raise RuntimeError("abort")
+    seq = []
+    for item in f.items:
+        with storage.database.session() as session:
+            inserted, commit = segments.admit_segment(session, **item)
+            assert inserted
+            seq.append(commit)
+        with storage.database.session() as session:
+            assert segments.admit_segment(session, **item) == (False, commit)
+    assert seq[2] > seq[0] > seq[1] == 0
+    changed = dict(f.items[1], evidence={**f.items[1]["evidence"], "terminal": True})
+    with pytest.raises(RuntimeError, match="retry_changed"), storage.database.session() as session:
+        segments.admit_segment(session, **changed)
+    reader = PostgresCanonicalFactStorageRepository(object_store_factory=lambda: f.store)
+    ids = [event_id(*fact_position(x)) for x in f.facts]
+    with storage.database.session() as session:
+        assert list(reader.read_rows_by_ids(session, ids).keys()) or False
+        assert [x.fact for x in segments.session_records(session, session_id=f.claim.session_id)] == f.facts
+        assert not session.scalar(text("SELECT count(*) FROM market.fact_identities WHERE series_id=:s"),
+                                  {"s": f.series_id})
+        assert storage.repo._series_commit_seq_with_session(session, f.series_id) == seq[-1]
+        assert storage.repo._current_commit_seq_with_session(session) == seq[-1]
+    with pytest.raises(RuntimeError, match="not_accepted"), storage.database.session() as session:
+        reader.read_rows_by_ids(session, [event_id(f.claim.session_id, 0, 2, 0)])
+    def selected(**filters):
+        return storage.repo.read_facts(series_id=f.series_id, start=BASE,
+                                       end=BASE+timedelta(minutes=1), **filters)
+    assert [r.fact_version_id for r in selected()] == ids
+    assert len(selected(as_of_commit_seq=seq[0])) == 1
+    assert not selected(known_at_lte=BASE)

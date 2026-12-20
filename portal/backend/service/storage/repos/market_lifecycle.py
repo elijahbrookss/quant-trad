@@ -170,6 +170,13 @@ class PostgresMarketStorageLifecycleRepository:
             """
         else:
             raise ValueError(f"canonical_book_session_target_invalid: kind={target_kind}")
+        from .book_segments import installed
+        if installed(session) and session.scalar(text(f"""
+            SELECT EXISTS (SELECT FROM ({scope}) AS scope
+                JOIN market.book_segment_sessions AS bound
+                  ON bound.session_id=scope.session_id AND bound.definition_id=scope.definition_id)
+        """), {"id": target_id}):
+            return True
         return bool(session.execute(text(f"""
             SELECT EXISTS (SELECT 1 FROM ({scope}) AS scope
                 JOIN market.fact_book_prefix_chunks AS prefixes

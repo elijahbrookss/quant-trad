@@ -229,3 +229,20 @@ def test_cold_reclamation_respects_global_header_order_outside_the_candidate_pag
     result = build(policy=policy, inventory=inventory, filesystem=_filesystem())
     assert [row["eligible"] for row in result["actions"]] == [not legacy_present, False]
     assert result["metadata_eligible_reclaim_bytes"] == (0 if legacy_present else 4096)
+
+
+@pytest.mark.parametrize("state", ["sealed", "verified"])
+def test_known_failing_whole_day_is_blocked_without_starving_smaller_work(state):
+    policy = CanonicalFactRetentionPolicy(max_verification_bytes=4096, max_verification_pages=2,
+                                         max_verification_objects=2)
+    plan = _plan([
+        _row(age=34, state=state, archived_rows=3, expected_rows=3, page_count=3,
+             verified_page_count=3, canonical_page_bytes=4097),
+        _row(age=33, state="sealed", archived_rows=2, page_count=2, verified_page_count=2, canonical_page_bytes=4096),
+    ], policy=policy)
+    large, small = plan["actions"]
+    assert not large["eligible"] and large["canonical_page_bytes"] == 4097
+    assert set(large["blockers"]) == {"archive_verification_byte_budget_exceeded",
+                                     "archive_verification_object_budget_exceeded",
+                                     "canonical_archive_partition_page_budget_exceeded"}
+    assert small["eligible"] and small["action"] == "verify_partition"
