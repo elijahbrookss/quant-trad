@@ -116,22 +116,25 @@ _ARCHIVE_LAST_MANIFEST_QUERY = text("""
     ORDER BY page_ordinal DESC LIMIT 1
 """)
 
+# Carry the row through its own ordered byte budget. A fresh partition with
+# no statistics can make a join back to candidates repeat the entire window
+# for every row, even when the requested page fits in one bounded read.
 _ARCHIVE_SOURCE_PAGE_QUERY = text(f"""
     WITH candidates AS MATERIALIZED (
         SELECT {CANONICAL_ROW_COLUMNS} {CANONICAL_ROW_FROM}
         WHERE versions.storage_day=:day AND (versions.market_commit_seq,versions.id) > (:seq,:id)
         ORDER BY versions.market_commit_seq,versions.id LIMIT :limit
     ), documents AS MATERIALIZED (
-        SELECT id, market_commit_seq, to_jsonb(candidates)::text AS document
+        SELECT candidates AS item, to_jsonb(candidates)::text AS document
         FROM candidates
     ), budget AS (
-        SELECT id, sum(octet_length(document)::bigint + 35 + 11::bigint *
+        SELECT item, sum(octet_length(document)::bigint + 35 + 11::bigint *
             char_length(regexp_replace(document COLLATE "C", '[ -~]+', '', 'g')))
-            OVER (ORDER BY market_commit_seq,id) AS cumulative_bytes FROM documents
+            OVER (ORDER BY (item).market_commit_seq,(item).id) AS cumulative_bytes FROM documents
     )
-    SELECT candidates.* FROM candidates JOIN budget USING(id)
-    WHERE budget.cumulative_bytes <= :max_bytes
-    ORDER BY candidates.market_commit_seq,candidates.id
+    SELECT (item).* FROM budget
+    WHERE cumulative_bytes <= :max_bytes
+    ORDER BY (item).market_commit_seq,(item).id
 """)
 
 _ARCHIVE_UNVERIFIED_PAGE_QUERY = text("""
