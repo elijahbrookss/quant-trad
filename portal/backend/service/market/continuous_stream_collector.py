@@ -25,7 +25,7 @@ from data_providers.streams.coinbase import (
     CoinbaseAdvancedTradeStream,
     CoinbaseMessageParser,
 )
-from data_providers.streams.contracts import CanonicalMarketEvent, MarketSubscription
+from data_providers.streams.contracts import MarketSubscription
 from data_providers.streams.runtime import ContinuousStreamPolicy
 from market_data.archive import (
     DurableRawSpoolSegment,
@@ -42,6 +42,7 @@ from market_data.book_archive import (
     publish_book_checkpoint,
     restore_book_checkpoint_parquet,
 )
+from market_data.book_certification import book_contract
 from market_data.market_state import (
     MarketStateValuationContract,
     derive_book_features,
@@ -52,7 +53,6 @@ from market_data.order_book import (
     BOOK_CHECKPOINT_SCHEMA_VERSION,
     BOOK_RECONSTRUCTION_VERSION,
     BookLifecycle,
-    BookQualityEvidence,
     BookSourcePosition,
     L2ProductContract,
     Level2BookReconstructor,
@@ -83,6 +83,7 @@ from .market_structure_service import (
     _observed_channel,
     _stable_hash,
 )
+from .book_projection import _empty_level2_snapshot_boundary
 from .market_trade_quality import (
     QuarantinedTradeSide,
     build_trade_side_quarantine_quality,
@@ -118,100 +119,6 @@ class _EpochProjectionState:
     book_reducer: Optional[Level2BookReconstructor] = None
     book_checkpoint_id: Optional[str] = None
     book_last_position: Optional[BookSourcePosition] = None
-
-
-@dataclass(frozen=True)
-class _EmptyLevel2SnapshotBoundary:
-    """One provider-observed empty book boundary without fabricated levels."""
-
-    position: BookSourcePosition
-    effective_at: datetime
-    known_at: datetime
-    evidence: Mapping[str, Any]
-
-
-def _empty_level2_snapshot_boundary(
-    *,
-    event: CanonicalMarketEvent,
-    record: RawStreamRecord,
-    contract: L2ProductContract,
-) -> Optional[_EmptyLevel2SnapshotBoundary]:
-    """Classify Coinbase's schema-valid empty snapshot as unavailable book state.
-
-    An empty snapshot is provider evidence, but it is not a complete two-sided
-    book and therefore cannot become an L2 event Fact. The raw frame remains
-    authoritative while the projection records an exact invalidating boundary.
-    Empty updates retain the normal fail-loud path because they do not establish
-    a replacement snapshot or a valid state transition.
-    """
-
-    if event.event_kind != "market_l2_snapshot":
-        return None
-    payload = dict(event.payload or {})
-    updates = payload.get("updates")
-    if (
-        not isinstance(updates, Sequence)
-        or isinstance(updates, (str, bytes))
-        or len(updates) != 0
-    ):
-        return None
-    if str(event.provider).upper() != "COINBASE":
-        raise ValueError(
-            "market_l2_empty_snapshot_invalid: provider must be Coinbase"
-        )
-    if str(event.product_id or "") != contract.provider_product_id:
-        raise ValueError(
-            "market_l2_empty_snapshot_invalid: product contract mismatch"
-        )
-    event_ordinal = int(payload.get("event_ordinal") or 0)
-    known_at = record.received_at
-    provider_clock = str(event.provider_message_time or "").strip()
-    if provider_clock:
-        normalized = (
-            f"{provider_clock[:-1]}+00:00"
-            if provider_clock.endswith("Z")
-            else provider_clock
-        )
-        try:
-            effective_at = datetime.fromisoformat(normalized)
-        except ValueError as exc:
-            raise ValueError(
-                "market_l2_empty_snapshot_invalid: provider_message_time "
-                "must be ISO-8601"
-            ) from exc
-        if effective_at.tzinfo is None:
-            effective_at = effective_at.replace(tzinfo=UTC)
-        effective_at = effective_at.astimezone(UTC)
-    else:
-        effective_at = known_at
-    position = BookSourcePosition(
-        definition_id=record.definition_id,
-        session_id=record.session_id,
-        connection_epoch=record.connection_epoch,
-        provider_product_id=contract.provider_product_id,
-        provider_sequence_num=event.provider_sequence_num,
-        receive_ordinal=record.receive_ordinal,
-        event_ordinal=event_ordinal,
-    )
-    return _EmptyLevel2SnapshotBoundary(
-        position=position,
-        effective_at=effective_at,
-        known_at=known_at,
-        evidence={
-            "provider": "COINBASE",
-            "provider_product_id": contract.provider_product_id,
-            "provider_sequence_num": event.provider_sequence_num,
-            "provider_message_time": (
-                effective_at.isoformat() if provider_clock else None
-            ),
-            "received_at": known_at.isoformat(),
-            "event_kind": event.event_kind,
-            "event_ordinal": event_ordinal,
-            "update_count": 0,
-            "projection_state": "book_unavailable_awaiting_fresh_snapshot",
-            "cause": "provider_empty_l2_snapshot",
-        },
-    )
 
 
 class _SessionEventWriter:
@@ -250,6 +157,17 @@ class _SessionEventWriter:
                 reason=reason,
                 evidence=evidence,
             )
+
+
+    def commit_book_segment(self, *, source_segment, ingest_options):
+        """Allocate the completion ordinal with the same durable source transaction."""
+        with self._lock:
+            outcome = self.repository.ingest_book_facts(
+                self.claim, **ingest_options,
+                source_segment=dict(source_segment, event_ordinal=self._ordinal),
+            )
+            self._ordinal += 1
+            return outcome
 
 
 class ContinuousTransportAdapter(Protocol):
@@ -1380,6 +1298,30 @@ class ContinuousStreamRuntime:
             }
         )
         analyzer = _CaptureAnalyzer(claim, primary_channel="level2")
+        if claim.segmented_book:
+            from .book_projection import certified_projections
+            if recovery_start_receive_ordinal is None:
+                raise RuntimeError("market_book_recovery_boundary_required")
+            for saved, project, records, reducer, _, _ in certified_projections(
+                self.repository, definition_id=claim.definition_id, session_id=claim.session_id,
+                store=object_store, stop_before=(connection_epoch, recovery_start_receive_ordinal),
+            ):
+                if saved.connection_epoch != connection_epoch:
+                    continue
+                if saved.evidence["contract"] != book_contract(claim):
+                    raise RuntimeError("market_book_recovery_contract_changed")
+                state.book_reducer = reducer
+                state.book_last_position = project.final_position
+                for item in project.checkpoints:
+                    state.book_checkpoint_id = item.checkpoint_id
+                for row in records:
+                    analyzer.observe(row, parser.parse_raw(
+                        row.raw_frame, received_at=row.received_at.isoformat(),
+                        raw_ref={"raw_record_id": row.raw_record_id},
+                    ))
+                analyzer.quality.clear()
+            return state, parser, analyzer
+
         reconstruction = self.repository.get_book_reconstruction_state(
             definition_id=claim.definition_id,
             session_id=claim.session_id,
@@ -1909,240 +1851,43 @@ class ContinuousStreamRuntime:
                 ordering_assurance=OrderingAssurance.PROVIDER_DELIVERY_GUARANTEED,
             )
         reducer = state.book_reducer
-        parser = CoinbaseMessageParser(
-            symbol_by_product_id={
-                claim.provider_product_id: claim.provider_product_id
-            }
+        from .book_projection import reconcile_accepted_rows, reduce_frames
+        existing = None
+        if claim.segmented_book:
+            existing = self.repository.committed_book_segment(manifest_id=commit.manifest_id)
+        project = reduce_frames(
+            reducer, records,
+            before=checkpoint.analysis.quality_events,
+            after=checkpoint.external_quality,
+            last_sequence_num=checkpoint.analysis.last_sequence_num,
+            terminal=checkpoint.terminal,
+            stored=existing.evidence if existing else None,
+            previous_clock=(
+                lambda position: self.repository.get_book_fact_accepted_at(
+                    series_id=claim.series_id, position=position.material()
+                )
+            ) if preserve_existing_fact_clocks and not claim.segmented_book else None,
+            include_states=not claim.segmented_book,
         )
-        quality_by_ordinal: dict[int, list[Mapping[str, Any]]] = {}
-        for quality in checkpoint.analysis.quality_events:
-            quality_by_ordinal.setdefault(int(quality["receive_ordinal"]), []).append(
-                quality
+        snapshots, batches = project.snapshots, project.batches
+        validity_versions, book_checkpoints = project.validity, project.checkpoints
+        valid_states = project.states
+        final_position = project.final_position
+        state.book_last_position = final_position
+        if existing is not None:
+            if (existing.session_id != claim.session_id
+                    or existing.evidence["contract"] != book_contract(claim)):
+                raise RuntimeError("market_book_segment_retry_scope_changed")
+            reconcile_accepted_rows(existing, project)
+            for saved in book_checkpoints:
+                state.book_checkpoint_id = saved.checkpoint_id
+            segment.mark_database_acknowledged(
+                manifest_id=commit.manifest_id, object_key=acknowledgement.object_key,
+                object_sha256=acknowledgement.sha256,
             )
-
-        snapshots = []
-        batches = []
-        validity_versions = []
-        book_checkpoints = []
-        book_quality: list[BookQualityEvidence] = []
-        direct_quality: list[Mapping[str, Any]] = []
-        valid_states = []
-        interval_by_position: dict[tuple[int, int], str] = {}
-        max_event_ordinal_by_receive: dict[int, int] = {}
-
-        def collect(result) -> None:
-            if result.snapshot is not None:
-                snapshots.append(result.snapshot)
-                interval_by_position[
-                    (
-                        result.snapshot.event.position.receive_ordinal,
-                        result.snapshot.event.position.event_ordinal,
-                    )
-                ] = result.snapshot.validity_interval_id
-            if result.batch is not None:
-                batches.append(result.batch)
-                interval_by_position[
-                    (
-                        result.batch.event.position.receive_ordinal,
-                        result.batch.event.position.event_ordinal,
-                    )
-                ] = result.batch.validity_interval_id
-            validity_versions.extend(result.validity_versions)
-            book_checkpoints.extend(result.checkpoints)
-            book_quality.extend(result.quality)
-            if result.state is not None:
-                valid_states.append(result.state)
-
-        for record in records:
-            raw_events = parser.parse_raw(
-                record.raw_frame,
-                received_at=record.received_at.isoformat(),
-                raw_ref={
-                    "raw_record_id": record.raw_record_id,
-                    "spool_segment_id": record.spool_segment_id,
-                    "connection_epoch": record.connection_epoch,
-                    "receive_ordinal": record.receive_ordinal,
-                },
-            )
-            sequence_num = next(
-                (
-                    event.provider_sequence_num
-                    for event in raw_events
-                    if event.provider_sequence_num is not None
-                ),
-                None,
-            )
-            for quality in quality_by_ordinal.get(record.receive_ordinal, []):
-                if not bool(quality.get("invalidating")):
-                    direct_quality.append(quality)
-                    continue
-                position = BookSourcePosition(
-                    definition_id=claim.definition_id,
-                    session_id=claim.session_id,
-                    connection_epoch=record.connection_epoch,
-                    provider_product_id=claim.provider_product_id,
-                    provider_sequence_num=(
-                        int(quality["sequence_after"])
-                        if quality.get("sequence_after") is not None
-                        else sequence_num
-                    ),
-                    receive_ordinal=record.receive_ordinal,
-                    event_ordinal=0,
-                )
-                collect(
-                    reducer.invalidate_transport(
-                        position=position,
-                        effective_at=quality["detected_at"],
-                        known_at=quality["detected_at"],
-                        raw_record_id=record.raw_record_id,
-                        classification=str(quality["classification"]),
-                        reason=str(quality["reason"]),
-                        evidence=dict(quality.get("evidence") or {}),
-                    )
-                )
-                state.book_last_position = position
-
-            for event in raw_events:
-                if event.event_kind not in {
-                    "market_l2_snapshot",
-                    "market_l2_update",
-                }:
-                    continue
-                empty_snapshot = _empty_level2_snapshot_boundary(
-                    event=event,
-                    record=record,
-                    contract=contract,
-                )
-                if empty_snapshot is not None:
-                    max_event_ordinal_by_receive[record.receive_ordinal] = max(
-                        empty_snapshot.position.event_ordinal,
-                        max_event_ordinal_by_receive.get(
-                            record.receive_ordinal, -1
-                        ),
-                    )
-                    collect(
-                        reducer.invalidate_transport(
-                            position=empty_snapshot.position,
-                            effective_at=empty_snapshot.effective_at,
-                            known_at=empty_snapshot.known_at,
-                            raw_record_id=record.raw_record_id,
-                            classification="book_invalid",
-                            reason=(
-                                "provider Level 2 snapshot contained no book "
-                                "levels; book remains unavailable until a fresh "
-                                "complete snapshot"
-                            ),
-                            evidence=empty_snapshot.evidence,
-                        )
-                    )
-                    state.book_last_position = empty_snapshot.position
-                    logger.warning(
-                        "continuous_l2_empty_snapshot_invalidated | "
-                        "definition_id=%s session_id=%s connection_epoch=%s "
-                        "receive_ordinal=%s event_ordinal=%s sequence_num=%s",
-                        claim.definition_id,
-                        claim.session_id,
-                        record.connection_epoch,
-                        record.receive_ordinal,
-                        empty_snapshot.position.event_ordinal,
-                        empty_snapshot.position.provider_sequence_num,
-                    )
-                    continue
-                accepted_at = datetime.now(UTC)
-                if preserve_existing_fact_clocks:
-                    position_probe = translate_coinbase_l2_event(
-                        event,
-                        raw_record=record,
-                        contract=contract,
-                        accepted_at=record.received_at,
-                    )
-                    accepted_at = (
-                        self.repository.get_book_fact_accepted_at(
-                            series_id=claim.series_id,
-                            position=position_probe.position.material(),
-                        )
-                        or accepted_at
-                    )
-                fact = translate_coinbase_l2_event(
-                    event,
-                    raw_record=record,
-                    contract=contract,
-                    accepted_at=accepted_at,
-                )
-                max_event_ordinal_by_receive[record.receive_ordinal] = max(
-                    fact.position.event_ordinal,
-                    max_event_ordinal_by_receive.get(record.receive_ordinal, -1),
-                )
-                prior_lifecycle = reducer.lifecycle
-                result = reducer.process(fact)
-                collect(result)
-                state.book_last_position = fact.position
-                if (
-                    result.snapshot is not None
-                    and prior_lifecycle is BookLifecycle.INVALID
-                ):
-                    book_quality.append(
-                        BookQualityEvidence(
-                            classification="resync_snapshot_accepted",
-                            reason="fresh complete snapshot restored book validity",
-                            position=fact.position,
-                            known_at=fact.known_at,
-                            raw_record_id=fact.raw_record_id,
-                            invalidating=False,
-                            evidence={
-                                "state_hash": result.snapshot.state_hash,
-                                "validity_interval_id": (
-                                    result.snapshot.validity_interval_id
-                                ),
-                            },
-                        )
-                    )
-
-        last_record = records[-1]
-        terminal_position = BookSourcePosition(
-            definition_id=claim.definition_id,
-            session_id=claim.session_id,
-            connection_epoch=connection_epoch,
-            provider_product_id=claim.provider_product_id,
-            provider_sequence_num=checkpoint.analysis.last_sequence_num,
-            receive_ordinal=last_record.receive_ordinal,
-            event_ordinal=(
-                max_event_ordinal_by_receive.get(last_record.receive_ordinal, -1) + 1
-            ),
-        )
-        for quality in checkpoint.external_quality:
-            if not bool(quality.get("invalidating")):
-                direct_quality.append(quality)
-                continue
-            collect(
-                reducer.invalidate_transport(
-                    position=terminal_position,
-                    effective_at=quality["detected_at"],
-                    known_at=quality["detected_at"],
-                    raw_record_id=str(
-                        quality.get("raw_record_id") or last_record.raw_record_id
-                    ),
-                    classification=str(quality["classification"]),
-                    reason=str(quality["reason"]),
-                    evidence=dict(quality.get("evidence") or {}),
-                )
-            )
-            state.book_last_position = terminal_position
-
-        if checkpoint.terminal and reducer.lifecycle is BookLifecycle.VALID:
-            collect(
-                reducer.close_valid_at(
-                    position=terminal_position,
-                    effective_at=last_record.received_at,
-                    known_at=datetime.now(UTC),
-                    reason=(
-                        "continuous collector stopped at a proven transport boundary"
-                    ),
-                )
-            )
-            state.book_last_position = terminal_position
-
-        final_position = state.book_last_position or terminal_position
+            segment.discard_acknowledged_spool()
+            return
+        checkpoint_objects = []
         checkpoint_ids: list[str] = []
         for book_checkpoint in book_checkpoints:
             checkpoint_encoded, checkpoint_acknowledgement = publish_book_checkpoint(
@@ -2150,13 +1895,15 @@ class ContinuousStreamRuntime:
                 object_store=object_store,
                 temporary_directory=temporary_root,
             )
-            self.repository.commit_book_checkpoint(
-                claim,
-                checkpoint=book_checkpoint,
-                encoded=checkpoint_encoded,
+            checkpoint_object = dict(
+                checkpoint=book_checkpoint, encoded=checkpoint_encoded,
                 acknowledgement=checkpoint_acknowledgement,
                 source_manifest_ids=(commit.manifest_id,),
             )
+            if claim.segmented_book:
+                checkpoint_objects.append(checkpoint_object)
+            else:
+                self.repository.commit_book_checkpoint(claim, **checkpoint_object)
             state.book_checkpoint_id = book_checkpoint.checkpoint_id
             checkpoint_ids.append(book_checkpoint.checkpoint_id)
 
@@ -2177,9 +1924,97 @@ class ContinuousStreamRuntime:
             final_event_ordinal=final_position.event_ordinal,
             final_sequence_num=final_position.provider_sequence_num,
         )
+        closing_interval_by_quality_hash = {
+            row.closing_quality_hash: row.interval_id
+            for row in validity_versions
+            if row.closing_quality_hash
+        }
+        quality_writes = []
+        for quality in project.book_quality:
+            quality_row = dict(
+                connection_epoch=quality.position.connection_epoch,
+                receive_ordinal=quality.position.receive_ordinal,
+                channel="level2",
+                classification=quality.classification,
+                reason=quality.reason,
+                detected_at=quality.known_at,
+                raw_record_id=quality.raw_record_id,
+                sequence_after=quality.position.provider_sequence_num,
+                evidence={
+                    **dict(quality.evidence),
+                    "book_quality_evidence_hash": quality.evidence_hash,
+                    "event_ordinal": quality.position.event_ordinal,
+                },
+            )
+            interval_id = closing_interval_by_quality_hash.get(
+                quality.evidence_hash
+            ) or project.interval_by_position.get(
+                (
+                    quality.position.receive_ordinal,
+                    quality.position.event_ordinal,
+                )
+            )
+            link = None
+            if interval_id:
+                link = dict(
+                    validity_interval_id=interval_id,
+                    link_role=(
+                        "invalidated" if quality.invalidating else "observed_within"
+                    ),
+                    known_at=quality.known_at,
+                )
+            quality_writes.append((quality_row, link))
+        for quality in project.direct_quality:
+            dedupe_hash = str(quality.get("dedupe_hash") or "")
+            if dedupe_hash and dedupe_hash in state.persisted_quality_hashes:
+                continue
+            quality_row = dict(
+                connection_epoch=int(quality["connection_epoch"]),
+                receive_ordinal=int(quality["receive_ordinal"]),
+                channel="level2",
+                classification=str(quality["classification"]),
+                reason=str(quality.get("reason") or "stream quality event"),
+                detected_at=quality["detected_at"],
+                raw_record_id=quality.get("raw_record_id"),
+                sequence_before=quality.get("sequence_before"),
+                sequence_after=quality.get("sequence_after"),
+                evidence=quality.get("evidence"),
+            )
+            if dedupe_hash:
+                state.persisted_quality_hashes.add(dedupe_hash)
+            quality_writes.append((quality_row, None))
+
+        completion = {
+                "manifest_id": commit.manifest_id,
+                "spool_segment_id": segment.spool_segment_id,
+                "record_count": len(records),
+                "snapshot_count": len(snapshots),
+                "batch_count": len(batches),
+                "mutation_count": sum(
+                    len(row.event.mutations) for row in batches
+                ),
+                "checkpoint_ids": checkpoint_ids,
+                "lifecycle": reducer.lifecycle.value,
+                "state_hash": reducer.current_state_hash,
+                "terminal": checkpoint.terminal,
+        }
         try:
-            ingest = self.repository.ingest_book_facts(claim, **ingest_options)
+            if claim.segmented_book:
+                evidence = dict(project.evidence, contract=book_contract(claim),
+                                known_at=datetime.now(UTC).isoformat())
+                ingest = event_writer.commit_book_segment(
+                    source_segment={
+                        "manifest_id": commit.manifest_id, "checkpoints": checkpoint_objects,
+                        "quality": quality_writes, "evidence": evidence,
+                        "completion": dict(completion, feature_inserted=0, feature_noop=0),
+                    },
+                    ingest_options=ingest_options,
+                )
+            else:
+                ingest = self.repository.ingest_book_facts(claim, **ingest_options)
         except CanonicalBookPrefixBudgetExceeded as exc:
+            if claim.segmented_book:
+                raise
             # The first valid snapshot may follow a long invalid/control-only
             # epoch. Publish resumable raw custody before retrying the same
             # canonical operation, leaving the local spool until it commits.
@@ -2288,68 +2123,12 @@ class ContinuousStreamRuntime:
                 feature_inserted += response_outcome.inserted_count
                 feature_noop += response_outcome.noop_count
 
-        closing_interval_by_quality_hash = {
-            row.closing_quality_hash: row.interval_id
-            for row in validity_versions
-            if row.closing_quality_hash
-        }
-        for quality in book_quality:
-            quality_id = self.repository.record_quality_event(
-                claim,
-                connection_epoch=quality.position.connection_epoch,
-                receive_ordinal=quality.position.receive_ordinal,
-                channel="level2",
-                classification=quality.classification,
-                reason=quality.reason,
-                detected_at=quality.known_at,
-                raw_record_id=quality.raw_record_id,
-                sequence_after=quality.position.provider_sequence_num,
-                evidence={
-                    **dict(quality.evidence),
-                    "book_quality_evidence_hash": quality.evidence_hash,
-                    "event_ordinal": quality.position.event_ordinal,
-                },
-            )
-            interval_id = closing_interval_by_quality_hash.get(
-                quality.evidence_hash
-            ) or interval_by_position.get(
-                (
-                    quality.position.receive_ordinal,
-                    quality.position.event_ordinal,
-                )
-            )
-            if interval_id:
-                self.repository.link_book_quality_event(
-                    claim,
-                    quality_event_id=quality_id,
-                    validity_interval_id=interval_id,
-                    link_role=(
-                        "invalidated" if quality.invalidating else "observed_within"
-                    ),
-                    known_at=quality.known_at,
-                )
-            counters["quality_events"] += 1
-        for quality in direct_quality:
-            dedupe_hash = str(quality.get("dedupe_hash") or "")
-            if dedupe_hash and dedupe_hash in state.persisted_quality_hashes:
-                continue
-            self.repository.record_quality_event(
-                claim,
-                connection_epoch=int(quality["connection_epoch"]),
-                receive_ordinal=int(quality["receive_ordinal"]),
-                channel="level2",
-                classification=str(quality["classification"]),
-                reason=str(quality.get("reason") or "stream quality event"),
-                detected_at=quality["detected_at"],
-                raw_record_id=quality.get("raw_record_id"),
-                sequence_before=quality.get("sequence_before"),
-                sequence_after=quality.get("sequence_after"),
-                evidence=quality.get("evidence"),
-            )
-            if dedupe_hash:
-                state.persisted_quality_hashes.add(dedupe_hash)
-            counters["quality_events"] += 1
-
+        if not claim.segmented_book:
+            for data, link in quality_writes:
+                quality_id = self.repository.record_quality_event(claim, **data)
+                if link:
+                    self.repository.link_book_quality_event(claim, quality_event_id=quality_id, **link)
+        counters["quality_events"] += len(quality_writes)
         counters["book_snapshots"] += len(snapshots)
         counters["book_batches"] += len(batches)
         counters["book_mutations"] += sum(
@@ -2359,28 +2138,13 @@ class ContinuousStreamRuntime:
         counters["book_features"] += (
             len(bbo_facts) + len(depth_facts) + len(response_facts)
         )
-        event_writer.append(
-            connection_epoch=connection_epoch,
-            event_type="book_segment_canonicalized",
-            occurred_at=datetime.now(UTC),
-            evidence={
-                "manifest_id": commit.manifest_id,
-                "spool_segment_id": segment.spool_segment_id,
-                "record_count": len(records),
-                "snapshot_count": len(snapshots),
-                "batch_count": len(batches),
-                "mutation_count": sum(
-                    len(row.event.mutations) for row in batches
-                ),
-                "checkpoint_ids": checkpoint_ids,
-                "lifecycle": reducer.lifecycle.value,
-                "state_hash": reducer.current_state_hash,
-                "feature_inserted": feature_inserted,
-                "feature_noop": feature_noop,
-                "book_ingest_commit_seq": ingest.max_commit_seq,
-                "terminal": checkpoint.terminal,
-            },
-        )
+        if not claim.segmented_book:
+            event_writer.append(
+                connection_epoch=connection_epoch, event_type="book_segment_canonicalized",
+                occurred_at=datetime.now(UTC),
+                evidence=dict(completion, feature_inserted=feature_inserted, feature_noop=feature_noop,
+                              book_ingest_commit_seq=ingest.max_commit_seq),
+            )
         segment.mark_database_acknowledged(
             manifest_id=commit.manifest_id,
             object_key=acknowledgement.object_key,
