@@ -566,8 +566,11 @@ class BookCertificationScope:
         if row["connection_epoch"] == segment.connection_epoch:
             contiguous = not row["terminal"] and row["last_receive_ordinal"] + 1 == segment.first_receive_ordinal
         else:
-            contiguous = (row["terminal"] and row["connection_epoch"] + 1 == segment.connection_epoch
-                          and segment.first_receive_ordinal == 1)
+            require_empty_book_epochs(
+                self.session, session_id=segment.session_id, previous_epoch=row["connection_epoch"],
+                current_epoch=segment.connection_epoch,
+            )
+            contiguous = row["terminal"] and segment.first_receive_ordinal == 1
         if not contiguous:
             raise RuntimeError("market_book_segment_discontinuity")
         return row["receipt"]
@@ -715,6 +718,33 @@ def _insert_book_validity(session, validity):
 
 
 _BOOK_INTERRUPTION = "book_session_interrupted"
+
+
+def require_empty_book_epochs(session, *, session_id, previous_epoch, current_epoch):
+    """An established but empty websocket can advance the connection counter."""
+    if current_epoch <= previous_epoch:
+        raise RuntimeError("market_book_epoch_reordered")
+    if current_epoch == previous_epoch + 1:
+        return
+    evidence = session.scalar(text("""
+        WITH boundaries AS (
+            SELECT connection_epoch,
+                min(event_ordinal) FILTER (WHERE event_type IN ('connected','reconnected')) AS opened,
+                max(event_ordinal) FILTER (WHERE event_type='provider_disconnected'
+                    AND evidence->>'raw_record_count'='0') AS closed
+            FROM market.stream_session_events
+            WHERE session_id=:sid AND connection_epoch>:prev AND connection_epoch<:next
+            GROUP BY connection_epoch HAVING
+                count(*) FILTER (WHERE event_type IN ('connected','reconnected'))=1 AND
+                bool_and(event_type<>'provider_disconnected'
+                         OR coalesce(evidence->>'raw_record_count','')='0')
+        )
+        SELECT count(*) FROM boundaries b WHERE opened<closed AND NOT EXISTS (
+            SELECT FROM market.raw_archive_manifests r WHERE r.session_id=:sid
+            AND r.connection_epoch=b.connection_epoch)
+    """), {"sid": session_id, "prev": previous_epoch, "next": current_epoch})
+    if evidence != current_epoch - previous_epoch - 1:
+        raise RuntimeError("market_book_unproven_empty_epoch")
 
 
 def _book_interruption(session, session_id):
@@ -1390,6 +1420,10 @@ class PostgresMarketStructureRepository:
                 from .book_segments import bind_session
                 bind_session(session, claim=claim, contract=book_contract(claim), predecessor=predecessor)
             return claim
+
+    def require_empty_book_epochs(self, **scope):
+        with db.session() as session:
+            require_empty_book_epochs(session, **scope)
 
     def book_interruption(self, *, session_id):
         with db.session() as session:

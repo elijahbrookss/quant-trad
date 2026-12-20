@@ -573,6 +573,13 @@ def certified_projections(repository, *, definition_id, session_id, store, stop_
                 not previous.evidence["terminal"] or segment.connection_epoch <= previous.connection_epoch
             ):
                 raise RuntimeError("market_book_replay_invalid: unclosed or reordered epoch")
+            if segment.first_receive_ordinal != 1:
+                raise RuntimeError("market_book_replay_invalid: missing epoch prefix")
+            if previous is not None and segment.connection_epoch > previous.connection_epoch + 1:
+                repository.require_empty_book_epochs(
+                    session_id=session_id, previous_epoch=previous.connection_epoch,
+                    current_epoch=segment.connection_epoch,
+                )
             product, _ = unpack_book_contract(contract)
             reducer = Level2BookReconstructor(series_id=segment.series_id, contract=product)
             check_delta = _check_deltas(reducer, checkpoints, store)
