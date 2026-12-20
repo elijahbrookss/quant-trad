@@ -164,7 +164,10 @@ def _ensure_day(session, day):
     if not session.scalar(text("SELECT to_regclass(:n)"), {"n": name}):
         session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:n,0))"), {"n": name})
         if not session.scalar(text("SELECT to_regclass(:n)"), {"n": name}):
-            session.execute(text(f"CREATE TABLE {name} PARTITION OF market.book_segment_bodies "
+            # Match the ordinary payload provisioner. Attaching an empty child
+            # permits readers of older days to retain their parent read lock.
+            session.execute(text(f"CREATE TABLE {name} (LIKE market.book_segment_bodies INCLUDING ALL)"))
+            session.execute(text(f"ALTER TABLE market.book_segment_bodies ATTACH PARTITION {name} "
                                  f"FOR VALUES FROM ('{day}') TO ('{day + timedelta(days=1)}')"))
 
 
@@ -204,10 +207,11 @@ def admit_segment(session, *, claim, manifest_id, facts, evidence):
     session.execute(text("SELECT pg_advisory_xact_lock(:series)"), {"series": claim.series_id})
     PostgresMarketStructureRepository._require_fence(session, claim, raw_mapping_access=True)
     binding = session.execute(text("""
-        SELECT b.* FROM market.book_segment_sessions b WHERE b.session_id=:sid
+        SELECT b.*,EXISTS (SELECT FROM market.book_segments WHERE manifest_id=:manifest) AS retry
+        FROM market.book_segment_sessions b WHERE b.session_id=:sid
         AND NOT EXISTS (SELECT FROM market.book_segment_sessions n
                          WHERE n.definition_id=b.definition_id AND n.predecessor=b.session_id)
-    """), {"sid": claim.session_id}).mappings().one_or_none()
+    """), {"sid": claim.session_id, "manifest": manifest_id}).mappings().one_or_none()
     if (not binding or any(binding[key] != getattr(claim, key)
                            for key in ("series_id","definition_id","source_id"))
             or binding["contract"] != evidence["contract"]):
@@ -222,8 +226,12 @@ def admit_segment(session, *, claim, manifest_id, facts, evidence):
                 or proof["provider_product_id"] != claim.provider_product_id
                 or fact.source.identity_key != raw["identity_key"]):
             raise ValueError("book_segment_source_mismatch")
-    previous = committed_segment(session, manifest_id=manifest_id)
-    if previous is not None:
+    # A new arrival must never read the body parent before obtaining daily
+    # creation locks. Only a committed retry needs a historical body here.
+    if binding["retry"]:
+        previous = committed_segment(session, manifest_id=manifest_id)
+        if previous is None:
+            raise RuntimeError("book_segment_retry_missing")
         if (_json_bytes(previous.evidence) != _json_bytes(evidence)
                 or tuple(r.fact for r in previous.records) != facts):
             raise RuntimeError("book_segment_retry_changed")
