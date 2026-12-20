@@ -530,6 +530,8 @@ def _check_deltas(reducer, checkpoints, store):
             if prior is not None:
                 resumed.remember_delivery(args[0], prior)
             replayed = getattr(resumed, method)(*args, **kwargs)
+            # Every next delivery supplies its original hash from the primary replay.
+            resumed.release_delivery_hashes()
             if (replayed != expected or resumed.current_state_hash != reducer.current_state_hash
                     or resumed.lifecycle != reducer.lifecycle):
                 raise RuntimeError("market_book_replay_invalid: checkpoint-plus-delta differs")
@@ -596,7 +598,10 @@ def certified_projections(repository, *, definition_id, session_id, store, stop_
                 raise RuntimeError("market_book_replay_invalid: missing or mismatched raw record")
             records.append(raw)
             objects.add(batch)
-        project = reduce_frames(reducer, records, stored=evidence, check_delta=check_delta)
+        project = reduce_frames(
+            reducer, records, stored=evidence, check_delta=check_delta,
+            hydrate=managed_delivery_lookup(repository, records[0], reducer, store),
+        )
         reconcile_accepted_rows(segment, project)
         for batch in objects:
             batch.assert_unchanged()
@@ -606,6 +611,7 @@ def certified_projections(repository, *, definition_id, session_id, store, stop_
         known_at = at
         if marker and marker["evidence"]["digest"] == segment.digest:
             reconcile_interruption(marker, reducer, segment, records[-1], project)
+        reducer.release_delivery_hashes()
         previous = segment
         yield segment, project, records, reducer, last_seq, known_at
     if not stop_before and (previous is None or checkpoints or next(frames, None) is not None
@@ -682,22 +688,31 @@ def _mapped_frames(store, segment, raw, mapped):
     return frames
 
 
-def _delivery_lookup(scope, segment, reducer, highwater, sequences):
-    # A book checkpoint has typed levels but no epoch-wide duplicate registry.
-    # Only consult prior certified raw when a sequence can predate the checkpoint.
+def managed_delivery_lookup(repository, first, reducer, store):
+    """Snapshot the prior span's high-water mark. New positions do no historical I/O."""
+    return _delivery_lookup(
+        reducer, reducer.delivery_highwater, store,
+        lambda seq: repository.prior_book_deliveries(record=first, sequence=seq, store=store),
+    )
+
+
+def _delivery_lookup(reducer, highwater, store, prior_segments, sequences=None):
+    # The current span keeps its own hashes. Only unresolved, possibly earlier
+    # deliveries need historical raw, in original order, including rejections.
     def hydrate(fact):
         pos = fact.position
         sequence = pos.provider_sequence_num
         if sequence is None:
             return
-        sequences.append(sequence)
+        if sequences is not None:
+            sequences.append(sequence)
         if highwater is None or sequence > highwater or reducer.previous_delivery(fact) is not None:
             return
         parser = CoinbaseMessageParser(symbol_by_product_id={
             pos.provider_product_id: pos.provider_product_id,
         })
-        for prior in scope.prior_segments(segment, sequence=sequence):
-            for raw in _mapped_frames(scope.store, *prior):
+        for prior in prior_segments(sequence):
+            for raw in _mapped_frames(store, *prior):
                 for event in parser.parse_raw(raw.raw_frame, received_at=raw.received_at.isoformat(),
                                               raw_ref={"raw_record_id": raw.raw_record_id}):
                     if (event.provider_sequence_num == sequence and event.payload.get("updates")
@@ -740,8 +755,11 @@ def _restore_previous(scope, segment, product, previous):
                      and prefix["connection_epoch"] == prior.connection_epoch else None)
         reduce_frames(
             reducer, frames, stored=prior.evidence, skip_through=cut, include_states=False,
-            hydrate=_delivery_lookup(scope, prior, reducer, highwater, []),
+            hydrate=_delivery_lookup(
+                reducer, highwater, scope.store, lambda seq: scope.prior_segments(prior, sequence=seq),
+            ),
         )
+        reducer.release_delivery_hashes()
         cursor = prior.last_receive_ordinal + 1
         cut = None
     if (cursor != segment.first_receive_ordinal or previous["state_hash"] != reducer.current_state_hash
@@ -784,7 +802,9 @@ def _verify_segment(scope, manifest_id, *, include_states, reducer=None):
     highwater = prefix.get("sequence_highwater")
     project = reduce_frames(
         reducer, frames, stored=evidence, include_states=include_states,
-        hydrate=_delivery_lookup(scope, segment, reducer, highwater, sequences),
+        hydrate=_delivery_lookup(
+            reducer, highwater, store, lambda seq: scope.prior_segments(segment, sequence=seq), sequences,
+        ),
         check_delta=_check_deltas(reducer, checkpoints, store),
     )
     reconcile_accepted_rows(segment, project)
@@ -812,6 +832,7 @@ def _verify_segment(scope, manifest_id, *, include_states, reducer=None):
         "min_sequence": min(sequences, default=None), "max_sequence": max(sequences, default=None),
         "sequence_highwater": max(sequences + ([highwater] if highwater is not None else []), default=None),
     }
+    reducer.release_delivery_hashes()
     return segment, project, frames, reducer, receipt
 
 

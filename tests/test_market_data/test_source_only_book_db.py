@@ -328,3 +328,124 @@ def test_managed_runtime_reconnect_after_empty_epoch(storage, managed, tmp_path,
         assert certify_next_book_segment(session, store=f.store, day=day) is None
     with pytest.raises(RuntimeError, match="unproven_empty_epoch"):
         f.repo.require_empty_book_epochs(session_id=result["session_id"], previous_epoch=0, current_epoch=3)
+
+
+def test_delivery_hashes_end_at_span_boundary_without_losing_first_decisions(
+    storage, managed, tmp_path, monkeypatch,
+):
+    from datetime import timedelta
+    import json
+    from data_providers.streams.contracts import ProviderRawMessage
+    from market_data.archive import DurableRawSpoolSegment
+    from market_data.structure import RawStreamRecord
+    from portal.backend.service.market.book_projection import certify_next_book_segment
+
+    f = managed
+    lookups = []
+    original = f.repo.prior_book_deliveries
+
+    def count(**scope):
+        lookups.append(scope["sequence"])
+        yield from original(**scope)
+
+    monkeypatch.setattr(f.repo, "prior_book_deliveries", count)
+
+    def publish(ordinal, seq, *, quantity="12"):
+        # A redelivery changes local receipt position and clock only.
+        frame = json.dumps({
+            "channel": "l2_data", "timestamp": BASE.isoformat(), "sequence_num": seq,
+            "events": [{"type": "update", "product_id": "BTC-USD", "updates": [
+                {"side": "bid", "price_level": "99", "new_quantity": quantity,
+                 "event_time": BASE.isoformat()}
+            ]}],
+        })
+        spool = DurableRawSpoolSegment(
+            root=tmp_path / "spool", definition_id=f.claim.definition_id,
+            session_id=f.claim.session_id, connection_epoch=1, segment_ordinal=ordinal-1,
+        )
+        record = RawStreamRecord.from_provider_message(
+            ProviderRawMessage.build(
+                provider=f.source.provider, venue=f.source.venue, stream_session_id=f.claim.session_id,
+                connection_epoch=1, receive_ordinal=ordinal, received_at=BASE+timedelta(seconds=ordinal),
+                raw_frame=frame,
+            ), definition_id=f.claim.definition_id, spool_segment_id=spool.spool_segment_id,
+            provider_product_id=f.claim.provider_product_id, requested_channel="level2",
+            observed_channel="level2",
+        )
+        spool.append(record)
+        spool.seal()
+        _finish(f, tmp_path, collector._SegmentCheckpoint(
+            spool, SimpleNamespace(quality_events=(), last_sequence_num=int(seq)),
+            terminal=False, terminal_reason=None, closing_session_event_id=None,
+        ))
+        assert not f.states[1].book_reducer._seen_events
+
+    publish(1, "8")  # rejected, still the first delivery
+    _capture(f, tmp_path, [(2, "l2_data", 9, "snapshot", SNAPSHOT[-1])], ordinal=1)
+    publish(3, 10)
+    assert lookups == []
+    publish(4, 8)
+    publish(5, 10)
+    assert lookups == [8, 10]
+    assert f.states[1].book_reducer.lifecycle.value == "valid"
+
+    f.states[1], _, _ = f.runtime._restore_level2_projection(
+        claim=f.claim, connection_epoch=1, object_store=f.store,
+        excluded_spool_segment_ids=set(), recovery_start_receive_ordinal=6,
+    )
+    assert not f.states[1].book_reducer._seen_events
+    assert f.states[1].book_reducer.delivery_highwater == 10
+    assert lookups == [8, 10, 8, 10]
+    publish(6, 10, quantity="18")
+    publish(7, 8, quantity="19")
+    assert lookups == [8, 10, 8, 10, 10, 8]
+    assert f.states[1].book_reducer.lifecycle.value == "invalid"
+    with storage.database.session() as session:
+        assert session.scalar(text("SELECT sum(cardinality(members)) FROM market.book_segments")) == 2
+        quality = session.scalars(text("""
+            SELECT classification FROM market.stream_quality_events WHERE receive_ordinal>=4
+            ORDER BY receive_ordinal
+        """)).all()
+        assert quality == ["duplicate", "duplicate", "divergent_duplicate", "divergent_duplicate"]
+        day = session.scalar(text("SELECT min(storage_day) FROM market.book_segments"))
+        for _ in range(7):
+            assert certify_next_book_segment(session, store=f.store, day=day)
+        assert certify_next_book_segment(session, store=f.store, day=day) is None
+
+
+def test_delivery_lookup_requires_immutable_complete_ranges(storage, managed, tmp_path, monkeypatch):
+    from contextlib import nullcontext
+
+    f = managed
+    record, = _capture(f, tmp_path, [SNAPSHOT])
+    next_record = SimpleNamespace(
+        definition_id=record.definition_id, session_id=record.session_id,
+        provider_product_id=record.provider_product_id,
+        connection_epoch=record.connection_epoch, receive_ordinal=2,
+    )
+
+    def candidates(seq):
+        return list(f.repo.prior_book_deliveries(record=next_record, sequence=seq, store=f.store))
+
+    assert not candidates(7)
+    assert len(candidates(0)) == 1
+    next_record.connection_epoch += 1
+    assert not candidates(0)
+    next_record.connection_epoch -= 1
+    with storage.database.session() as session:
+        # Rollback-only fault injection on the disposable fixture's raw range.
+        monkeypatch.setattr(market_structure, "db", SimpleNamespace(session=lambda: nullcontext(session)))
+        with session.begin_nested() as trial:
+            session.execute(text("""
+                ALTER TABLE market.raw_archive_ranges DISABLE TRIGGER trg_reject_mutation_raw_archive_ranges
+            """))
+            assert len(candidates(7)) == 1
+            session.execute(text("""
+                UPDATE market.raw_archive_ranges SET record_count=2
+            """))
+            session.execute(text("""
+                ALTER TABLE market.raw_archive_ranges ENABLE TRIGGER trg_reject_mutation_raw_archive_ranges
+            """))
+            assert len(candidates(7)) == 1
+            trial.rollback()
+        assert not candidates(7)
