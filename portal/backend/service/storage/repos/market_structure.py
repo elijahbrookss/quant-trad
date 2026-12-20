@@ -1577,6 +1577,44 @@ class PostgresMarketStructureRepository:
         with db.session() as session:
             yield BookCertificationScope(session, day=None, store=store, version=version)
 
+    def prior_book_deliveries(self, *, record, sequence, store):
+        """Only ambiguous redeliveries revisit earlier raw in this exact session and epoch.
+
+        Raw channel bounds are true min/max, including rejected L2 updates. An
+        incomplete set of ranges cannot rule out a delivery. Read it in full.
+        """
+        with db.session() as session:
+            rows = session.execute(text("""
+                SELECT s.manifest_id FROM market.book_segments s
+                JOIN market.book_segment_sessions b USING(session_id)
+                LEFT JOIN market.raw_archive_ranges r ON r.manifest_id=s.manifest_id
+                    AND r.provider_product_id=:product
+                WHERE s.session_id=:sid AND b.definition_id=:definition AND s.connection_epoch=:epoch
+                  AND s.last_receive_ordinal<:first
+                GROUP BY s.manifest_id
+                HAVING NOT EXISTS (
+                    SELECT FROM pg_trigger
+                    WHERE tgrelid='market.raw_archive_ranges'::regclass
+                      AND tgname='trg_reject_mutation_raw_archive_ranges'
+                      AND tgfoid='market.reject_immutable_mutation()'::regprocedure
+                      AND (tgenabled='A' OR tgenabled='O' AND current_setting('session_replication_role')='origin'))
+                    OR coalesce(sum(r.record_count),0)<>s.last_receive_ordinal-s.first_receive_ordinal+1
+                    OR bool_or(r.first_provider_sequence_num IS NULL OR r.last_provider_sequence_num IS NULL
+                        OR r.last_provider_sequence_num<r.first_provider_sequence_num
+                        OR :seq BETWEEN r.first_provider_sequence_num AND r.last_provider_sequence_num)
+                ORDER BY s.first_receive_ordinal
+            """).execution_options(yield_per=4), {
+                "sid": record.session_id, "epoch": record.connection_epoch,
+                "definition": record.definition_id, "product": record.provider_product_id,
+                "first": record.receive_ordinal, "seq": sequence,
+            })
+            scope = BookCertificationScope(session, day=None, version=None, store=store)
+            try:
+                for manifest_id in rows.scalars():
+                    yield scope.load(manifest_id)
+            finally:
+                rows.close()
+
     def iter_book_segments(self, *, session_id, store=None):
         from .book_segments import session_segments
         with db.session() as session:
@@ -2156,6 +2194,11 @@ class PostgresMarketStructureRepository:
                     except (UnicodeDecodeError, json.JSONDecodeError):
                         continue
                     sequence = payload.get("sequence_num") if isinstance(payload, Mapping) else None
+                    if claim.segmented_book:
+                        # Coinbase also accepts numeric strings. Unparsed source
+                        # sequences here would permit false negatives on retries.
+                        from data_providers.streams.coinbase import _coerce_int
+                        sequence = _coerce_int(sequence)
                     if isinstance(sequence, int):
                         sequences.append(sequence)
                     raw_time = payload.get("timestamp") if isinstance(payload, Mapping) else None
@@ -2193,6 +2236,15 @@ class PostgresMarketStructureRepository:
                         "record_count": len(channel_records),
                     },
                 )
+                if claim.segmented_book and not inserted_manifest:
+                    prior = session.execute(text("""
+                        SELECT first_provider_sequence_num,last_provider_sequence_num,record_count
+                        FROM market.raw_archive_ranges
+                        WHERE manifest_id=:id AND provider_product_id=:product AND channel=:channel
+                    """), {"id": manifest_id, "product": claim.provider_product_id, "channel": channel}).one()
+                    if tuple(prior) != (min(sequences, default=None), max(sequences, default=None),
+                                        len(channel_records)):
+                        raise RuntimeError("market_book_retried_raw_range_mismatch")
             inserted_mappings = 0
             for index, record in enumerate(records):
                 inserted_mappings += int(

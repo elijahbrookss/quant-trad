@@ -604,6 +604,7 @@ class Level2BookReconstructor:
         self.current_state_hash: Optional[str] = None
         self.current_interval: Optional[BookValidityIntervalVersion] = None
         self._seen_events: dict[tuple[Any, ...], str] = {}
+        self.delivery_highwater: Optional[int] = None
         self._last_checkpoint_at: Optional[datetime] = None
         self._mutations_since_checkpoint = 0
 
@@ -844,6 +845,10 @@ class Level2BookReconstructor:
             quality=(quality,),
         )
 
+    def release_delivery_hashes(self) -> None:
+        """Only after exact earlier deliveries are recoverable by the next reducer step."""
+        self._seen_events.clear()
+
     def previous_delivery(self, event: L2EventFact) -> Optional[str]:
         """The first provider delivery for this key, including rejected events."""
         return self._seen_events.get(self._event_key(event))
@@ -861,6 +866,9 @@ class Level2BookReconstructor:
             != self.contract.product_definition_version_id
         ):
             raise ValueError("market_l2_reconstructor_invalid: definition mismatch")
+        sequence = event.position.provider_sequence_num
+        if sequence is not None and (self.delivery_highwater is None or sequence > self.delivery_highwater):
+            self.delivery_highwater = sequence
         key = self._event_key(event)
         prior_hash = self._seen_events.get(key)
         if prior_hash is not None:

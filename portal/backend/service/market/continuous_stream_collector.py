@@ -1899,7 +1899,7 @@ class ContinuousStreamRuntime:
                 ordering_assurance=OrderingAssurance.PROVIDER_DELIVERY_GUARANTEED,
             )
         reducer = state.book_reducer
-        from .book_projection import reconcile_accepted_rows, reduce_frames
+        from .book_projection import managed_delivery_lookup, reconcile_accepted_rows, reduce_frames
         existing = None
         if claim.segmented_book:
             existing = self.repository.committed_book_segment(manifest_id=commit.manifest_id)
@@ -1916,6 +1916,8 @@ class ContinuousStreamRuntime:
                 )
             ) if preserve_existing_fact_clocks and not claim.segmented_book else None,
             include_states=not claim.segmented_book,
+            hydrate=(managed_delivery_lookup(self.repository, records[0], reducer, object_store)
+                     if claim.segmented_book else None),
         )
         snapshots, batches = project.snapshots, project.batches
         validity_versions, book_checkpoints = project.validity, project.checkpoints
@@ -1927,6 +1929,7 @@ class ContinuousStreamRuntime:
                     or existing.evidence["contract"] != book_contract(claim)):
                 raise RuntimeError("market_book_segment_retry_scope_changed")
             reconcile_accepted_rows(existing, project)
+            reducer.release_delivery_hashes()
             for saved in book_checkpoints:
                 state.book_checkpoint_id = saved.checkpoint_id
             segment.mark_database_acknowledged(
@@ -2058,6 +2061,7 @@ class ContinuousStreamRuntime:
                     },
                     ingest_options=ingest_options,
                 )
+                reducer.release_delivery_hashes()
             else:
                 ingest = self.repository.ingest_book_facts(claim, **ingest_options)
         except CanonicalBookPrefixBudgetExceeded as exc:
