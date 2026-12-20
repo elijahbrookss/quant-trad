@@ -69,7 +69,10 @@ class ArchiveVerificationBatch:
                 self._assert_unchanged(previous)
             return previous
         if len(self.objects) >= self.limits.max_objects:
-            raise RuntimeError("archive_verification_object_budget_exceeded")
+            raise RuntimeError(
+                f"archive_verification_object_budget_exceeded: objects_at_least={len(self.objects) + 1} "
+                f"limit={self.limits.max_objects} charged_bytes={self.byte_count}"
+            )
         path = self.object_store.local_path(object_key)
         before = path.stat()
         if not stat.S_ISREG(before.st_mode):
@@ -77,7 +80,10 @@ class ArchiveVerificationBatch:
         if expected_bytes is not None and before.st_size != expected_bytes:
             raise RuntimeError(f"archive_verification_size_mismatch: object_key={object_key}")
         if self.byte_count + before.st_size > self.limits.max_bytes:
-            raise RuntimeError("archive_verification_byte_budget_exceeded")
+            raise RuntimeError(
+                f"archive_verification_byte_budget_exceeded: bytes_at_least={self.byte_count + before.st_size} "
+                f"limit={self.limits.max_bytes} charged_objects={len(self.objects)}"
+            )
         # NONBLOCK also prevents a replacement FIFO from hanging between stat
         # and open. The descriptor must still be the same regular file.
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
