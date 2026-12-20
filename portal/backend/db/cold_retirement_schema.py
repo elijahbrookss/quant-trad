@@ -20,7 +20,34 @@ DECLARE
     hot_key text;
     hot_revision integer;
     has_hot_header boolean;
+    position_bytes bytea;
+    position_hex text;
+    receive_position bigint;
+    event_position bigint;
 BEGIN
+    IF left(NEW.fact_version_id,5)='l2p1_' THEN
+        IF NEW.fact_version_id ~ '^l2p1_[A-Za-z0-9_-]{{43}}$' THEN
+            position_bytes := decode(translate(substr(NEW.fact_version_id,6),'-_','+/') || '=', 'base64');
+            position_hex := encode(position_bytes,'hex');
+            receive_position := ('x'||substr(position_hex,41,16))::bit(64)::bigint;
+            event_position := ('x'||substr(position_hex,57,8))::bit(32)::bigint;
+            IF translate(rtrim(encode(position_bytes,'base64'),'='),'+/','-_')=substr(NEW.fact_version_id,6)
+                AND receive_position > 0 AND event_position < 2147483648 AND EXISTS (
+                SELECT FROM market.book_segments s
+                WHERE s.session_id='mss_'||left(position_hex,32)
+                  AND s.connection_epoch=('x'||substr(position_hex,33,8))::bit(32)::bigint
+                  AND receive_position BETWEEN s.first_receive_ordinal AND s.last_receive_ordinal
+                  AND (((receive_position - s.first_receive_ordinal) << 32) | event_position)=ANY(s.members)
+                  AND (EXISTS (SELECT FROM market.book_segment_bodies h
+                         WHERE h.storage_day=s.storage_day AND h.manifest_id=s.manifest_id)
+                       OR EXISTS (SELECT FROM market.cold_fact_retired_days d
+                         WHERE d.storage_day=s.storage_day))
+            ) THEN
+                RETURN NULL;
+            END IF;
+        END IF;
+        RAISE foreign_key_violation USING MESSAGE='canonical_archive_book_position_missing';
+    END IF;
     SELECT storage_day,series_id,observation_key,revision
       INTO hot_day,hot_series,hot_key,hot_revision FROM market.fact_identities WHERE id=NEW.fact_version_id;
     IF FOUND THEN

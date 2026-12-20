@@ -27,6 +27,8 @@ class CertifiedBookSpan:
     source_hash: str
     contract_hash: str
     valuation_hash: str
+    prefix_hash: str
+    verifier_version: str
     trade_series_id: int | None = None
     interruption: BookValidityIntervalVersion | None = None
     interrupted_at: datetime | None = None

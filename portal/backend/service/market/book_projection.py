@@ -127,6 +127,7 @@ class BookProjection:
     interval_by_position: dict[tuple[int, int], str]
     final_position: BookSourcePosition
     evidence: dict[str, Any]
+    prefix_hash: str | None = None
     interruption: BookValidityIntervalVersion | None = None
     interrupted_at: datetime | None = None
     interruption_hash: str | None = None
@@ -751,24 +752,38 @@ def _restore_previous(scope, segment, product, previous):
 
 def certify_next_book_segment(session, *, store, day):
     """Certify one immutable source span. The maintenance caller owns commit."""
-    from market_data.book_certification import unpack_book_contract
     from ..storage.repos.market_structure import BookCertificationScope
 
     scope = BookCertificationScope(session, day=day, store=store, version=VERIFIER_VERSION)
     if scope.pending is None:
         return None
-    segment, raw, mapped = scope.load(scope.pending)
+    segment, _, _, _, receipt = _verify_segment(scope, scope.pending, include_states=False)
+    scope.save(segment, receipt)
+    return segment.manifest_id
+
+
+def prefix_hash(previous, digest):
+    """Bind the ordered source prefix, including controls and zero-event spans."""
+    return hashlib.sha256(((previous or "") + digest).encode("ascii")).hexdigest()
+
+
+def _verify_segment(scope, manifest_id, *, include_states, reducer=None):
+    from market_data.book_certification import unpack_book_contract
+
+    store = scope.store
+    segment, raw, mapped = scope.load(manifest_id)
     previous = scope.previous(segment)
     evidence = segment.evidence
     product, _ = unpack_book_contract(evidence["contract"])
     prefix = previous if previous and previous["connection_epoch"] == segment.connection_epoch else {}
-    reducer = _restore_previous(scope, segment, product, prefix)
+    if reducer is None or not prefix:
+        reducer = _restore_previous(scope, segment, product, prefix)
     frames = _mapped_frames(store, segment, raw, mapped)
     checkpoints = scope.checkpoints(evidence["checkpoint_ids"])
     sequences = []
     highwater = prefix.get("sequence_highwater")
     project = reduce_frames(
-        reducer, frames, stored=evidence, include_states=False,
+        reducer, frames, stored=evidence, include_states=include_states,
         hydrate=_delivery_lookup(scope, segment, reducer, highwater, sequences),
         check_delta=_check_deltas(reducer, checkpoints, store),
     )
@@ -778,8 +793,16 @@ def certify_next_book_segment(session, *, store, day):
     last_seq = previous["max_commit_seq"] if previous else 0
     _check_clock(segment, project, frames, datetime.fromisoformat(evidence["known_at"]), last_seq,
                  datetime.fromisoformat(previous["known_at"]) if previous else None)
+    # Include closure-only segments. Provider effective time need not be in
+    # receive order, so neither session positions nor raw clocks suffice.
+    times = [row.fact.observation_time for row in segment.records]
+    times.extend(v.closing_effective_at for v in project.validity if v.closing_effective_at is not None)
+    project.prefix_hash = prefix_hash(previous["prefix_hash"] if previous else None, segment.digest)
     receipt = {
         "digest": segment.digest, "predecessor_digest": previous["digest"] if previous else None,
+        "prefix_hash": project.prefix_hash,
+        "effective_bounds": [min(times).isoformat(), max(times).isoformat()] if times else [],
+        "last_received_at": frames[-1].received_at.isoformat(),
         "connection_epoch": segment.connection_epoch, "raw_sha256": raw["object_sha256"],
         "checkpoint_ids": evidence["checkpoint_ids"], "known_at": evidence["known_at"],
         "checkpoint_id": (evidence["checkpoint_ids"][-1] if evidence["checkpoint_ids"]
@@ -789,5 +812,66 @@ def certify_next_book_segment(session, *, store, day):
         "min_sequence": min(sequences, default=None), "max_sequence": max(sequences, default=None),
         "sequence_highwater": max(sequences + ([highwater] if highwater is not None else []), default=None),
     }
-    scope.save(segment, receipt)
-    return segment.manifest_id
+    return segment, project, frames, reducer, receipt
+
+
+def _window_manifests(rows, *, start, end, cutoff, commit, marker):
+    """Keep only the ordered slice from first to last possible contributor."""
+    from core.execution_control import execution_checkpoint
+
+    selected = []
+    last_hit = 0
+    latest = previous = chain = None
+    for manifest_id, digest, receipt in rows:
+        execution_checkpoint()
+        if not receipt:
+            # The pending tail could still contain late events or a closure.
+            return None
+        chain = prefix_hash(chain, digest)
+        if (receipt["digest"] != digest or receipt["prefix_hash"] != chain
+                or receipt["predecessor_digest"] != previous):
+            raise RuntimeError("market_book_certificate_chain_changed")
+        if receipt["max_commit_seq"] > commit or datetime.fromisoformat(receipt["known_at"]) > cutoff:
+            break
+        previous = digest
+        latest = (manifest_id, receipt)
+        bounds = receipt["effective_bounds"]
+        hit = (bounds and datetime.fromisoformat(bounds[1]) >= start
+               and datetime.fromisoformat(bounds[0]) < end)
+        if marker and marker["evidence"]["digest"] == digest and marker["known_at"] <= cutoff:
+            hit = hit or start <= datetime.fromisoformat(receipt["last_received_at"]) < end
+        if (hit or selected) and len(selected) <= 256:
+            selected.append(latest)
+        if hit:
+            last_hit = len(selected)
+            if last_hit > 256:
+                raise ValueError("book_calculation_limit: reduce selected range")
+    # A request outside the certified timeline still needs a real source
+    # witness. Absence of qualifying updates is never evidence of quiet.
+    return selected[:last_hit] if last_hit else ([latest] if latest else [])
+
+
+def certified_window(repository, *, definition_id, session_id, store, window):
+    """Use a proven checkpoint for a bounded window, without writing evidence."""
+    marker = repository.book_interruption(session_id=session_id)
+    scope_args = dict(version=VERIFIER_VERSION, store=store)
+    with repository.book_replay_scope(**scope_args) as scope:
+        selected = _window_manifests(scope.ordered_receipts(session_id=session_id), marker=marker, **window)
+    if selected is None:
+        yield from certified_projections(
+            repository, definition_id=definition_id, session_id=session_id, store=store,
+        )
+        return
+
+    reducer = None
+    for manifest_id, expected in selected:
+        # One transaction per span. Never retain a database snapshot while
+        # the caller calculates features or reopens a frozen result.
+        with repository.book_replay_scope(**scope_args) as scope:
+            segment, project, frames, reducer, actual = _verify_segment(
+                scope, manifest_id, include_states=True, reducer=reducer,
+            )
+            if segment.definition_id != definition_id or segment.session_id != session_id or actual != expected:
+                raise RuntimeError("market_book_window_receipt_changed")
+        reconcile_interruption(marker, reducer, segment, frames[-1], project)
+        yield segment, project, frames, reducer, actual["max_commit_seq"], datetime.fromisoformat(actual["known_at"])

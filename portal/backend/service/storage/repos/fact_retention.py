@@ -173,10 +173,20 @@ class PostgresCanonicalFactRetentionRepository:
             by_name = {row["relname"]: int(row["bytes"]) for row in physical}
             if set(by_name) != {fact_partition_name(row["storage_day"]) for row in partitions}:
                 raise RuntimeError("canonical_retention_inventory_changed: progress and physical partitions disagree; retry and inspect cutover if persistent")
-            sizes["hot_payload_bytes"] = sum(by_name.values())
+            from .book_segments import body_relation
+            bodies = {row.relname: int(row.size) for row in query(text("""
+                SELECT c.relname,pg_total_relation_size(c.oid) AS size
+                FROM pg_inherits h JOIN pg_class c ON h.inhrelid=c.oid
+                WHERE h.inhparent=to_regclass('market.book_segment_bodies') LIMIT :bound
+            """), {"bound": policy.max_inventory_partitions+1})}
+            sizes["hot_payload_bytes"] = sum(by_name.values()) + sum(bodies.values())
             sizes["hot_partition_count"] = len(partitions)
             for row in partitions:
-                row["hot_payload_bytes"] = by_name[fact_partition_name(row["storage_day"])]
+                name = body_relation(row["storage_day"]).split(".")[1]
+                row["managed_book"] = name in bodies
+                row["hot_payload_bytes"] = by_name[fact_partition_name(row["storage_day"])] + bodies.pop(name, 0)
+            if bodies:
+                raise RuntimeError("canonical_retention_book_partition_unowned")
             candidates = [row for row in partitions
                           if after_storage_day is None or row["storage_day"] > after_storage_day]
             deferred = len(candidates) > policy.max_candidate_partitions
@@ -185,6 +195,8 @@ class PostgresCanonicalFactRetentionRepository:
                 row["fact_types"] = list(query(
                     text(FACT_STORAGE_FAMILIES_SQL), {"day": row["storage_day"]}
                 ).scalars())
+                if row["managed_book"] and "market.l2_book" not in row["fact_types"]:
+                    row["fact_types"].append("market.l2_book")
                 if len(row["fact_types"]) > 256:
                     raise RuntimeError(f"canonical_retention_family_budget_exceeded: storage_day={row['storage_day']}")
                 row.update(query(RETENTION_PAGE_COUNTS_QUERY, {
@@ -253,7 +265,8 @@ class PostgresCanonicalFactRetentionRepository:
                 if row["archived_rows"] != row["expected_rows"]:
                     raise RuntimeError(f"canonical_retention_progress_invalid: storage_day={day} verified source coverage disagrees")
                 stale = (row["verified_page_count"] != row["page_count"]
-                         or (row["page_count"] == 0 and row["manifest_set_hash"] != _partition_manifest_set_hash(day, 0, [])))
+                         or (row["page_count"] == 0 and not row.get("managed_book")
+                             and row["manifest_set_hash"] != _partition_manifest_set_hash(day, 0, [])))
                 action = "restart_verification" if stale else "reclaim_partition"
             else:
                 raise RuntimeError(f"canonical_retention_progress_invalid: storage_day={day} state={row['state']}")

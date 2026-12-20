@@ -184,6 +184,7 @@ class MarketFactIdentityRecord(Base):
 
     __tablename__ = "fact_identities"
     __table_args__ = (
+        CheckConstraint("left(id,5) <> 'l2p1_'", name="ck_fact_identities_reserved_book_id"),
         UniqueConstraint("id", "storage_day", name="uq_market_fact_identity_day"),
         UniqueConstraint("series_id", "observation_key", "revision",
                          name="uq_market_fact_identity_revision"),
@@ -1907,6 +1908,7 @@ class BookSegmentSessionRecord(Base):
               postgresql_where=text("predecessor IS NULL")),
         CheckConstraint("session_id ~ '^mss_[0-9a-f]{32}$'"),
         CheckConstraint("session_id IS DISTINCT FROM predecessor"),
+        CheckConstraint("legacy_completion_id IS NULL OR predecessor IS NULL"),
         {"schema": MARKET_DATA_SCHEMA},
     )
     session_id = Column(String(36), primary_key=True)
@@ -1914,6 +1916,7 @@ class BookSegmentSessionRecord(Base):
     series_id = Column(BigInteger, ForeignKey("market.series.id"), nullable=False)
     source_id = Column(BigInteger, ForeignKey("market.sources.id"), nullable=False)
     predecessor = Column(String(64))
+    legacy_completion_id = Column(String(128), ForeignKey("market.stream_session_events.id"), unique=True)
     contract = Column(JSONB, nullable=False)
     bound_at = Column(DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()"))
 

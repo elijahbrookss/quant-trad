@@ -292,6 +292,11 @@ class PostgresCanonicalFactReclamationRepository:
             partition = self.archive._lock(session, day, statement_timeout_ms=self.limits.statement_timeout_ms)
             self._check_selected_scope(session, partition, expected_page_count, expected_manifest_set_hash)
             cold_layout = cold_layout_active(session)
+            from .book_segment_retention import has_segments, _attached, retire_bodies
+            managed = has_segments(session, day)
+            if managed and not cold_layout:
+                raise RuntimeError("book_day_requires_cold_authority")
+            segment_oid = _attached(session, day) if managed and partition["state"] != "reclaimed" else None
             if cold_layout and session.scalar(text("""
                 SELECT EXISTS (SELECT FROM market.cold_fact_retired_days
                     WHERE storage_day=:day AND handoff_kind='initial')
@@ -449,6 +454,7 @@ class PostgresCanonicalFactReclamationRepository:
             # Exact generated daily relation only; no CASCADE or row DELETE.
             session.execute(text(f'DROP TABLE market."{name}"'))
             if cold_layout:
+                size += retire_bodies(session, day, segment_oid)
                 header_size = drop_verified_header(session, name=fact_header_partition_name(day),
                                                    oid=header_oid, storage_day=day)
                 session.execute(text("""

@@ -9,7 +9,7 @@ import secrets
 import uuid
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -530,7 +530,7 @@ class BookCertificationScope:
 
     def __init__(self, session, *, day, version, store):
         self.session, self.version, self.store = session, version, store
-        self.pending = session.scalar(text("""
+        self.pending = None if day is None else session.scalar(text("""
             SELECT s.manifest_id FROM market.book_segments s
             WHERE s.storage_day=:day AND NOT EXISTS (
                 SELECT FROM market.book_segment_certificates c
@@ -609,6 +609,20 @@ class BookCertificationScope:
         try:
             for manifest_id in rows.scalars():
                 yield self.load(manifest_id)
+        finally:
+            rows.close()
+
+    def ordered_receipts(self, *, session_id):
+        """Read only compact evidence. Close this cursor before opening any archive."""
+        rows = self.session.execute(text("""
+            SELECT s.manifest_id,s.digest,c.receipt
+            FROM market.book_segments s
+            LEFT JOIN market.book_segment_certificates c ON s.manifest_id=c.manifest_id
+                AND s.digest=c.digest AND c.verifier_version=:v
+            WHERE s.session_id=:sid ORDER BY s.connection_epoch,s.first_receive_ordinal
+        """).execution_options(yield_per=128), {"sid": session_id, "v": self.version})
+        try:
+            yield from rows
         finally:
             rows.close()
 
@@ -1265,6 +1279,52 @@ class PostgresMarketStructureRepository:
             "observed_at": observed_at,
         }
 
+    def handoff_closed_book(self, claim, *, completion_id, spool_root, lease_seconds):
+        """One quiesced, reconciled predecessor. No background or automatic enrollment.
+
+        The caller owns the stopped transport and its entire spool root. A terminal
+        completion is immutable and already pins the old session, epoch, generation,
+        manifest, source position and actual publication high water.
+        """
+        from pathlib import Path
+        from market_data.archive import discover_spool_segments
+        if claim.segmented_book or not Path(spool_root).is_dir():
+            raise ValueError("book_handoff_predecessor_required")
+        with db.session() as session:
+            self._require_fence(session, claim, raw_mapping_access=True)
+            session.execute(text("SELECT pg_advisory_xact_lock(:series)"), {"series": claim.series_id})
+            if discover_spool_segments(spool_root, definition_id=claim.definition_id):
+                raise RuntimeError("book_handoff_pending_spool")
+            valid = session.scalar(text("""
+                SELECT EXISTS (
+                    SELECT FROM market.stream_session_events e
+                    JOIN market.raw_archive_manifests m ON m.id=e.evidence->>'manifest_id'
+                        AND (m.session_id,m.definition_id,m.connection_epoch)=
+                            (e.session_id,e.definition_id,e.connection_epoch)
+                    WHERE e.definition_id=:d AND e.session_id=:sid AND e.owner_id=:owner
+                        AND e.lease_generation=:generation AND e.id=:eid
+                        AND e.event_type='book_segment_canonicalized'
+                        AND e.evidence @> '{"terminal": true}'::jsonb
+                        AND e.evidence ? 'book_ingest_commit_seq'
+                        AND m.record_count=(e.evidence->>'record_count')::bigint
+                        AND NOT EXISTS (
+                            SELECT FROM market.stream_session_events tail WHERE tail.session_id=e.session_id
+                            AND tail.event_ordinal>e.event_ordinal AND tail.event_type='book_segment_canonicalized')
+                        AND NOT EXISTS (
+                            SELECT FROM market.raw_archive_manifests a WHERE a.session_id=e.session_id
+                            AND (a.connection_epoch,a.last_receive_ordinal)>(m.connection_epoch,m.last_receive_ordinal))
+                )
+            """), {"eid": completion_id, "sid": claim.session_id, "d": claim.definition_id,
+                   "owner": claim.owner_id, "generation": claim.lease_generation})
+            if not valid:
+                raise RuntimeError("book_handoff_terminal_mismatch")
+            self._require_fence(session, claim)
+            session.execute(text("UPDATE market.stream_lease_state SET expires_at=now() "
+                                 "WHERE definition_id=:d"), {"d": claim.definition_id})
+            return self.claim_stream(definition_id=claim.definition_id, owner_id=claim.owner_id,
+                                     lease_seconds=lease_seconds, bounded=True, segment_source_only=True,
+                                     _handoff=(session, completion_id))
+
     def claim_stream(
         self,
         *,
@@ -1275,6 +1335,7 @@ class PostgresMarketStructureRepository:
         resume_session_id: Optional[str] = None,
         segment_source_only: bool = False,
         predecessor: str | None = None,
+        _handoff=None,
     ) -> StreamClaim:
         owner = str(owner_id or "").strip()
         ttl = float(lease_seconds)
@@ -1284,7 +1345,7 @@ class PostgresMarketStructureRepository:
         token_hash = _token_hash(token)
         requested_session_id = str(resume_session_id or "").strip() or None
         session_id = requested_session_id or f"mss_{uuid.uuid4().hex}"
-        with db.session() as session:
+        with (nullcontext(_handoff[0]) if _handoff else db.session()) as session:
             definition = session.execute(
                 text(
                     """
@@ -1418,11 +1479,12 @@ class PostgresMarketStructureRepository:
             if segmented:
                 from market_data.book_certification import book_contract
                 from .book_segments import bind_session
-                bind_session(session, claim=claim, contract=book_contract(claim), predecessor=predecessor)
+                bind_session(session, claim=claim, contract=book_contract(claim), predecessor=predecessor,
+                             legacy_completion_id=_handoff[1] if _handoff else None)
             return claim
 
     def require_empty_book_epochs(self, **scope):
-        with db.session() as session:
+        with (nullcontext(_handoff[0]) if _handoff else db.session()) as session:
             require_empty_book_epochs(session, **scope)
 
     def book_interruption(self, *, session_id):
@@ -1509,6 +1571,11 @@ class PostgresMarketStructureRepository:
         from .book_segments import is_segment_session
         with db.session() as session:
             return is_segment_session(session, session_id=session_id)
+
+    @contextmanager
+    def book_replay_scope(self, *, version, store):
+        with db.session() as session:
+            yield BookCertificationScope(session, day=None, store=store, version=version)
 
     def iter_book_segments(self, *, session_id, store=None):
         from .book_segments import session_segments
