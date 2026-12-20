@@ -198,8 +198,20 @@ def calculate_book_window(
             "prefix_hash": _checked_identity(span.prefix_hash),
         }
         bounds = [state.effective_at for state in span.states]
-        for closure in span.closures:
-            if (closure.series_id != series_id or closure.known_at > span.known_at
+        close_watermark = span.known_at
+        visible_closures = span.closures
+        interruption = getattr(span, "interrupted_at", None)
+        if interruption is not None and interruption <= cutoff and input_start <= span.last_received_at < input_end:
+            if interruption < span.known_at:
+                raise ValueError("book_calculation_invalid: interruption predates source")
+            source["interruption_hash"] = _checked_identity(span.interruption_hash)
+            source["interrupted_at"] = iso(interruption)
+            bounds.append(span.last_received_at)
+            close_watermark = interruption
+            if span.interruption is not None:
+                visible_closures += (span.interruption,)
+        for closure in visible_closures:
+            if (closure.series_id != series_id or closure.known_at > close_watermark
                     or closure.closing_effective_at is None
                     or closure.status is BookValidityStatus.OPEN_VALID):
                 raise ValueError("book_calculation_invalid: closure mismatch")

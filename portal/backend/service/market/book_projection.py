@@ -128,6 +128,9 @@ class BookProjection:
     final_position: BookSourcePosition
     evidence: dict[str, Any]
     prefix_hash: str | None = None
+    interruption: BookValidityIntervalVersion | None = None
+    interrupted_at: datetime | None = None
+    interruption_hash: str | None = None
 
 
 def _raw_digest(records):
@@ -547,6 +550,7 @@ def certified_projections(repository, *, definition_id, session_id, store, stop_
     from market_data.book_certification import unpack_book_contract
 
     scope = dict(definition_id=definition_id, session_id=session_id)
+    marker = repository.book_interruption(session_id=session_id)
     frames = _read_frames(repository.list_session_manifests(**scope), store)
     checkpoints = {row["id"]: row for row in repository.list_book_checkpoints(**scope)}
     frozen = previous = None
@@ -593,10 +597,58 @@ def certified_projections(repository, *, definition_id, session_id, store, stop_
         _check_clock(segment, project, records, at, last_seq, known_at)
         last_seq = max(last_seq, segment.max_commit_seq)
         known_at = at
+        if marker and marker["evidence"]["digest"] == segment.digest:
+            reconcile_interruption(marker, reducer, segment, records[-1], project)
         previous = segment
         yield segment, project, records, reducer, last_seq, known_at
-    if not stop_before and (previous is None or checkpoints or next(frames, None) is not None):
+    if not stop_before and (previous is None or checkpoints or next(frames, None) is not None
+                            or marker and marker["evidence"]["digest"] != previous.digest):
         raise RuntimeError("market_book_replay_invalid: unaccounted raw or checkpoint scope")
+
+
+def interrupted_book_boundary(reducer, segment, last, at):
+    """A restart is a later decision about continuity, never a new provider event."""
+    if segment is None:
+        return {"connection_epoch": 0, "digest": None, "known_at": at.isoformat()}, None
+    if (segment.evidence["terminal"] or last.receive_ordinal != segment.last_receive_ordinal
+            or datetime.fromisoformat(segment.evidence["known_at"]) > at):
+        raise RuntimeError("market_book_interruption_position_invalid")
+    product = reducer.contract.provider_product_id
+    parser = CoinbaseMessageParser(symbol_by_product_id={product: product})
+    events = parser.parse_raw(last.raw_frame, received_at=last.received_at.isoformat(),
+                              raw_ref={"raw_record_id": last.raw_record_id})
+    ordinal = max((int(e.payload.get("event_ordinal") or 0) for e in events
+                   if e.event_kind in {"market_l2_snapshot", "market_l2_update"}), default=-1) + 1
+    position = BookSourcePosition(
+        definition_id=segment.definition_id, session_id=segment.session_id,
+        connection_epoch=segment.connection_epoch, provider_product_id=product,
+        provider_sequence_num=segment.evidence["last_sequence_num"],
+        receive_ordinal=last.receive_ordinal, event_ordinal=ordinal,
+    )
+    result = reducer.invalidate_transport(
+        position=position, effective_at=last.received_at, known_at=at,
+        raw_record_id=last.raw_record_id, classification="collector_restart_gap",
+        reason="worker restart ended continuity after the last committed raw record",
+        evidence={"manifest_id": segment.manifest_id, "digest": segment.digest},
+    )
+    evidence = {
+        "digest": segment.digest, "position": position.material(),
+        "connection_epoch": segment.connection_epoch, "known_at": at.isoformat(),
+        "validity_ids": [v.version_id for v in result.validity_versions],
+        "quality_hash": result.quality[0].evidence_hash,
+    }
+    return evidence, result
+
+
+def reconcile_interruption(marker, reducer, segment, last, project):
+    if not marker or marker["evidence"]["digest"] != segment.digest:
+        return
+    evidence, result = interrupted_book_boundary(reducer, segment, last, marker["known_at"].astimezone(UTC))
+    if evidence != marker["evidence"]:
+        raise RuntimeError("market_book_interruption_replay_mismatch")
+    project.interrupted_at = marker["known_at"]
+    project.interruption_hash = marker["evidence_hash"]
+    project.interruption = next(iter(result.validity_versions), None)
 
 
 def _check_clock(segment, project, records, at, last_seq, known_at):
@@ -743,6 +795,7 @@ def _verify_segment(scope, manifest_id, *, include_states, reducer=None):
         "digest": segment.digest, "predecessor_digest": previous["digest"] if previous else None,
         "prefix_hash": project.prefix_hash,
         "effective_bounds": [min(times).isoformat(), max(times).isoformat()] if times else [],
+        "last_received_at": frames[-1].received_at.isoformat(),
         "connection_epoch": segment.connection_epoch, "raw_sha256": raw["object_sha256"],
         "checkpoint_ids": evidence["checkpoint_ids"], "known_at": evidence["known_at"],
         "checkpoint_id": (evidence["checkpoint_ids"][-1] if evidence["checkpoint_ids"]
@@ -755,7 +808,7 @@ def _verify_segment(scope, manifest_id, *, include_states, reducer=None):
     return segment, project, frames, reducer, receipt
 
 
-def _window_manifests(rows, *, start, end, cutoff, commit):
+def _window_manifests(rows, *, start, end, cutoff, commit, marker):
     """Keep only the ordered slice from first to last possible contributor."""
     from core.execution_control import execution_checkpoint
 
@@ -778,6 +831,8 @@ def _window_manifests(rows, *, start, end, cutoff, commit):
         bounds = receipt["effective_bounds"]
         hit = (bounds and datetime.fromisoformat(bounds[1]) >= start
                and datetime.fromisoformat(bounds[0]) < end)
+        if marker and marker["evidence"]["digest"] == digest and marker["known_at"] <= cutoff:
+            hit = hit or start <= datetime.fromisoformat(receipt["last_received_at"]) < end
         if (hit or selected) and len(selected) <= 256:
             selected.append(latest)
         if hit:
@@ -791,9 +846,10 @@ def _window_manifests(rows, *, start, end, cutoff, commit):
 
 def certified_window(repository, *, definition_id, session_id, store, window):
     """Use a proven checkpoint for a bounded window, without writing evidence."""
+    marker = repository.book_interruption(session_id=session_id)
     scope_args = dict(version=VERIFIER_VERSION, store=store)
     with repository.book_replay_scope(**scope_args) as scope:
-        selected = _window_manifests(scope.ordered_receipts(session_id=session_id), **window)
+        selected = _window_manifests(scope.ordered_receipts(session_id=session_id), marker=marker, **window)
     if selected is None:
         yield from certified_projections(
             repository, definition_id=definition_id, session_id=session_id, store=store,
@@ -810,4 +866,5 @@ def certified_window(repository, *, definition_id, session_id, store, window):
             )
             if segment.definition_id != definition_id or segment.session_id != session_id or actual != expected:
                 raise RuntimeError("market_book_window_receipt_changed")
+        reconcile_interruption(marker, reducer, segment, frames[-1], project)
         yield segment, project, frames, reducer, actual["max_commit_seq"], datetime.fromisoformat(actual["known_at"])
