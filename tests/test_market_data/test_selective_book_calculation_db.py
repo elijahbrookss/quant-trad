@@ -53,3 +53,38 @@ def test_research_on_managed_session_reuses_original_cut(storage, managed, tmp_p
     assert data["samples"][0]["depth"][0]["values"]["bid_quantity"] == "1"
     with storage.database.session() as session:
         assert session.scalar(text("SELECT count(*) FROM market.fact_identities")) == 0
+
+
+def test_late_window_hydrates_verified_checkpoint_and_honors_interruption(storage, managed, tmp_path, monkeypatch):
+    from portal.backend.service.market import book_projection
+
+    f = managed
+    _capture(f, tmp_path, [SNAPSHOT, (2, "l2_data", 1, "update", [("bid", "99.9", "6")])])
+    _capture(f, tmp_path, [(3, "l2_data", 2, "update", [("bid", "99.9", "8")])], ordinal=1)
+    with storage.database.session() as session:
+        ceiling = session.scalar(text("SELECT fact_high_water_commit_seq FROM market.book_operational_rollups"))
+        day = session.scalar(text("SELECT min(storage_day) FROM market.book_segments"))
+    req = _request(f, tmp_path, cutoff=datetime.now(UTC), commit=ceiling, seconds=4)
+    req["start"] += timedelta(seconds=3)
+    uncached = prepare_book_calculation(**req)
+    f.repo.release(f.claim)
+    f.runtime._close_interrupted_book(
+        definition_id=f.claim.definition_id, owner_id="resume", spool_root=tmp_path / "spool", object_store=f.store,
+    )
+    for _ in range(2):
+        with storage.database.session() as session:
+            assert book_projection.certify_next_book_segment(session, store=f.store, day=day)
+    def unexpected_full_scan(*args, **kwargs):
+        pytest.fail("certified window replayed entire raw session")
+    monkeypatch.setattr(book_projection, "certified_projections", unexpected_full_scan)
+    replay = prepare_book_calculation(**req)
+    assert replay["binding"]["calculation_hash"] == uncached["binding"]["calculation_hash"]
+    output = replay["binding"]["calculation"]
+    assert len(output["certified_sources"]) == 1
+    assert output["certified_sources"][0]["first"] == 3
+    assert output["samples"][0]["depth"][1]["values"]["bid_quantity"] == "9"
+    req["cutoff"] = datetime.now(UTC)
+    changed = prepare_book_calculation(**req)["binding"]["calculation"]
+    assert changed["certified_sources"][0]["interruption_hash"]
+    assert not changed["samples"]
+    assert changed["quality"]["excluded_seconds"][0]["status"] == "validity_boundary"

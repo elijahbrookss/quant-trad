@@ -9,7 +9,7 @@ import secrets
 import uuid
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -530,7 +530,7 @@ class BookCertificationScope:
 
     def __init__(self, session, *, day, version, store):
         self.session, self.version, self.store = session, version, store
-        self.pending = session.scalar(text("""
+        self.pending = None if day is None else session.scalar(text("""
             SELECT s.manifest_id FROM market.book_segments s
             WHERE s.storage_day=:day AND NOT EXISTS (
                 SELECT FROM market.book_segment_certificates c
@@ -609,6 +609,20 @@ class BookCertificationScope:
         try:
             for manifest_id in rows.scalars():
                 yield self.load(manifest_id)
+        finally:
+            rows.close()
+
+    def ordered_receipts(self, *, session_id):
+        """Read only compact evidence. Close this cursor before opening any archive."""
+        rows = self.session.execute(text("""
+            SELECT s.manifest_id,s.digest,c.receipt
+            FROM market.book_segments s
+            LEFT JOIN market.book_segment_certificates c ON s.manifest_id=c.manifest_id
+                AND s.digest=c.digest AND c.verifier_version=:v
+            WHERE s.session_id=:sid ORDER BY s.connection_epoch,s.first_receive_ordinal
+        """).execution_options(yield_per=128), {"sid": session_id, "v": self.version})
+        try:
+            yield from rows
         finally:
             rows.close()
 
@@ -1557,6 +1571,11 @@ class PostgresMarketStructureRepository:
         from .book_segments import is_segment_session
         with db.session() as session:
             return is_segment_session(session, session_id=session_id)
+
+    @contextmanager
+    def book_replay_scope(self, *, version, store):
+        with db.session() as session:
+            yield BookCertificationScope(session, day=None, store=store, version=version)
 
     def iter_book_segments(self, *, session_id, store=None):
         from .book_segments import session_segments
