@@ -192,3 +192,13 @@ When FULL execution falls back to pessimistic same-bar resolution, runtime must 
 - `missing_1m_data`
 - `incomplete_1m_sequence`
 - `ambiguous_1m_candle`
+
+## Certified order books
+
+Execution tapes remain separate from strategy inputs. Existing tape versions
+require their original parity checks. For a prospective managed session,
+certification must establish exact source reconstruction and knowledge of
+validity closures independently of optional feature production. A tape that
+claims a delivered output must additionally establish that output's parity.
+A replay spanning formats must satisfy each source interval's own contract.
+No unavailable interval can supply a stale execution state.

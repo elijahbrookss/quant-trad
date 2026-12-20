@@ -640,3 +640,9 @@ loss of the deployment flock cannot erase this durable refusal. Read-only
 release status reports the hold without printing private receipt contents.
 This reuses the migration branch's existing refusal; it does not introduce a
 new state file, parse a receipt into authority, or enable the new storage layout.
+
+## Prospective managed L2 sessions
+
+[ADR 0086](../decisions/0086-manage-l2-by-session-position.md) defines the
+new session boundary. Existing enrollments, spool replay and historical
+outputs retain the prior contract. Production activation is pending.

@@ -2349,3 +2349,9 @@ complete partition catalogues (peak18474objects), not the entire unsized backlog
 Fresh whole-partition integrity/dependency/pin/placement verification is still
 required for every reclamation. The saved hot-history policy, reserve floors,
 resource cancellation, scheduling and concurrency protections remain unchanged.
+
+## Prospective managed L2 sessions
+
+[ADR 0086](../decisions/0086-manage-l2-by-session-position.md) defines the
+new session boundary. Existing enrollments, spool replay and historical
+outputs retain the prior contract. Production activation is pending.

@@ -1535,3 +1535,9 @@ while publication is blocked, then requires complete archive/canonical
 acknowledgement and preserved known-at timing. This does not choose a production
 queue size or admit a move duration. Changing a definition's runtime policy
 changes its generation and requires coordinated lifecycle handling.
+
+## Prospective managed L2 sessions
+
+[ADR 0086](../decisions/0086-manage-l2-by-session-position.md) defines the
+new session boundary. Existing enrollments, spool replay and historical
+outputs retain the prior contract. Production activation is pending.
