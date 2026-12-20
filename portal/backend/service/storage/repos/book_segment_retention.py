@@ -25,14 +25,15 @@ def publish_next(archive, session, day):
                           {"day": day, "id": manifest_id}).mappings().one()
     if row["retired"] or row["body"] is None:
         raise RuntimeError("book_publication_hot_authority_missing")
-    segment = _read(row)
-    key = object_key(segment.digest)
+    # Certification already decoded this immutable body. Recheck its byte identity
+    # through the object store and independently decode only the destination.
+    key = object_key(row["digest"])
     archive.temporary_directory.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=archive.temporary_directory) as folder:
         path = Path(folder) / "accepted.parquet"
         path.write_bytes(bytes(row["body"]))
         archive.object_store.put_verified(object_key=key, source_path=path,
-            expected_sha256=segment.digest, check_budget=archive.check_budget)
+            expected_sha256=row["digest"], check_budget=archive.check_budget)
     # Read-back uses the same exact parser and directory checks as historical access.
     _read({**row, "retired": True}, archive.object_store)
     return True

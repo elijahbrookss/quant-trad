@@ -25,13 +25,17 @@ from .fact_archival import (
 from .fact_reclamation import unproven_reclamation_fact_types
 
 
-def archive_admission_blockers(*, policy, filesystem, publication=True):
+def archive_admission_blockers(*, policy, filesystem, publication=True, book_publication=False):
     if filesystem["status"] != "available":
         return ["archive_mount_unavailable"]
     blockers = ["archive_mount_read_only"] if filesystem["read_only"] else []
     if not publication:
         return blockers
-    reserve = 4 * policy.max_page_logical_bytes
+    largest = policy.max_page_logical_bytes
+    if book_publication:
+        from market_data.book_segments import MAX_BYTES
+        largest = max(largest, MAX_BYTES)
+    reserve = 4 * largest
     if filesystem["available_bytes"] < policy.archive_min_free_bytes:
         blockers.append("archive_free_reserve_reached")
     elif filesystem["available_bytes"] < policy.archive_min_free_bytes + reserve:
@@ -299,8 +303,12 @@ class PostgresCanonicalFactRetentionRepository:
             # reclamation of an already verified copy. Every action still
             # requires an available writable archive mount before execution.
             publishing_book = (action == "verify_partition" and row.get("spans", 0) > row.get("certified", 0))
-            blockers.extend(item for item in archive_blockers if publishing_book or action in {"seal_partition", "stage_page"}
-                            or item in {"archive_mount_unavailable", "archive_mount_read_only"})
+            if publishing_book:
+                blockers.extend(archive_admission_blockers(
+                    policy=policy, filesystem=filesystem, book_publication=True))
+            else:
+                blockers.extend(item for item in archive_blockers if action in {"seal_partition", "stage_page"}
+                                or item in {"archive_mount_unavailable", "archive_mount_read_only"})
             actions.append({
                 "action": action, "storage_day": day.isoformat(), "state": row["state"],
                 "fact_types": row["fact_types"], "unproven_fact_types": unsupported,

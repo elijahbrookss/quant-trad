@@ -260,3 +260,23 @@ def test_pending_book_files_require_publication_headroom_and_current_receipts():
     current = dict(stale, certified=2)
     action = _plan([current], filesystem=_filesystem(available_bytes=0))["actions"][0]
     assert action["action"] == "reclaim_partition" and action["eligible"]
+
+
+def test_worker_rechecks_book_file_headroom_before_publishing_during_verification():
+    from types import SimpleNamespace
+    from market_data.book_segments import MAX_BYTES
+    from portal.backend.service.market.canonical_retention import CanonicalFactRetentionExecutor
+    policy = CanonicalFactRetentionPolicy(max_page_logical_bytes=4*1024**2)
+    fs = _filesystem(available_bytes=policy.archive_min_free_bytes + 4*MAX_BYTES - 1)
+    row = _row(state="sealed", expected_rows=0, managed_book=True, spans=2, certified=1, span_bytes=1000)
+    action = _plan([row], policy=policy, filesystem=fs)["actions"][0]
+    assert "archive_publication_headroom_insufficient" in action["blockers"]
+    repo = SimpleNamespace(_filesystem=lambda _: fs)
+    worker = CanonicalFactRetentionExecutor(repository=repo)
+    def guard(publish):
+        worker._require_archive(policy=policy, storage_root=None, action="verify_partition", book_publication=publish)
+    guard(False)
+    with pytest.raises(RuntimeError, match="headroom_insufficient"):
+        guard(True)
+    fs["available_bytes"] += 1
+    guard(True)

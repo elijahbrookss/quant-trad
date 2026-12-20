@@ -171,10 +171,11 @@ class CanonicalFactRetentionExecutor:
                 day, state.attempt_count,
             )
 
-    def _require_archive(self, *, policy, storage_root, action):
+    def _require_archive(self, *, policy, storage_root, action, book_publication=False):
         filesystem = self.repository._filesystem(storage_root)
         blockers = archive_admission_blockers(policy=policy, filesystem=filesystem,
-                                              publication=action in {"seal_partition", "stage_page"})
+                                              publication=book_publication or action in {"seal_partition", "stage_page"},
+                                              book_publication=book_publication)
         if blockers:
             raise RuntimeError(f"canonical_retention_archive_admission_failed: action={action} blockers={blockers}")
 
@@ -196,7 +197,8 @@ class CanonicalFactRetentionExecutor:
         if (self._retained_checkpoint_evidence is not None
                 and self._retained_checkpoint_scope != scope):
             self._dispose_retained_checkpoint_evidence(reason="action_or_scope_changed")
-        self._require_archive(policy=policy, storage_root=storage_root, action=action)
+        publishing = (action == "verify_partition" and item.get("book_segments", 0) > item.get("book_verified", 0))
+        self._require_archive(policy=policy, storage_root=storage_root, action=action, book_publication=publishing)
 
         def guard(session, partition):
             check_budget()
@@ -205,7 +207,8 @@ class CanonicalFactRetentionExecutor:
                 current_policy = require_saved_history_policy(session,
                     witness=storage_policy_witness, policy=policy, storage_root=storage_root)
             require_hot_window_elapsed(session, partition, policy=current_policy)
-            self._require_archive(policy=current_policy, storage_root=storage_root, action=action)
+            self._require_archive(policy=current_policy, storage_root=storage_root, action=action,
+                                  book_publication=publishing)
 
         # Reuse only the current run's staging repository. Its one-page buffer
         # avoids repeating hot hydration for each committed prefix interval.
