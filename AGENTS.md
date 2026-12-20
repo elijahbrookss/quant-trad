@@ -25,7 +25,7 @@ contract disagree about product behavior, the platform contract wins.
 - Derived artifacts must respect known-at timing
 - Playback is a debugger, not a demo
 - Fail loud; never swallow errors
-- Prefer simple designs early; refactor when patterns are proven
+- Eliminate unnecessary work first. Justify complexity you add or keep.
 - Abstractions belong in core components, not everywhere
 - Prefer interfaces at real boundaries
 - Duplicate logic is a refactor signal
@@ -179,9 +179,15 @@ A system that hides errors cannot be trusted or improved.
 ## Engineering Discipline
 
 ### Prefer Simplicity Early
-- Solve the current problem clearly
-- Avoid speculative abstractions
-- Refactor when duplication or pressure appears
+
+Apply the [architectural simplicity rule](docs/contracts/platform/03_engineering_contract.md#architectural-simplicity)
+when designing, implementing, refactoring and reviewing changes.
+Start with the behavior QT must preserve. Ask what work can disappear,
+what the owner already knows and what would make that knowledge stale.
+
+Review the whole path a change affects. Explain which requirement justifies
+each extra mechanism and look for old ones the change makes redundant.
+Remove them when safe. Flag any remaining dependency that prevents removal.
 
 ### Abstractions Belong in Core
 Use interfaces and abstractions when:
