@@ -1031,16 +1031,13 @@ def _depth_values(
     }
 
 
-def derive_book_features(
+def select_book_states(
     states: Iterable[BookStateView],
     *,
     contract: MarketStateValuationContract,
-    bbo_series_id: int,
-    depth_series_id: int,
     computed_at: datetime,
-) -> tuple[tuple[BboFeatureFact, ...], tuple[DepthFeatureFact, ...]]:
-    """Downsample valid post-event states to one deterministic row per UTC second."""
-
+) -> dict[datetime, BookStateView]:
+    """Select one visible post-update state in each completed UTC second."""
     computed = _utc(computed_at, field_name="computed_at")
     selected: dict[datetime, BookStateView] = {}
     for state in states:
@@ -1062,22 +1059,86 @@ def derive_book_features(
         ):
             selected[start] = state
 
+    return selected
+
+
+def _quote_values(
+    start: datetime, state: BookStateView, contract: MarketStateValuationContract
+) -> dict[str, Any]:
+    bid_price, bid_quantity = state.bids[-1]
+    ask_price, ask_quantity = state.asks[0]
+    mid = (bid_price + ask_price) / Decimal(2)
+    spread = ask_price - bid_price
+    fingerprint = _stable_hash(
+        {
+            "schema_version": "market.book_feature_input.v1",
+            "bucket_start": _canonical_time(start),
+            "state_hash": state.state_hash,
+            "source_position": state.source_position.material(),
+            "contract_hash": contract.material_hash,
+        }
+    )
+    return {
+        "bid_price": bid_price,
+        "bid_quantity": bid_quantity,
+        "bid_base_quantity": bid_quantity * contract.base_multiplier,
+        "ask_price": ask_price,
+        "ask_quantity": ask_quantity,
+        "ask_base_quantity": ask_quantity * contract.base_multiplier,
+        "mid_price": mid,
+        "spread": spread,
+        "spread_bps": TEN_THOUSAND * spread / mid,
+        "input_fingerprint": fingerprint,
+    }
+
+
+def calculated_book_values(
+    start: datetime,
+    state: BookStateView,
+    *,
+    contract: MarketStateValuationContract,
+    bands_bps: tuple[int, ...],
+) -> dict[str, Any]:
+    """Research projection only. Never register an arbitrary band as v1 depth."""
+    quote = _quote_values(start, state, contract)
+    depth = []
+    for band in bands_bps:
+        fraction = Decimal(band) / TEN_THOUSAND
+        # The producer certifies the recorded ladder. Do not extrapolate
+        # beyond the visible range or replace unobserved depth with zero.
+        complete = (
+            state.bids[0][0] <= quote["mid_price"] * (1 - fraction)
+            and state.asks[-1][0] >= quote["mid_price"] * (1 + fraction)
+        )
+        depth.append({
+            "band_bps": band,
+            "status": "observed" if complete else "insufficient_ladder",
+            "values": _depth_values(state, contract=contract, band_bps=band) if complete else None,
+        })
+    return {
+        "bucket_start": start, "bucket_end": start + timedelta(seconds=1),
+        "source_position": state.source_position.material(),
+        "source_state_hash": state.state_hash,
+        "source_effective_at": state.effective_at, "source_known_at": state.known_at,
+        "validity_interval_id": state.validity_interval_id,
+        "quote": quote, "depth": depth,
+    }
+
+
+def derive_book_features(
+    states: Iterable[BookStateView],
+    *,
+    contract: MarketStateValuationContract,
+    bbo_series_id: int,
+    depth_series_id: int,
+    computed_at: datetime,
+) -> tuple[tuple[BboFeatureFact, ...], tuple[DepthFeatureFact, ...]]:
+    """Downsample valid post-event states to one deterministic row per UTC second."""
+
+    selected = select_book_states(states, contract=contract, computed_at=computed_at)
     bbo_rows: list[BboFeatureFact] = []
     depth_rows: list[DepthFeatureFact] = []
     for start, state in sorted(selected.items()):
-        bid_price, bid_quantity = state.bids[-1]
-        ask_price, ask_quantity = state.asks[0]
-        mid = (bid_price + ask_price) / Decimal(2)
-        spread = ask_price - bid_price
-        fingerprint = _stable_hash(
-            {
-                "schema_version": "market.book_feature_input.v1",
-                "bucket_start": _canonical_time(start),
-                "state_hash": state.state_hash,
-                "source_position": state.source_position.material(),
-                "contract_hash": contract.material_hash,
-            }
-        )
         known = max(state.known_at, start + timedelta(seconds=1))
         bbo = BboFeatureFact(
             series_id=int(bbo_series_id),
@@ -1091,18 +1152,10 @@ def derive_book_features(
             product_definition_version_id=state.product_definition_version_id,
             provider_size_unit=state.provider_size_unit,
             source_state_hash=state.state_hash,
-            bid_price=bid_price,
-            bid_quantity=bid_quantity,
-            bid_base_quantity=bid_quantity * contract.base_multiplier,
-            ask_price=ask_price,
-            ask_quantity=ask_quantity,
-            ask_base_quantity=ask_quantity * contract.base_multiplier,
-            mid_price=mid,
-            spread=spread,
-            spread_bps=TEN_THOUSAND * spread / mid,
-            input_fingerprint=fingerprint,
+            **_quote_values(start, state, contract),
         )
         bbo_rows.append(bbo)
+        fingerprint = bbo.input_fingerprint
         for band in APPROVED_DEPTH_BANDS_BPS:
             values = _depth_values(state, contract=contract, band_bps=band)
             depth_fingerprint = _stable_hash(
@@ -1665,6 +1718,8 @@ __all__ = [
     "ResponseFeatureFact",
     "TradeFlowFeatureFact",
     "derive_basis_features",
+    "select_book_states",
+    "calculated_book_values",
     "derive_book_features",
     "derive_derivative_state_features",
     "derivative_state_input_fingerprint",
