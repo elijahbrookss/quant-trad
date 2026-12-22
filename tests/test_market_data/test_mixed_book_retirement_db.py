@@ -29,7 +29,7 @@ def _check_reference(storage, identity):
         session.execute(text("INSERT INTO probe VALUES(:id)"), {"id": identity})
 
 
-def _prepare_day(storage, managed, tmp_path, monkeypatch, ordinary):
+def _prepare_day(storage, managed, tmp_path, monkeypatch, ordinary, *, split=False):
     f = managed
     monkeypatch.setenv("MARKET_STRUCTURE_STORAGE_ROOT", str(tmp_path))
     day = storage.today - timedelta(days=16)
@@ -40,8 +40,12 @@ def _prepare_day(storage, managed, tmp_path, monkeypatch, ordinary):
     monkeypatch.setattr(market_data, "canonical_fact_storage_repository", reader)
     if ordinary:
         _ingest(storage)
-    _capture(f, tmp_path, [SNAPSHOT, UPDATE])
-    _capture(f, tmp_path, [(3, "heartbeats", 2, None, [])], ordinal=1, terminal=True)
+    if split:
+        _capture(f, tmp_path, [SNAPSHOT])
+        _capture(f, tmp_path, [UPDATE], ordinal=1)
+    else:
+        _capture(f, tmp_path, [SNAPSHOT, UPDATE])
+    _capture(f, tmp_path, [(3, "heartbeats", 2, None, [])], ordinal=2 if split else 1, terminal=True)
     scope = dict(definition_id=f.claim.definition_id, session_id=f.claim.session_id, storage_root=tmp_path)
     original = f.service.replay_book_session(**scope)
     with storage.database.session() as session:
@@ -157,7 +161,7 @@ def test_publication_continues_only_the_committed_predecessor(
     from portal.backend.service.market import book_projection
     from portal.backend.service.storage.repos import book_segment_retention
 
-    day, *_ = _prepare_day(storage, managed, tmp_path, monkeypatch, False)
+    day, *_ = _prepare_day(storage, managed, tmp_path, monkeypatch, False, split=True)
     archive = PostgresCanonicalFactArchiveRepository(
         database=storage.database, object_store=managed.store, temporary_directory=tmp_path / "staging")
     restored = []
@@ -177,7 +181,7 @@ def test_publication_continues_only_the_committed_predecessor(
     monkeypatch.setattr(book_projection, "_restore_previous", track)
     monkeypatch.setattr(book_segment_retention, "publish_next", step)
     assert _archive_day(archive, day)["status"] == "partition_verified"
-    assert restored == ([1, 3] if change_receipt else [1])
+    assert restored == ([1, 2, 3] if change_receipt else [1, 2])
 
 
 def test_publication_changed_destination_rolls_back_and_resumes(storage, managed, tmp_path, monkeypatch):
@@ -207,4 +211,26 @@ def test_publication_changed_destination_rolls_back_and_resumes(storage, managed
     # Quarantine the corrupt test copy. The next visit must rebuild the prefix
     # from its checkpoint and republish only the uncommitted terminal span.
     targets[-1].rename(targets[-1].with_suffix(".bad"))
+    assert archive.verify_partition(day)["status"] == "partition_verified"
+
+
+def test_checkpoint_at_segment_end_requires_persisted_opening(storage, managed, tmp_path, monkeypatch):
+    from portal.backend.service.storage.repos.market_structure import BookCertificationScope
+
+    day, reader, keys, before, *_ = _prepare_day(storage, managed, tmp_path, monkeypatch, False, split=True)
+    archive = PostgresCanonicalFactArchiveRepository(
+        database=storage.database, object_store=managed.store, temporary_directory=tmp_path / "staging")
+    load = BookCertificationScope.checkpoint
+
+    def wrong_revision(scope, checkpoint_id):
+        row, opening = load(scope, checkpoint_id)
+        return row, dict(opening, revision=2)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(BookCertificationScope, "checkpoint", wrong_revision)
+        with pytest.raises(RuntimeError, match="checkpoint_validity_mismatch"):
+            _archive_day(archive, day)
+    with storage.database.session() as session:
+        assert session.scalar(text("SELECT count(*) FROM market.book_segment_certificates")) == 1
+        assert reader.read_rows_by_ids(session, keys) == before
     assert archive.verify_partition(day)["status"] == "partition_verified"

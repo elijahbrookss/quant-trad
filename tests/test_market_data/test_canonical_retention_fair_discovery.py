@@ -286,7 +286,7 @@ def test_last_page_reserves_next_visit_for_current_whole_day(tmp_path, monkeypat
     assert actions == [(stage, 600), (ready, 600)]
 
 
-@pytest.mark.parametrize("waiting", ["partition_followthrough", "time_budget", "relation_busy", "step_failed"])
+@pytest.mark.parametrize("waiting", ["partition_followthrough", "time_budget", "relation_busy", "lifecycle_busy"])
 def test_cold_scan_spends_idle_capacity_only_on_committed_progress(tmp_path, monkeypatch, waiting):
     day = date(2026, 9, 21)
     scans = []

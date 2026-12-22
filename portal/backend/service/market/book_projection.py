@@ -798,7 +798,10 @@ def _verify_segment(scope, manifest_id, *, include_states, continuation=None):
     prefix = previous if previous and previous["connection_epoch"] == segment.connection_epoch else {}
     # Cross exactly one committed edge. The immutable digest includes session,
     # position, policy and evidence. Always resolve the current predecessor first.
-    if (continuation is not None and prefix and prefix == continuation[0]
+    # Cross a newly recorded checkpoint through its persisted opening and
+    # typed levels once, even if the checkpoint was the last event of a span.
+    if (continuation is not None and prefix and not prefix["checkpoint_ids"]
+            and prefix == continuation[0]
             and prefix["lifecycle"] == BookLifecycle.VALID.value
             and continuation[1].current_state_hash == prefix["state_hash"]
             and continuation[1].lifecycle == BookLifecycle.VALID):

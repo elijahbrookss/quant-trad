@@ -2373,8 +2373,10 @@ Only the dated hot body retires. The existing maintenance worker publishes
 the same bytes to the archive and verifies them against the original raw
 evidence and checkpoints. Within one publication visit, reuse only the
 immediately preceding valid book when its complete receipt matches the
-current certified predecessor in the same epoch. Discard it at any yield or
-failure. Otherwise restore from the verified checkpoint and source tail.
+current certified predecessor in the same epoch and that predecessor
+contains no new checkpoint. Cross a new checkpoint by restoring its
+persisted validity opening, typed levels and source tail. Discard the
+in-memory continuation on every yield or failure.
 Read back the destination and compare it byte for byte with the decoded,
 digest-bound source. A single day receipt changes visibility for the
 generic pages and all book segments, even for a day with no generic records.
