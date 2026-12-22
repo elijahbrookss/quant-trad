@@ -891,6 +891,20 @@ class CanonicalFactRetentionExecutor:
                 next_day = plan["next_after_storage_day"]
                 cursor = date.fromisoformat(next_day) if next_day else None
                 if cursor is None:
+                    # Only after fresh discovery runs out, spend otherwise
+                    # idle capacity on one day with committed progress. Keep
+                    # the normal due-retry priority and every failure cooldown.
+                    if cold_cleanup and retry_day is None and not retry_attempted and not rewound_for_retirement:
+                        progress_day = min(
+                            (state for state in self._retry_states.values()
+                             if state.reason == "partition_followthrough"),
+                            key=lambda state: (state.next_eligible_at, state.storage_day), default=None,
+                        )
+                        if progress_day is not None:
+                            retry_day = progress_day.storage_day
+                            cursor = retry_day - timedelta(days=1)
+                            remaining_steps += 1  # Fresh plan still required before executing.
+                            continue
                     if cold_cleanup and not prune_attempted:
                         try:
                             if prune_one():

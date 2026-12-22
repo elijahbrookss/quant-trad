@@ -640,11 +640,14 @@ being replaced by a progress hint. If the existing bounded queue cannot represen
 a yielded day, the scan stays before that day. Stop requests and explicit manual
 cursors retain their prior resume behavior.
 
-Ordinary in-run page batching is unchanged. A yielded automatic partition now
-shares the existing `max_run_seconds` cooldown even when it is the only remaining
-partition; this may leave an idle interval at the tail of a backlog. Follow-through
-hints remain volatile and share `max_candidate_partitions`; discovery fairness is
-bounded by that admitted queue capacity, not an unlimited backlog guarantee.
+A visit can finish its fresh scan while the only remaining day is waiting
+for its next priority turn. In the cold layout, when no retry was selected,
+the worker can use that idle time for one automatic follow-through day with
+committed progress. It chooses the earliest scheduled turn and replans from
+the preceding day within the same execution budget. Busy or failed attempts
+and first-page timeouts without progress still wait. Follow-through hints
+remain volatile and share `max_candidate_partitions`, so discovery fairness
+is bounded by the admitted queue capacity.
 Every retry starts from a fresh plan, and a changed blocker delays rather than
 bypasses admission. The run result and supervisor snapshot expose retry age,
 failure-attempt count, reason and next-eligibility delay.
