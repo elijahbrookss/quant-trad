@@ -284,3 +284,70 @@ def test_last_page_reserves_next_visit_for_current_whole_day(tmp_path, monkeypat
     one_step = CanonicalFactRetentionPolicy(execution_enabled=True, max_run_seconds=600, max_steps_per_run=1)
     executor.run(policy=one_step, storage_root=tmp_path, execute=True)
     assert actions == [(stage, 600), (ready, 600)]
+
+
+@pytest.mark.parametrize("waiting", ["partition_followthrough", "time_budget", "relation_busy", "step_failed"])
+def test_cold_scan_spends_idle_capacity_only_on_committed_progress(tmp_path, monkeypatch, waiting):
+    day = date(2026, 9, 21)
+    scans = []
+
+    def plan(**kwargs):
+        after = kwargs["after_storage_day"]
+        scans.append(after)
+        items = [_item("stage_page", day)] if after is None or after < day else []
+        return _plan(items) | {"cold_layout": True}
+
+    monkeypatch.setattr(module, "monotonic", lambda: 30.)
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", lambda *a, **kw: None)
+    executor = module.CanonicalFactRetentionExecutor(repository=SimpleNamespace(plan=plan, database=object()))
+    monkeypatch.setattr(executor, "_execute_step", lambda **kw: {"status": "page_acknowledged"})
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_steps_per_run=1, max_run_seconds=600)
+    first = executor.run(policy=policy, storage_root=tmp_path, execute=True)
+    assert first["stop_reason"] == "step_budget"
+    state = executor._retry_states[day]
+    assert state.reason == "partition_followthrough" and state.next_eligible_at == 630.
+    state.reason = waiting
+    second = executor.run(policy=policy, storage_root=tmp_path, execute=True)
+    if waiting == "partition_followthrough":
+        assert [row["status"] for row in second["outcomes"]] == ["page_acknowledged"]
+        assert scans == [None, day, day - timedelta(days=1)]
+    else:
+        assert not second["outcomes"] and scans == [None, day]
+
+
+def test_cold_scan_checks_fresh_work_before_borrowing_a_progress_hint(tmp_path, monkeypatch):
+    older, newer = date(2026, 9, 21), date(2026, 9, 22)
+
+    def plan(**kwargs):
+        assert kwargs["after_storage_day"] == older
+        return _plan([_item("verify_page", newer)]) | {"cold_layout": True}
+
+    monkeypatch.setattr(module, "monotonic", lambda: 30.)
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", lambda *a, **kw: None)
+    executor = module.CanonicalFactRetentionExecutor(repository=SimpleNamespace(plan=plan, database=object()))
+    executor._retry_states[older] = module._RetryState(older, 0, 0, 600, 0, "partition_followthrough")
+    monkeypatch.setattr(executor, "_execute_step", lambda **kw: {"status": "page_verified"})
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_steps_per_run=1, max_run_seconds=600)
+    result = executor.run(policy=policy, storage_root=tmp_path, execute=True)
+    assert [row["storage_day"] for row in result["outcomes"]] == [newer.isoformat()]
+    assert executor._retry_states[older].next_eligible_at == 600
+
+
+def test_cold_idle_replan_respects_new_blocker_and_keeps_attempt_count(tmp_path, monkeypatch):
+    day = date(2026, 9, 21)
+
+    def plan(**kwargs):
+        items = [] if kwargs["after_storage_day"] == day else [_item("stage_page", day, eligible=False)]
+        return _plan(items) | {"cold_layout": True}
+
+    monkeypatch.setattr(module, "monotonic", lambda: 30.)
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", lambda *a, **kw: None)
+    executor = module.CanonicalFactRetentionExecutor(repository=SimpleNamespace(plan=plan, database=object()))
+    executor._retry_states[day] = module._RetryState(day, 0, 0, 600, 2, "partition_followthrough")
+    monkeypatch.setattr(executor, "_execute_step", lambda **kw: pytest.fail("blocked on fresh plan"))
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_steps_per_run=1, max_run_seconds=600)
+    result = executor.run(policy=policy, storage_root=tmp_path, execute=True)
+    assert result["planning_pages"] == 2 and not result["outcomes"]
+    state = executor._retry_states[day]
+    assert state.reason == "fresh_plan_not_eligible" and state.next_eligible_at == 630
+    assert state.attempt_count == 2
