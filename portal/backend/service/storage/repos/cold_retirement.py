@@ -223,13 +223,18 @@ def _prune_cold_identities(session, day, candidates):
     states = _matching_delete_guards(session, table, {
         "trg_guard_fact_identities": "A", "trg_reject_mutation_fact_identities": "O",
     })
+    # Correlate the unique locator check to each selected ID. A join or
+    # EXISTS can start from every locator in the day while writers wait.
     count = _delete_with_guards(session, table, states, "", {"day": day, "ids": candidates}, sql="""
         DELETE FROM market.fact_identities AS hot
-        USING market.cold_fact_locators AS loc, market.cold_fact_pages AS page
         WHERE hot.storage_day=:day AND hot.id=ANY(CAST(:ids AS text[]))
-          AND hot.id=loc.id AND page.id=loc.page_id AND page.staged_storage_day=:day
-          AND loc.series_id=hot.series_id AND loc.revision=hot.revision
-          AND loc.key_digest=sha256(convert_to(hot.observation_key,'UTF8'))
+          AND (
+              SELECT TRUE FROM market.cold_fact_locators AS loc
+              JOIN market.cold_fact_pages AS page ON page.id=loc.page_id
+              WHERE loc.id=hot.id AND page.staged_storage_day=:day
+                AND loc.series_id=hot.series_id AND loc.revision=hot.revision
+                AND loc.key_digest=sha256(convert_to(hot.observation_key,'UTF8'))
+          ) IS TRUE
     """).rowcount
     if count != len(candidates):
         raise RuntimeError(f"cold_fact_identity_prune_scope_changed: storage_day={day}")
