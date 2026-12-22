@@ -2148,13 +2148,17 @@ class PostgresCanonicalFactArchiveRepository:
         with self.database.session() as session:
             managed = has_segments(session, day)
         if managed:
+            continuation = None
             for step in range(64):
                 self._check_budget()
                 with self.database.session() as session:
                     partition = self._lock(session, day)
                     if step == 0:
                         require_selected_scope(session, partition)
-                    if partition["state"] != "sealed" or not publish_next(self, session, day):
+                    if partition["state"] != "sealed":
+                        break
+                    continuation = publish_next(self, session, day, continuation)
+                    if continuation is None:
                         break
             else:
                 return {"status": "book_segments_published", "storage_day": day, "segments": 64}

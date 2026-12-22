@@ -768,16 +768,18 @@ def _restore_previous(scope, segment, product, previous):
     return reducer
 
 
-def certify_next_book_segment(session, *, store, day):
+def certify_next_book_segment(session, *, store, day, continuation=None):
     """Certify one immutable source span. The maintenance caller owns commit."""
     from ..storage.repos.market_structure import BookCertificationScope
 
     scope = BookCertificationScope(session, day=day, store=store, version=VERIFIER_VERSION)
     if scope.pending is None:
         return None
-    segment, _, _, _, receipt = _verify_segment(scope, scope.pending, include_states=False)
+    segment, _, _, reducer, receipt = _verify_segment(
+        scope, scope.pending, include_states=False, continuation=continuation,
+    )
     scope.save(segment, receipt)
-    return segment.manifest_id
+    return segment.manifest_id, receipt, reducer
 
 
 def prefix_hash(previous, digest):
@@ -785,7 +787,7 @@ def prefix_hash(previous, digest):
     return hashlib.sha256(((previous or "") + digest).encode("ascii")).hexdigest()
 
 
-def _verify_segment(scope, manifest_id, *, include_states, reducer=None):
+def _verify_segment(scope, manifest_id, *, include_states, continuation=None):
     from market_data.book_certification import unpack_book_contract
 
     store = scope.store
@@ -794,7 +796,14 @@ def _verify_segment(scope, manifest_id, *, include_states, reducer=None):
     evidence = segment.evidence
     product, _ = unpack_book_contract(evidence["contract"])
     prefix = previous if previous and previous["connection_epoch"] == segment.connection_epoch else {}
-    if reducer is None or not prefix:
+    # Cross exactly one committed edge. The immutable digest includes session,
+    # position, policy and evidence. Always resolve the current predecessor first.
+    if (continuation is not None and prefix and prefix == continuation[0]
+            and prefix["lifecycle"] == BookLifecycle.VALID.value
+            and continuation[1].current_state_hash == prefix["state_hash"]
+            and continuation[1].lifecycle == BookLifecycle.VALID):
+        reducer = continuation[1]
+    else:
         reducer = _restore_previous(scope, segment, product, prefix)
     frames = _mapped_frames(store, segment, raw, mapped)
     checkpoints = scope.checkpoints(evidence["checkpoint_ids"])
@@ -884,15 +893,16 @@ def certified_window(repository, *, definition_id, session_id, store, window):
         )
         return
 
-    reducer = None
+    continuation = None
     for manifest_id, expected in selected:
         # One transaction per span. Never retain a database snapshot while
         # the caller calculates features or reopens a frozen result.
         with repository.book_replay_scope(**scope_args) as scope:
             segment, project, frames, reducer, actual = _verify_segment(
-                scope, manifest_id, include_states=True, reducer=reducer,
+                scope, manifest_id, include_states=True, continuation=continuation,
             )
             if segment.definition_id != definition_id or segment.session_id != session_id or actual != expected:
                 raise RuntimeError("market_book_window_receipt_changed")
+        continuation = actual, reducer
         reconcile_interruption(marker, reducer, segment, frames[-1], project)
         yield segment, project, frames, reducer, actual["max_commit_seq"], datetime.fromisoformat(actual["known_at"])

@@ -118,13 +118,13 @@ def test_segment_admission_and_source_replay(storage, managed, tmp_path):
         first = certify_next_book_segment(session, store=f.store, day=day)
         assert first
         session.rollback()
-    for expected in (first, True, None):
+    for expected in (first[:2], True, None):
         with storage.database.session() as session:
             result = certify_next_book_segment(session, store=f.store, day=day)
             if expected is True:
-                assert result and result != first
+                assert result and result[0] != first[0]
             else:
-                assert result == expected
+                assert (result[:2] if result else None) == expected
     with storage.database.session() as session:
         receipts = session.scalars(text("""
             SELECT c.receipt FROM market.book_segment_certificates c
@@ -324,7 +324,7 @@ def test_managed_runtime_reconnect_after_empty_epoch(storage, managed, tmp_path,
     with storage.database.session() as session:
         day = session.scalar(text("SELECT min(storage_day) FROM market.book_segments"))
         for segment in segments:
-            assert certify_next_book_segment(session, store=f.store, day=day) == segment.manifest_id
+            assert certify_next_book_segment(session, store=f.store, day=day)[0] == segment.manifest_id
         assert certify_next_book_segment(session, store=f.store, day=day) is None
     with pytest.raises(RuntimeError, match="unproven_empty_epoch"):
         f.repo.require_empty_book_epochs(session_id=result["session_id"], previous_epoch=0, current_epoch=3)

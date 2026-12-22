@@ -6,7 +6,7 @@ from pathlib import Path
 from sqlalchemy import text
 
 from market_data.fact_archive import _json_bytes
-from .book_segments import _SELECT, _read, installed, object_key, body_relation, require_directory_placement
+from .book_segments import installed, object_key, body_relation, require_directory_placement
 
 
 def has_segments(session, day):
@@ -14,29 +14,37 @@ def has_segments(session, day):
         "SELECT EXISTS(SELECT FROM market.book_segments WHERE storage_day=:day)"), {"day": day})
 
 
-def publish_next(archive, session, day):
-    """Return progress only after validating the exact body in its final storage location."""
+def publish_next(archive, session, day, continuation):
+    """The caller discards the continuation on any failure or end of visit."""
     from ...market.book_projection import certify_next_book_segment
 
-    manifest_id = certify_next_book_segment(session, store=archive.object_store, day=day)
-    if manifest_id is None:
-        return False
-    row = session.execute(text(_SELECT + " WHERE s.manifest_id=:id AND s.storage_day=:day"),
-                          {"day": day, "id": manifest_id}).mappings().one()
-    if row["retired"] or row["body"] is None:
+    certified = certify_next_book_segment(
+        session, store=archive.object_store, day=day, continuation=continuation,
+    )
+    if certified is None:
+        return None
+    manifest_id, receipt, reducer = certified
+    body = session.scalar(text("""
+        SELECT body FROM market.book_segment_bodies b
+        WHERE b.manifest_id=:id AND b.storage_day=:day AND NOT EXISTS (
+            SELECT FROM market.cold_fact_retired_days d WHERE d.storage_day=b.storage_day)
+    """), {"day": day, "id": manifest_id})
+    if body is None:
         raise RuntimeError("book_publication_hot_authority_missing")
-    # Certification already decoded this immutable body. Recheck its byte identity
-    # through the object store and independently decode only the destination.
-    key = object_key(row["digest"])
+    # The source decoder checked the directory and every accepted event.
+    # put_verified binds this copy to that digest. Compare the actual destination
+    # byte for byte without constructing the identical event graph a second time.
+    key = object_key(receipt["digest"])
     archive.temporary_directory.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=archive.temporary_directory) as folder:
         path = Path(folder) / "accepted.parquet"
-        path.write_bytes(bytes(row["body"]))
+        path.write_bytes(body)
         archive.object_store.put_verified(object_key=key, source_path=path,
-            expected_sha256=row["digest"], check_budget=archive.check_budget)
-    # Read-back uses the same exact parser and directory checks as historical access.
-    _read({**row, "retired": True}, archive.object_store)
-    return True
+            expected_sha256=receipt["digest"], check_budget=archive.check_budget)
+    with archive.object_store.local_path(key).open("rb") as stream:
+        if stream.read(len(body) + 1) != bytes(body):
+            raise RuntimeError("book_publication_bytes_changed")
+    return receipt, reducer
 
 
 def _attached(session, day):

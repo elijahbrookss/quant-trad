@@ -149,3 +149,62 @@ def test_existing_worker_plans_and_finishes_book_days(storage, managed, tmp_path
         for key in keys:
             assert record_from_storage_row(before[key]) == record_from_storage_row(after[key])
     assert original == managed.service.replay_book_session(**scope)
+
+
+@pytest.mark.parametrize("change_receipt", [False, True])
+def test_publication_continues_only_the_committed_predecessor(
+        storage, managed, tmp_path, monkeypatch, change_receipt):
+    from portal.backend.service.market import book_projection
+    from portal.backend.service.storage.repos import book_segment_retention
+
+    day, *_ = _prepare_day(storage, managed, tmp_path, monkeypatch, False)
+    archive = PostgresCanonicalFactArchiveRepository(
+        database=storage.database, object_store=managed.store, temporary_directory=tmp_path / "staging")
+    restored = []
+    restore = book_projection._restore_previous
+    publish = book_segment_retention.publish_next
+
+    def track(scope, segment, product, previous):
+        restored.append(segment.first_receive_ordinal)
+        return restore(scope, segment, product, previous)
+
+    def step(archive, session, day, continuation):
+        if continuation is not None and change_receipt:
+            receipt, reducer = continuation
+            continuation = dict(receipt, prefix_hash="changed"), reducer
+        return publish(archive, session, day, continuation)
+
+    monkeypatch.setattr(book_projection, "_restore_previous", track)
+    monkeypatch.setattr(book_segment_retention, "publish_next", step)
+    assert _archive_day(archive, day)["status"] == "partition_verified"
+    assert restored == ([1, 3] if change_receipt else [1])
+
+
+def test_publication_changed_destination_rolls_back_and_resumes(storage, managed, tmp_path, monkeypatch):
+    day, reader, keys, before, *_ = _prepare_day(storage, managed, tmp_path, monkeypatch, False)
+    archive = PostgresCanonicalFactArchiveRepository(
+        database=storage.database, object_store=managed.store, temporary_directory=tmp_path / "staging")
+    store_type = type(managed.store)
+    put = store_type.put_verified
+    targets = []
+
+    def corrupt_second_copy(store, **kwargs):
+        result = put(store, **kwargs)
+        targets.append(store.local_path(kwargs["object_key"]))
+        if len(targets) == 2:
+            with targets[-1].open("ab") as stream:
+                stream.write(b"!")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store_type, "put_verified", corrupt_second_copy)
+        with pytest.raises(RuntimeError, match="book_publication_bytes_changed"):
+            _archive_day(archive, day)
+    with storage.database.session() as session:
+        assert session.scalar(text("SELECT count(*) FROM market.book_segment_certificates")) == 1
+        assert not session.scalar(text("SELECT EXISTS(SELECT FROM market.cold_fact_retired_days)"))
+        assert reader.read_rows_by_ids(session, keys) == before
+    # Quarantine the corrupt test copy. The next visit must rebuild the prefix
+    # from its checkpoint and republish only the uncommitted terminal span.
+    targets[-1].rename(targets[-1].with_suffix(".bad"))
+    assert archive.verify_partition(day)["status"] == "partition_verified"

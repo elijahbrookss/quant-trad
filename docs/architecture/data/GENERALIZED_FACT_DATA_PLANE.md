@@ -2368,7 +2368,12 @@ relations require registered history placement in the cold layout, including
 TOAST and indexes. Count the encoded membership vector in capacity estimates.
 Only the dated hot body retires. The existing maintenance worker publishes
 the same bytes to the archive and verifies them against the original raw
-evidence and checkpoints. A single day receipt changes visibility for the
+evidence and checkpoints. Within one publication visit, reuse only the
+immediately preceding valid book when its complete receipt matches the
+current certified predecessor in the same epoch. Discard it at any yield or
+failure. Otherwise restore from the verified checkpoint and source tail.
+Read back the destination and compare it byte for byte with the decoded,
+digest-bound source. A single day receipt changes visibility for the
 generic pages and all book segments, even for a day with no generic records.
 The last transaction must still confirm coverage, current objects, authority,
 pins and placement. A failed lock or file check leaves the hot owner intact.
