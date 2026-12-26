@@ -75,17 +75,23 @@ def quotes(storage, tmp_path, monkeypatch, request):
     with monkeypatch.context() as clock:
         for module in (book_projection, collector):
             clock.setattr(module, "datetime", Clock)
-        for i, event in enumerate((SNAPSHOT, (2, "heartbeats", 0, None, []), (3, *UPDATE[1:]))):
+        events = (SNAPSHOT, (2, "heartbeats", 0, None, []), (3, *UPDATE[1:]))
+        if mode == "empty":
+            events = ()
+        elif mode == "control":
+            events = ((1, "heartbeats", 0, None, []),)
+        for i, event in enumerate(events):
             clock.setattr(raw, "BASE", BASE - timedelta(milliseconds=750*i))
             Clock.at = BASE + timedelta(seconds=clocks[i])
-            _capture(f, tmp_path, [event], ordinal=i, terminal=i == 2 and mode != "interrupted")
+            _capture(f, tmp_path, [event], ordinal=i, terminal=i == len(events)-1 and mode != "interrupted")
     _cold(storage, f.store)
     f.archive = PostgresCanonicalFactArchiveRepository(
         database=storage.database, object_store=f.store, temporary_directory=tmp_path / "stage")
-    assert _archive_day(f.archive, f.day)["status"] == "partition_verified"
+    if events:
+        assert _archive_day(f.archive, f.day)["status"] == "partition_verified"
     _placement(monkeypatch, f.day + timedelta(days=1))
     f.scope = dict(definition_id=f.claim.definition_id, session_id=f.claim.session_id, storage_root=tmp_path)
-    f.spans = tuple(f.service.certified_book_spans(**f.scope))
+    f.spans = tuple(f.service.certified_book_spans(**f.scope)) if events else ()
     return f
 
 
@@ -347,30 +353,36 @@ def test_successor_waits_for_terminal_quote_including_due_second(storage, quotes
         assert [actual[key]["revision"] for key in ids] == [1]*4 + [2]*4
 
 
+def _lease(storage):
+    with storage.database.session() as tx:
+        return tx.execute(text("SELECT * FROM market.stream_lease_state")).mappings().one()
+
+
+def _interrupt(f, tmp_path, reducer=None, segment=None, last=None):
+    at = datetime.now(UTC)
+    evidence, result = book_projection.interrupted_book_boundary(reducer, segment, last, at)
+    f.repo.interrupt_book_session(f.claim, at=at, evidence=evidence, result=result, spool_root=tmp_path / "spool")
+    return f.repo.book_interruption(session_id=f.claim.session_id)["evidence_hash"]
+
+
 @pytest.mark.parametrize("quotes", ["interrupted"], indirect=True)
 def test_interrupted_empty_session_cannot_hide_unresolved_quote(storage, quotes, tmp_path, monkeypatch):
     f = quotes
     sid = f.claim.session_id
-    with storage.database.session() as tx:
-        lease = tx.execute(text("SELECT * FROM market.stream_lease_state")).mappings().one()
-
-    def interrupt(reducer=None, segment=None, last=None):
-        at = datetime.now(UTC)
-        evidence, result = book_projection.interrupted_book_boundary(reducer, segment, last, at)
-        f.repo.interrupt_book_session(f.claim, at=at, evidence=evidence, result=result, spool_root=tmp_path / "spool")
-        return f.repo.book_interruption(session_id=f.claim.session_id)
+    lease = _lease(storage)
 
     def prior(n, cut=None):
         return f.service.retain_book_quotes(session_id=sid, storage_root=tmp_path, ordinal=n, decision=cut)
 
     tail = f.spans[-1]
     segment, _, records, reducer, _, _ = list(f.runtime._managed_recovery_prefix(f.claim, f.store))[-1]
-    interrupt(reducer, segment, records[-1])
+    _interrupt(f, tmp_path, reducer, segment, records[-1])
     closed = list(f.service.certified_book_spans(**f.scope))[-1]
     assert closed.interruption_hash and closed.manifest_id == tail.manifest_id
-    _bind(storage, f, "7", lease)
-    empty = f.claim.session_id
-    marker = interrupt()
+    empty = {}
+    for digit in ("7", "6"):
+        _bind(storage, f, digit, lease)
+        empty[f.claim.session_id] = _interrupt(f, tmp_path)
     successor = _successor(storage, f, tmp_path, monkeypatch, lease)
 
     def advance():
@@ -394,4 +406,45 @@ def test_interrupted_empty_session_cannot_hide_unresolved_quote(storage, quotes,
         """), {"sid": f.claim.session_id})
         assert pin["predecessor"] == dict(session=sid, ordinal=3)
         assert pin["prior"] == market_structure._stable_hash(closure)
-        assert pin["empty_sessions_hash"] == market_structure._stable_hash({empty: marker["evidence_hash"]})
+        assert pin["empty_sessions_hash"] == market_structure._stable_hash(empty)
+
+
+@pytest.mark.parametrize("quotes", ["control", "empty"], indirect=True)
+def test_first_quote_after_control_or_empty_history(storage, quotes, tmp_path, monkeypatch):
+    f = quotes
+    sid = f.claim.session_id
+    lease = None
+    if not f.spans:
+        lease = _lease(storage)
+        empty = {sid: _interrupt(f, tmp_path)}
+        _bind(storage, f, "7", lease)
+        empty[f.claim.session_id] = _interrupt(f, tmp_path)
+    successor = _successor(storage, f, tmp_path, monkeypatch, lease)
+
+    def advance():
+        return f.service.retain_book_quotes(
+            session_id=f.claim.session_id, storage_root=tmp_path, ordinal=1, decision=successor)
+
+    if f.spans:
+        control, = f.spans
+        assert not control.states and control.max_commit_seq == 0
+        with pytest.raises(RuntimeError, match="predecessor_incomplete"):
+            advance()
+        receipt = f.service.retain_book_quotes(
+            session_id=sid, storage_root=tmp_path, ordinal=1, decision=_cut(control))
+        assert receipt["versions"] == []
+    result = advance()
+    assert result["inserted"] == 4 and advance() == result
+    with storage.database.session() as tx:
+        pin = tx.scalar(text("""
+            SELECT evidence FROM market.book_quote_decisions WHERE session_id=:sid AND NOT completed
+        """), {"sid": f.claim.session_id})
+        count = tx.scalar(text("SELECT count(*) FROM market.book_quote_decisions"))
+        if f.spans:
+            assert count == 4
+            assert pin["predecessor"] == dict(session=sid, ordinal=1)
+            assert pin["prior"] == market_structure._stable_hash(receipt)
+        else:
+            assert count == 2
+            assert "predecessor" not in pin and pin["prior"] is None
+            assert pin["empty_sessions_hash"] == market_structure._stable_hash(empty)
