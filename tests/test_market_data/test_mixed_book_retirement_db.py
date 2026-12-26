@@ -29,7 +29,7 @@ def _check_reference(storage, identity):
         session.execute(text("INSERT INTO probe VALUES(:id)"), {"id": identity})
 
 
-def _prepare_day(storage, managed, tmp_path, monkeypatch, ordinary, *, split=False):
+def _prepare_day(storage, managed, tmp_path, monkeypatch, ordinary, *, split=False, capture=None):
     f = managed
     monkeypatch.setenv("MARKET_STRUCTURE_STORAGE_ROOT", str(tmp_path))
     day = storage.today - timedelta(days=16)
@@ -40,12 +40,15 @@ def _prepare_day(storage, managed, tmp_path, monkeypatch, ordinary, *, split=Fal
     monkeypatch.setattr(market_data, "canonical_fact_storage_repository", reader)
     if ordinary:
         _ingest(storage)
-    if split:
-        _capture(f, tmp_path, [SNAPSHOT])
-        _capture(f, tmp_path, [UPDATE], ordinal=1)
+    if capture is not None:
+        capture(f, tmp_path)
     else:
-        _capture(f, tmp_path, [SNAPSHOT, UPDATE])
-    _capture(f, tmp_path, [(3, "heartbeats", 2, None, [])], ordinal=2 if split else 1, terminal=True)
+        if split:
+            _capture(f, tmp_path, [SNAPSHOT])
+            _capture(f, tmp_path, [UPDATE], ordinal=1)
+        else:
+            _capture(f, tmp_path, [SNAPSHOT, UPDATE])
+        _capture(f, tmp_path, [(3, "heartbeats", 2, None, [])], ordinal=2 if split else 1, terminal=True)
     scope = dict(definition_id=f.claim.definition_id, session_id=f.claim.session_id, storage_root=tmp_path)
     original = f.service.replay_book_session(**scope)
     with storage.database.session() as session:

@@ -140,3 +140,108 @@ def test_managed_book_dependency_retirement(storage, managed, tmp_path, monkeypa
         assert reader.read_rows_by_ids(session, keys) == before
         assert session.scalar(text(
             "SELECT count(*) FROM market.fact_identities WHERE id=ANY(:ids)"), {"ids": keys}) == 0
+
+
+def test_managed_response_keeps_named_and_intervening_inputs(storage, managed, tmp_path, monkeypatch):
+    from market_data.canonical_storage import record_from_storage_row, record_to_storage_row
+    from market_data.market_state import derive_response_features, derive_trade_flow_feature
+    from portal.backend.service.market.backtest_dataset_service import validate_frozen_dataset_series
+    from portal.backend.service.storage.repos.fact_archive_generation import canonical_dependency_projection
+    from portal.backend.service.storage.repos.fact_response_admission import resolve_response_source_revisions
+    from tests.test_market_data import test_continuous_l2_prefix_recovery_db as raw
+    from tests.test_market_data.test_fact_flow_retention_db import _flow_fixture
+    from tests.test_market_data.test_source_only_book_db import _capture
+
+    def capture(f, root):
+        # The real trade fixture's event time is 1.1 seconds. Depth falls,
+        # reaches a trough, then replenishes after its one-second horizon.
+        for ordinal, (seconds, depth) in enumerate(((1, "10"), (1.4, "9"), (1.6, "4"), (2.2, "7")), 1):
+            levels = [("bid", "99.98", depth)]
+            if ordinal == 1:
+                levels.append(("offer", "100.02", "11"))
+            kind = "snapshot" if ordinal == 1 else "update"
+            with monkeypatch.context() as clock:
+                clock.setattr(raw, "BASE", BASE.replace(microsecond=0) + timedelta(seconds=seconds - ordinal))
+                _capture(f, root, [(ordinal, "l2_data", ordinal - 1, kind, levels)],
+                         ordinal=ordinal - 1, terminal=ordinal == 4)
+
+    day, reader, keys, before, original, scope = _prepare_day(
+        storage, managed, tmp_path, monkeypatch, False, capture=capture)
+    monkeypatch.setattr(market_structure, "canonical_fact_storage_repository", reader)
+    monkeypatch.setattr(market_structure, "market_data_repo", storage.repo)
+    flow = _flow_fixture(storage, tmp_path, monkeypatch)
+    flow_series = storage.repo.register_series(instrument_id="storage-fixture", fact_type="market.trade_flow_feature",
+        contract_version="market.trade_flow_feature.v1", timeframe_seconds=1)
+    feature = derive_trade_flow_feature(series_id=flow_series, source_trade_flow_series_id=flow.flow_series,
+        aggregate=flow.complete, trades=[flow.trades[1]], computed_at=flow.complete.known_at)
+    assert managed.repo.ingest_market_state_features(flow_facts=[feature]).inserted_count == 1
+    series = storage.repo.register_series(instrument_id="storage-fixture", fact_type="market.market_response",
+        contract_version="market.market_response.v1", timeframe_seconds=1)
+    _, valuation = unpack_book_contract(book_contract(managed.claim))
+    states = [state for span in managed.service.certified_book_spans(**scope) for state in span.states]
+    response, = derive_response_features(
+        states, [flow.trades[0]], [feature], contract=valuation, series_id=series,
+        computed_at=max(state.known_at for state in states) + timedelta(seconds=1),
+    )
+    assert [getattr(response, f"{role}_book_source_position").receive_ordinal
+            for role in ("pre", "trough", "post")] == [1, 3, 4]
+    response_day = storage.today - timedelta(days=1)
+    _placement(monkeypatch, response_day)
+    assert managed.repo.ingest_market_state_features(response_facts=[response]).inserted_count == 1
+    request = DatasetSeriesRequest(series, flow.start, flow.start + timedelta(seconds=5))
+    frozen = storage.repo.freeze_dataset([request])
+    entry = {**frozen.series[0], "dataset_id": frozen.dataset_id}
+
+    assert len(keys) == 4
+    body = {"relation": book_segments.body_relation(day)}
+    with storage.database.session() as session:
+        assert session.scalar(text("SELECT pg_total_relation_size(to_regclass(:relation))"), body) > 0
+        raw_books = set(session.scalars(text(
+            "SELECT manifest_id FROM market.book_segments WHERE session_id=:id"), {"id": managed.claim.session_id}))
+    assert len(raw_books) == 4
+
+    def replay():
+        root, = storage.repo.read_dataset_fact_revisions(dataset_id=frozen.dataset_id, series_id=series)
+        binding = validate_frozen_dataset_series(store=storage.repo, entry=entry)
+        with storage.database.session() as session:
+            sources = resolve_response_source_revisions(
+                session, rows=[record_to_storage_row(root, series_dimensions={})],
+                object_store=managed.store, max_rows=100, max_logical_bytes=64 * 1024**2)
+            assert {row["id"] for row in sources if row["fact_type"] == "market.l2_book"} == set(keys)
+            assert reader.read_rows_by_ids(session, keys) == before
+            row = reader.read_rows_by_ids(session, [root.fact_version_id])[root.fact_version_id]
+            assert record_from_storage_row(row) == root
+            # Only the physical placement field disappears at retirement.
+            row.pop("storage_day", None)
+            raw_inputs = set(session.scalars(text(
+                "SELECT raw_archive_manifest_id FROM market.dataset_archive_refs WHERE dataset_id=:id"),
+                {"id": frozen.dataset_id}))
+            assert raw_inputs == set(flow.manifests) | raw_books
+        return root, binding, {source["id"] for source in sources}, row
+
+    initial = replay()
+    archive = PostgresCanonicalFactArchiveRepository(
+        database=storage.database, object_store=managed.store, temporary_directory=tmp_path / "staging")
+    reclaim = PostgresCanonicalFactReclamationRepository(archive_repository=archive, enabled=True)
+    for date in (day, flow.source_day, flow.flow_day, response_day):
+        assert _archive_day(archive, date)["status"] == "partition_verified"
+        if date == response_day:
+            with storage.database.session() as session:
+                linked = set(session.scalars(text(f"""
+                    SELECT dep.fact_version_id FROM {canonical_dependency_projection('dep')}
+                    JOIN market.fact_archive_manifests page ON page.id=dep.manifest_id
+                    WHERE page.storage_day=:day
+                """), {"day": date}))
+                assert linked == initial[2]
+        for _ in range(16):
+            result = reclaim.reclaim_partition(date, eligible_before=storage.today, execute=True)
+            if result["status"] != "cold_page_admitted":
+                break
+        assert result["status"] == "partition_reclaimed"
+        assert _physical(storage, date)["relation"] is None
+        if date == day:
+            with storage.database.session() as session:
+                assert session.scalar(text("SELECT to_regclass(:relation)"), body) is None
+    assert replay() == initial
+    assert managed.service.replay_book_session(**scope) == original
+    assert storage.repo.freeze_dataset([request]).dataset_hash == frozen.dataset_hash
