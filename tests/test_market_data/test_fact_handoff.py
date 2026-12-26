@@ -455,6 +455,29 @@ def test_budget_expiry_after_batch_sql_does_not_make_catalogs_current():
     assert len(calls) == 1 and not proof.fresh_catalogs
 
 
+def test_page_witness_keeps_exact_nested_descriptor_and_original_memory_limit(monkeypatch):
+    proof = handoff.FactHandoffProof(check_budget=lambda: None)
+    series = [{"series_id": n, "source_ids": ["深度", str(n)], "count": 42} for n in range(50)]
+    page = {"id": "p", "descriptor": {"series": series, "row_count": 2100}, "manifest_hash": "h"}
+    receipt = {"manifest_id": "p", "verification_hash": "v"}
+    catalogs = {"dependencies": [], "canonical_dependencies": []}
+    proof.capture_page(page, receipt, catalogs, {}, generation={"generation": 1})
+    assert page["descriptor"]["series"] is series
+    current = {**page, "descriptor": {"row_count": 2100, "series": series}}
+    assert proof.pages["p"] == (handoff._page_witness(current), receipt)
+    assert handoff._retained_size(proof.pages["p"]) < handoff._retained_size((page, receipt))
+    proof.admitted = True
+    # Same manifest hash and receipt, changed nested input. Never reach SQL.
+    series[-1]["source_ids"].reverse()
+    with pytest.raises(RuntimeError, match="verification_missing_or_stale"):
+        proof.verify_catalog_batch(None, [(current, receipt)], lambda: None)
+
+    other = handoff.FactHandoffProof(check_budget=lambda: None)
+    monkeypatch.setattr(handoff, "_MAX_WITNESS_BYTES", other.retained_bytes + 100)
+    with pytest.raises(RuntimeError, match="witness_memory_budget_exceeded"):
+        other.capture_page(page, receipt, catalogs, {}, generation={"generation": 1})
+
+
 @pytest.mark.parametrize("change", ["page", "receipt", "duplicate", "unadmitted"])
 def test_batch_scope_is_exact_before_sql(change):
     proof, pages = _catalog_batch_fixture(2)

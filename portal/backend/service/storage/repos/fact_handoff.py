@@ -143,6 +143,18 @@ def _bounded_sql(connection, check_budget):
         event.remove(connection, "before_cursor_execute", before)
 
 
+def _page_witness(page):
+    # These JSONB trees dominate retained space on high-series days. Compare
+    # their full lossless encoding on both passes in this process. Leave the
+    # original row intact for independent manifest, hash and field validation.
+    witness = dict(page)
+    if "descriptor" in witness:
+        encoded = json.dumps(witness["descriptor"], sort_keys=True, allow_nan=False,
+                             separators=(",", ":")).encode("ascii")
+        witness["descriptor"] = zlib.compress(encoded, 1)
+    return witness
+
+
 def _retained_size(value):
     # Overcount shared references rather than omit retained container overhead.
     size = sys.getsizeof(value)
@@ -328,7 +340,7 @@ class FactHandoffProof:
         identity = page["id"]
         if self.bound is not None or identity in self.pages:
             raise RuntimeError("canonical_handoff_page_scope_invalid")
-        self._assign(self.pages, identity, self._keep((dict(page), dict(receipt))))
+        self._assign(self.pages, identity, self._keep((_page_witness(page), dict(receipt))))
         self._assign(self.generations, identity,
                      self._keep(dict(generation)) if generation is not None else None)
         self._assign(self.source_batches, identity, [])
@@ -737,7 +749,7 @@ class FactHandoffProof:
         # Every hinted field and each manifest's logical count are still read
         # now, under the admitted locks. Batch transport, never proof authority.
         if (not self.admitted or len({page["id"] for page, _ in pages}) != len(pages)
-                or any(self.pages.get(page["id"]) != (dict(page), dict(receipt))
+                or any(self.pages.get(page["id"]) != (_page_witness(page), dict(receipt))
                        for page, receipt in pages)):
             raise RuntimeError("canonical_archive_verification_missing_or_stale: handoff page scope")
         generation_rows = session.execute(text("""

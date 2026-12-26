@@ -963,6 +963,53 @@ def test_failed_generation_supersession_keeps_old_authority_and_resumes(
     assert fixture.read() == fixture.before
 
 
+def test_day_expiry_queue_flush_checks_shared_object_tail_before_admission(storage, tmp_path, monkeypatch):
+    import hashlib
+    from portal.backend.service.storage.repos import market_lifecycle
+
+    monkeypatch.setattr(market_lifecycle, "db", storage.database)
+    lifecycle = market_lifecycle.market_storage_lifecycle_repository
+    day = storage.today - timedelta(days=2)
+    _placement(monkeypatch, day)
+    _ingest(storage)
+    before = _read(storage)
+    store = FilesystemRawArchiveObjectStore(tmp_path / "objects")
+    archive = fact_archival.PostgresCanonicalFactArchiveRepository(
+        database=storage.database, object_store=store, temporary_directory=tmp_path / "staging")
+
+    # Three distinct target IDs, but only two physical objects including the page.
+    data = b"shared immutable archive"
+    (store.root / "shared.parquet").write_bytes(data)
+    shared = {"object_key": "shared.parquet", "object_sha256": hashlib.sha256(data).hexdigest()}
+    refs = {identity: shared for identity in ("raw-a", "raw-b", "raw-c")}
+    monkeypatch.setattr(archive, "_flow_references", lambda *args, **kwargs: refs)
+    archive.seal_partition(day)
+    archive.stage_next_page(day)
+    assert archive.verify_next_page(day)["status"] == "page_verified"
+    with lifecycle.lifecycle_lock(owner_id="expire-tail"):
+        lifecycle.append_event(operation_id="expire-tail", action="archive_expire", event_type="completed",
+                               target_kind="raw_manifest", target_id="raw-c", evidence={})
+
+    batches = []
+
+    def observe(_conn, _cursor, statement, parameters, *_):
+        if "WITH ORDINALITY AS requested" in statement:
+            batches.append(list(parameters["ids"]))
+
+    event.listen(storage.database._engine, "after_cursor_execute", observe)
+    try:
+        with pytest.raises(RuntimeError, match="canonical_archive_dependency_expired: target_id=raw-c"):
+            archive.verify_partition(day, limits=ArchiveVerificationLimits(max_objects=2))
+    finally:
+        event.remove(storage.database._engine, "after_cursor_execute", observe)
+    assert batches == [["raw-a", "raw-b"], ["raw-c"]]
+    assert archive.inspect_partition(day)["state"] == "sealed"
+    with storage.database.session() as session:
+        assert session.scalar(text("SELECT count(*) FROM market.fact_hot_payloads WHERE storage_day=:day"),
+                              {"day": day}) == 1
+    assert _read(storage) == before
+
+
 @pytest.mark.parametrize("path", ["final_verification", "publication"])
 def test_expiration_query_batches_preserve_exact_keys_tail_and_cancellation(storage, tmp_path, monkeypatch, path):
     from portal.backend.service.storage.repos import market_lifecycle
