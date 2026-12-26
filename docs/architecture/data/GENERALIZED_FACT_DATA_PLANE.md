@@ -1888,7 +1888,10 @@ first-pass source commitment without an O(source-row) exclusive reread.
 For each catalog, the fresh full-field fingerprint and the unfiltered manifest
 row count are computed in one SQL snapshot. Distinct matching hinted rows plus
 the same total count prove that no rows were added, lost or substituted. Empty
-catalogs still require a current zero count. Retained witness memory is capped
+catalogs still require a current zero count. The worker holds each manifest
+descriptor as losslessly compressed, key-ordered JSON for this attempt. It
+compares the entire fresh descriptor in the same encoding and validates both
+original rows against the manifest contract. Retained witness memory is capped
 at 128 MiB, including container overhead; an oversized proof refuses without
 permission to reclaim. The failed 5,221,054 source-occurrence/529-page shape
 retains less than 1 MiB in the representative gate; this is a boundedness result,
