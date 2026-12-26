@@ -100,6 +100,7 @@ def _fact_reference_foreign_keys(conn, table):
 
 
 BOOK_ID_TABLES = ("fact_identities", "cold_fact_locators")
+BOOK_ID_EXPRESSION = """("left"((id)::text, 5) <> 'l2p1_'::text)"""
 
 
 def book_namespace_validated(conn, table):
@@ -110,7 +111,7 @@ def book_namespace_validated(conn, table):
     """), {"relation": f"market.{table}", "name": f"ck_{table}_reserved_book_id"}).one_or_none()
     if row is None:
         return None
-    if row[0] != "c" or row[2] != """("left"((id)::text, 5) <> 'l2p1_'::text)""":
+    if row[0] != "c" or row[2] != BOOK_ID_EXPRESSION:
         raise RuntimeError(f"book_namespace_constraint_invalid: relation=market.{table}")
     return row[1]
 

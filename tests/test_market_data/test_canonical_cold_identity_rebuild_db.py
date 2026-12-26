@@ -20,6 +20,8 @@ from tests.test_market_data.migration_test_support import fresh_migration_databa
 pytestmark = pytest.mark.db
 DAY = date(2026, 10, 31)
 RETAINED = f"{online.SCHEMA}.fact_versions"
+BOOK_CHECK = "ck_fact_identities_reserved_book_id"
+RESERVE_IDS = f"ALTER TABLE {SOURCE} ADD CONSTRAINT {BOOK_CHECK} CHECK (left(id,5) <> 'l2p1_')"
 
 
 @pytest.fixture
@@ -153,8 +155,11 @@ def _install_forward_retained_proof(conn):
     return original_oid
 
 
-def test_exact_suffix_rebinds_foreign_keys_and_rollback_restores_oid(identity_database):
+@pytest.mark.parametrize("reserved", [False, True])
+def test_exact_suffix_rebinds_foreign_keys_and_rollback_restores_oid(identity_database, reserved):
     conn, identity = identity_database
+    if reserved:
+        conn.exec_driver_sql(RESERVE_IDS)
     parameters = {"expected_database": identity, "cutoff": DAY}
     stage = prepare_identity_suffix(conn, **parameters)
     assert stage["retained_rows"] == 1
@@ -183,6 +188,9 @@ def test_exact_suffix_rebinds_foreign_keys_and_rollback_restores_oid(identity_da
     assert set(receipt["rebound_foreign_keys"]) == {
         "market.fact_versions", "market.fact_hot_payloads", "qt_fact_header_cutover_v2.fact_versions",
     }
+    if reserved:
+        with pytest.raises(DBAPIError, match=BOOK_CHECK), conn.begin_nested():
+            conn.exec_driver_sql("INSERT INTO market.fact_versions VALUES ('l2p1_bad','2026-11-01',1,'b',1)")
     with pytest.raises(DBAPIError, match="immutable canonical identity"):
         with conn.begin_nested():
             conn.exec_driver_sql(f"DELETE FROM {SOURCE} WHERE id='suffix'")
@@ -192,6 +200,42 @@ def test_exact_suffix_rebinds_foreign_keys_and_rollback_restores_oid(identity_da
     switch.rollback()
     assert conn.scalar(text(f"SELECT '{SOURCE}'::regclass::oid")) == stage["old_oid"]
     assert conn.scalar(text(f"SELECT '{STAGED}'::regclass::oid")) == stage["new_oid"]
+    assert conn.scalar(text(f"SELECT to_regclass('{PREVIOUS}') IS NULL"))
+
+
+@pytest.mark.parametrize("statement", [
+    f"ALTER TABLE {SOURCE} ADD CONSTRAINT unrelated CHECK (series_id > 0)",
+    f"ALTER TABLE {SOURCE} ADD CONSTRAINT {BOOK_CHECK} CHECK (true)",
+    RESERVE_IDS + " NOT VALID",
+    RESERVE_IDS + " NO INHERIT",
+    "CREATE TABLE market.book_segment_sessions(session_id text)",
+    "CREATE TABLE market.cold_fact_locators(id varchar(64) CONSTRAINT ck_cold_fact_locators_reserved_book_id "
+    "CHECK (left(id,5) <> 'l2p1_'))",
+])
+def test_registry_rejects_unreviewed_checks_or_missing_reservation(identity_database, statement):
+    conn, identity = identity_database
+    conn.exec_driver_sql(statement)
+    with pytest.raises(RuntimeError, match="cold_identity_unreviewed_check_constraints"):
+        prepare_identity_suffix(conn, expected_database=identity, cutoff=DAY)
+    assert conn.scalar(text(f"SELECT to_regclass('{STAGED}') IS NULL"))
+
+
+@pytest.mark.parametrize("reserve_after_staging", [False, True])
+def test_registry_swap_refuses_stale_or_stripped_reservation(identity_database, reserve_after_staging):
+    conn, identity = identity_database
+    parameters = {"expected_database": identity, "cutoff": DAY}
+    if not reserve_after_staging:
+        conn.exec_driver_sql(RESERVE_IDS)
+    stage = prepare_identity_suffix(conn, **parameters)
+    if reserve_after_staging:
+        conn.exec_driver_sql(RESERVE_IDS)
+    else:
+        conn.exec_driver_sql(f"ALTER TABLE {STAGED} DROP CONSTRAINT {BOOK_CHECK}")
+    conn.exec_driver_sql("DROP TABLE market.fact_versions_prefix")
+    _fence(conn)
+    with pytest.raises(RuntimeError, match="cold_identity_staged_check_constraints_changed"):
+        swap_identity_suffix(conn, **parameters)
+    assert conn.scalar(text(f"SELECT '{SOURCE}'::regclass::oid")) == stage["old_oid"]
     assert conn.scalar(text(f"SELECT to_regclass('{PREVIOUS}') IS NULL"))
 
 
