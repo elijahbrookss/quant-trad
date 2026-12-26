@@ -530,6 +530,7 @@ class BookCertificationScope:
 
     def __init__(self, session, *, day, version, store):
         self.session, self.version, self.store = session, version, store
+        self.reader = day is None
         self.pending = None if day is None else session.scalar(text("""
             SELECT s.manifest_id FROM market.book_segments s
             WHERE s.storage_day=:day AND NOT EXISTS (
@@ -541,7 +542,7 @@ class BookCertificationScope:
     def load(self, manifest_id):
         from .book_segments import _raw_scope, committed_segment
 
-        segment = committed_segment(self.session, manifest_id=manifest_id, store=self.store)
+        segment = committed_segment(self.session, manifest_id=manifest_id, store=self.store, reader=self.reader)
         raw, mapped = _raw_scope(self.session, segment, manifest_id)
         if any(raw[field] != getattr(segment, field) for field in (
                 "connection_epoch", "first_receive_ordinal", "last_receive_ordinal")):

@@ -133,9 +133,26 @@ _SELECT = """
 """
 
 
-def committed_segment(session, *, manifest_id, store=None):
-    row = session.execute(text(_SELECT + " WHERE s.manifest_id=:id"),
-                          {"id": manifest_id}).mappings().one_or_none()
+def _manifest_row(session, manifest_id, *, reader):
+    statement = text(_SELECT + " WHERE s.manifest_id=:id")
+    params = {"id": manifest_id}
+    if reader:
+        conn = session.connection()
+        if conn.get_isolation_level() == "READ COMMITTED":
+            # Buffer one immutable row (ownership, digest and bytes together).
+            # Release only locks acquired by this SELECT before decoding or
+            # replay. Use Core so no pending ORM write can flush inside it.
+            # Stronger snapshots, admission and maintenance keep their locks.
+            conn.exec_driver_sql("SAVEPOINT qt_book_body_read")
+            row = conn.execute(statement, params).mappings().one_or_none()
+            conn.exec_driver_sql("ROLLBACK TO SAVEPOINT qt_book_body_read")
+            conn.exec_driver_sql("RELEASE SAVEPOINT qt_book_body_read")
+            return row
+    return session.execute(statement, params).mappings().one_or_none()
+
+
+def committed_segment(session, *, manifest_id, store=None, reader=False):
+    row = _manifest_row(session, manifest_id, reader=reader)
     return _read(row, store) if row else None
 
 
@@ -303,7 +320,9 @@ def rows_by_id(session, ids, store_factory):
             groups[row.manifest_id].add(batch[row.idx-1])
     found = {}
     for manifest, selected in groups.items():
-        row = session.execute(text(_SELECT+" WHERE s.manifest_id=:id"), {"id": manifest}).mappings().one()
+        row = _manifest_row(session, manifest, reader=True)
+        if row is None:
+            raise RuntimeError("book_identity_missing")
         seg = _read(row, store_factory() if row["retired"] else None)
         for record in seg.records:
             if record.fact_version_id in selected:

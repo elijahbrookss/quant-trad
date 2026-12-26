@@ -2394,6 +2394,15 @@ The last transaction must still confirm coverage, current objects, authority,
 pins and placement. A failed lock or file check leaves the hot owner intact.
 The subsequent identity cleanup applies to previously registered versions.
 
+Exact position reads and one-manifest research replay under `READ COMMITTED`
+fetch ownership, digest, contract and any hot bytes in one statement. A
+read-only savepoint releases just that query's new locks before the reader
+decodes the bytes or replays the book. A handoff can then proceed during
+CPU work. The reader still verifies the captured digest, directory and
+contract. Each later lookup resolves the current owner again. Earlier
+caller locks, stronger snapshots, streaming scans, writes and maintenance
+certification retain their transaction boundaries.
+
 The day plan reports book counts and bytes separately from generic pages.
 It can reject an oversized minimum. Only the distinct current-object pass
 can admit the whole scope. Never infer physical space from a row count.

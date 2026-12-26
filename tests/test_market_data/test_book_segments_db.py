@@ -78,3 +78,58 @@ def test_first_new_day_allows_an_existing_parent_reader(storage, tmp_path, monke
                 assert segments.admit_segment(writer, **f.items[0])[0]
     with storage.database.session() as session:
         assert not segments.admit_segment(session, **f.items[0])[0]
+
+
+def test_buffered_reads_yield_parent_before_decode_without_ending_caller_transaction(storage, tmp_path, monkeypatch):
+    from market_data.canonical_storage import record_from_storage_row
+    from portal.backend.service.storage.repos.market_structure import BookCertificationScope
+
+    f = _fixture(storage, tmp_path, monkeypatch)
+    with storage.database.session() as writer:
+        segments.admit_segment(writer, **f.items[0])
+    reader = PostgresCanonicalFactStorageRepository(object_store_factory=lambda: f.store)
+    key = event_id(*fact_position(f.facts[0]))
+    decode = segments._read
+    seen = []
+
+    def check_unlocked(row, store=None):
+        with storage.database.session() as other:
+            other.execute(text("LOCK TABLE ONLY market.book_segment_bodies IN ACCESS EXCLUSIVE MODE NOWAIT"))
+        seen.append(row["manifest_id"])
+        return decode(row, store)
+
+    monkeypatch.setattr(segments, "_read", check_unlocked)
+    with storage.database.session() as session:
+        tx = session.scalar(text("SELECT txid_current()"))
+        session.execute(text("CREATE TEMP TABLE caller_state AS SELECT 7 AS n"))
+        row = reader.read_rows_by_ids(session, [key])[key]
+        assert record_from_storage_row(row).fact == f.facts[0]
+        scope = BookCertificationScope(session, day=None, version=None, store=f.store)
+        segment, _, _ = scope.load(f.manifests[0])
+        assert segment.records[0].fact == f.facts[0]
+        assert seen == [f.manifests[0]] * 2
+        assert session.scalar(text("SELECT txid_current()")) == tx
+        assert session.scalar(text("SELECT n FROM caller_state")) == 7
+
+
+def test_buffered_reads_preserve_prior_locks_stronger_snapshots_and_admission(storage, tmp_path, monkeypatch):
+    f = _fixture(storage, tmp_path, monkeypatch)
+    with storage.database.session() as writer:
+        segments.admit_segment(writer, **f.items[0])
+    reader = PostgresCanonicalFactStorageRepository(object_store_factory=lambda: f.store)
+    key = event_id(*fact_position(f.facts[0]))
+    held = text("""
+        SELECT EXISTS(SELECT FROM pg_locks WHERE pid=pg_backend_pid() AND granted
+                      AND relation='market.book_segment_bodies'::regclass AND mode='AccessShareLock')
+    """)
+    with storage.database.session() as session:
+        session.execute(text("SELECT 1 FROM ONLY market.book_segment_bodies LIMIT 1"))
+        assert key in reader.read_rows_by_ids(session, [key])
+        assert session.scalar(held)
+    with storage.database.session() as session:
+        session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+        assert key in reader.read_rows_by_ids(session, [key])
+        assert session.scalar(held)
+    with storage.database.session() as session:
+        assert not segments.admit_segment(session, **f.items[0])[0]
+        assert session.scalar(held)
