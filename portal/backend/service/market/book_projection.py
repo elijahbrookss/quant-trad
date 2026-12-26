@@ -10,6 +10,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from data_providers.streams.coinbase import CoinbaseMessageParser
 from data_providers.streams.contracts import CanonicalMarketEvent
+from market_data.market_state import ResponsePoint
 from market_data.order_book import (
     BookLifecycle, BookQualityEvidence, BookSourcePosition, BookValidityIntervalVersion,
     BookStateView, BookCheckpointFact, L2ProductContract, L2SnapshotFact,
@@ -121,7 +122,7 @@ class BookProjection:
     batches: list[L2MutationBatchFact]
     validity: list[BookValidityIntervalVersion]
     checkpoints: list[BookCheckpointFact]
-    states: list[BookStateView]
+    states: list[BookStateView | ResponsePoint]
     book_quality: list[BookQualityEvidence]
     direct_quality: list[Mapping[str, Any]]
     interval_by_position: dict[tuple[int, int], str]
@@ -149,7 +150,7 @@ def reduce_frames(
     reducer: Level2BookReconstructor, records: Sequence[RawStreamRecord], *,
     before=(), after=(), last_sequence_num=None, terminal=False,
     stored=None, previous_clock=None, include_states=True, check_delta=None,
-    skip_through=None, hydrate=None,
+    skip_through=None, hydrate=None, quote_selection=None,
 ) -> BookProjection:
     first = records[0]
     contract = reducer.contract
@@ -222,7 +223,10 @@ def reduce_frames(
         book_checkpoints.extend(result.checkpoints)
         book_quality.extend(result.quality)
         if include_states and result.state is not None:
-            valid_states.append(result.state)
+            if quote_selection is None:
+                valid_states.append(result.state)
+            else:
+                quote_selection.append(valid_states, result.state)
 
     def boundary(method, **kwargs):
         result = getattr(reducer, method)(**kwargs)
@@ -787,7 +791,7 @@ def prefix_hash(previous, digest):
     return hashlib.sha256(((previous or "") + digest).encode("ascii")).hexdigest()
 
 
-def _verify_segment(scope, manifest_id, *, include_states, continuation=None):
+def _verify_segment(scope, manifest_id, *, include_states, continuation=None, quote_selection=None):
     from market_data.book_certification import unpack_book_contract
 
     store = scope.store
@@ -813,7 +817,7 @@ def _verify_segment(scope, manifest_id, *, include_states, continuation=None):
     sequences = []
     highwater = prefix.get("sequence_highwater")
     project = reduce_frames(
-        reducer, frames, stored=evidence, include_states=include_states,
+        reducer, frames, stored=evidence, include_states=include_states, quote_selection=quote_selection,
         hydrate=_delivery_lookup(
             reducer, highwater, store, lambda seq: scope.prior_segments(segment, sequence=seq), sequences,
         ),
@@ -914,7 +918,8 @@ def _delivery_manifests(rows, delivery, marker):
     return selected
 
 
-def certified_window(repository, *, definition_id, session_id, store, window, delivery=None, quote_retry=None):
+def certified_window(repository, *, definition_id, session_id, store, window, delivery=None, quote_retry=None,
+                     quote_selection=None):
     """Use the same verifier for a research window or an exact decision slice."""
     marker = repository.book_interruption(
         session_id=session_id, through_manifest_id=delivery.through_manifest_id if delivery else None)
@@ -950,7 +955,7 @@ def certified_window(repository, *, definition_id, session_id, store, window, de
         # the caller calculates features or reopens a frozen result.
         with repository.book_replay_scope(**scope_args) as scope:
             segment, project, frames, reducer, actual = _verify_segment(
-                scope, manifest_id, include_states=True, continuation=continuation,
+                scope, manifest_id, include_states=True, continuation=continuation, quote_selection=quote_selection,
             )
             if segment.definition_id != definition_id or segment.session_id != session_id or actual != expected:
                 raise RuntimeError("market_book_window_receipt_changed")

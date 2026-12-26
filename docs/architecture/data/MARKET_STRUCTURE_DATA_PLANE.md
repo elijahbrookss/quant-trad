@@ -1582,10 +1582,23 @@ the same revisions even after physical retirement. A late flow cannot fill
 a previously empty selection. Reconcile every eligible flow with its exact
 trades before using the existing directional one-second response formula.
 
-The isolated path limits fresh states to one minute and 250,000 total
-levels, and selects at most 50,000 rows per input series. Exceeding a
-limit refuses the decision before reservation. Never silently split the
-decision. The same canonical transaction writes quotes and responses.
+During retained replay keep the full ladder for the latest quote candidate
+per UTC second in each spool. Use the same effective-time and source-position
+ordering as the quote selector. Keep every other valid state in source
+order with its clocks, identity, validity, hash, valuation, midpoint and
+exact ten-basis-point bid and ask notionals. The response formula needs
+only those values. It can still choose any eligible pre-trade, trough or
+post-trade state. A compact input can never supply a quote. Ordinary
+research replay keeps the original full views.
+
+The retained selection budget remains 250,000 ladder entries. Charge every
+retained candidate plus the incoming full view before displacing a winner
+or reducing a losing view. The budget spans the whole decision including
+carry. This bounds retained ladders, not total process memory or cumulative
+levels visited. Keep the one-minute effective span for fresh states and
+50,000 rows per input series. Exceeding a limit refuses the decision before
+reservation. Never silently split it. The same canonical transaction writes
+quotes and responses.
 The last `response_count` IDs in a completed response decision are its
 exact committed response versions, including unchanged versions. The
 receipt does not establish delivery to a consumer.

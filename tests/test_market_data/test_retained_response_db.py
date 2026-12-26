@@ -27,7 +27,7 @@ from tests.test_market_data.test_source_only_book_db import _capture, _make_book
 pytestmark = pytest.mark.db
 
 
-def _response_source(storage, tmp_path, monkeypatch, *, ends, late=False, terminal=True):
+def _response_source(storage, tmp_path, monkeypatch, *, ends, late=False, terminal=True, deep=False):
     flow = _flow_fixture(storage, tmp_path, monkeypatch)
     feature_id = storage.repo.register_series(instrument_id="storage-fixture", fact_type="market.trade_flow_feature",
         contract_version="market.trade_flow_feature.v1", timeframe_seconds=1)
@@ -66,12 +66,18 @@ def _response_source(storage, tmp_path, monkeypatch, *, ends, late=False, termin
     def capture(f, root):
         events = [(1, "10"), (1.4, "9"), (1.6, "4"), (2.2, "7")]
 
+        if deep:
+            events.extend((2.2 + i * 0.16, str(7 + i % 2)) for i in range(1, 351))
+
         def entries(first, last, clock):
             for ordinal in range(first, last + 1):
                 seconds, depth = events[ordinal - 1]
                 levels = [("bid", "99.98", depth)]
                 if ordinal == 1:
                     levels.append(("offer", "100.02", "11"))
+                    if deep:
+                        levels.extend(("bid", f"{99.97 - i/100:.2f}", "1") for i in range(687))
+                        levels.extend(("offer", f"{100.03 + i/100:.2f}", "1") for i in range(736))
                 kind = "snapshot" if ordinal == 1 else "update"
                 clock.setattr(raw, "BASE", flow.start + timedelta(seconds=seconds - ordinal))
                 yield ordinal, "l2_data", ordinal - 1, kind, levels
@@ -262,3 +268,51 @@ def test_response_owner_keeps_original_spool_decisions(storage, tmp_path, monkey
             computed_at=datetime.fromisoformat(pin["response"]["computed_at"])))
     actual = storage.repo.read_facts(series_id=series, start=flow.start, end=flow.start+timedelta(seconds=5))
     assert [row.fact for row in actual] == [canonicalize_response_feature(row) for row in expected]
+
+
+def test_response_deep_spool_matches_all_full_book_outputs(storage, tmp_path, monkeypatch):
+    from market_data.canonical_adapters import (
+        DERIVED_MARKET_STATE_SOURCE, canonicalize_bbo_feature, canonicalize_depth_feature,
+    )
+    from market_data.market_state import ResponsePoint, derive_book_features
+
+    f, flow, feature, day, scope, archive = _response_source(
+        storage, tmp_path, monkeypatch, ends=(354,), deep=True)
+    assert _archive_day(archive, day)["status"] == "partition_verified"
+    _placement(monkeypatch, storage.today - timedelta(days=1))
+    span, = f.service.certified_book_spans(**scope)
+    assert sum(len(s.bids) + len(s.asks) for s in span.states) == 504_450
+    _, valuation = unpack_book_contract(book_contract(f.claim))
+    config = f.claim.config
+    owner = dict(session_id=f.claim.session_id, storage_root=tmp_path)
+    responses = f.repo._retained_book_responses
+
+    def compare(states, **options):
+        assert len(states) == len(span.states)
+        assert sum(isinstance(s, ResponsePoint) for s in states) == 296
+        for actual, original in zip(states, span.states, strict=True):
+            assert (actual.source_position, actual.state_hash, actual.known_at, actual.effective_at) == (
+                original.source_position, original.state_hash, original.known_at, original.effective_at)
+        return responses(states, **options)
+
+    monkeypatch.setattr(f.repo, "_retained_book_responses", compare)
+    receipt = f.service.advance_book_quotes(**owner)
+    assert receipt["response_count"] == 1
+    assert f.service.retain_book_quotes(**owner, ordinal=1) == receipt
+    pin = f.repo.book_quote_context(session_id=f.claim.session_id, ordinal=1)[2][1, False]
+    bbo, depth = derive_book_features(
+        span.states, contract=valuation, bbo_series_id=config["bbo_series_id"],
+        depth_series_id=config["depth_series_id"], computed_at=datetime.fromisoformat(pin["decision"]["computed_at"]))
+    response = derive_response_features(
+        span.states, [flow.trades[0]], [feature], contract=valuation, series_id=config["response_feature_series_id"],
+        computed_at=datetime.fromisoformat(pin["response"]["computed_at"]))
+    assert (len(bbo), len(depth), len(response)) == (58, 174, 1)
+    ids = set()
+    for expected, adapter in ((bbo, canonicalize_bbo_feature), (depth, canonicalize_depth_feature),
+                              (response, canonicalize_response_feature)):
+        actual = storage.repo.read_facts(series_id=expected[0].series_id, start=flow.start,
+                                         end=flow.start + timedelta(seconds=61))
+        ids.update(row.fact_version_id for row in actual)
+        assert {row.fact.row_hash for row in actual} == {
+            adapter(item, source=DERIVED_MARKET_STATE_SOURCE).row_hash for item in expected}
+    assert len(ids) == 233 and ids == set(receipt["versions"])

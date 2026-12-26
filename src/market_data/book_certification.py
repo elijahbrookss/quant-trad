@@ -3,7 +3,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 
-from .market_state import MarketStateValuationContract
+from .market_state import MarketStateValuationContract, ResponsePoint
 from .stream_enrollment import BookDeliveryRelease
 from .order_book import (
     BOOK_RECONSTRUCTION_VERSION,
@@ -23,7 +23,7 @@ class CertifiedBookSpan:
     first_received_at: datetime
     last_received_at: datetime
     known_at: datetime
-    states: tuple[BookStateView, ...]
+    states: tuple[BookStateView | ResponsePoint, ...]
     closures: tuple[BookValidityIntervalVersion, ...]
     max_commit_seq: int
     source_hash: str

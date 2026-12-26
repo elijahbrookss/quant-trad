@@ -71,6 +71,8 @@ from market_data.market_state import (
     DepthFeatureFact,
     MarketStateValuationContract,
     derive_basis_features,
+    ResponsePoint,
+    RetainedBookSelection,
     derive_book_features,
     derive_derivative_state_features,
     derive_response_features,
@@ -302,7 +304,7 @@ def retained_book_features(
     ):
         raise ValueError("market_book_delivery_carry_invalid")
 
-    def accepted_states() -> Iterator[BookStateView]:
+    def accepted_states() -> Iterator[BookStateView | ResponsePoint]:
         chain = decision.previous_prefix_hash
         previous = None
         pending = carry
@@ -2733,12 +2735,15 @@ class MarketStructureService:
 
         def read():
             nonlocal unfinished
-            count = levels = 0
+            count = 0
+            _, valuation = unpack_book_contract(contract)
+            selection = RetainedBookSelection(contract=valuation, max_levels=RESPONSE_MAX_LEVELS)
             replay = carry is not None
             after, prefix = decision.previous_manifest_id, decision.previous_prefix_hash
             for span in self.certified_book_spans(definition_id=contract["definition_id"], session_id=session_id,
                                                   storage_root=storage_root, delivery=decision,
-                                                  _quote_retry=ordinal if saved is not None else None):
+                                                  _quote_retry=ordinal if saved is not None else None,
+                                                  _quote_selection=selection):
                 count += len(span.states)
                 if count > MAX_EVENTS:
                     raise ValueError("market_book_quote_limit: reduce selected range")
@@ -2747,9 +2752,6 @@ class MarketStructureService:
                 if replay:
                     replay = span.manifest_id != carry.through_manifest_id
                 else:
-                    levels += sum(len(s.bids) + len(s.asks) for s in span.states)
-                    if levels > RESPONSE_MAX_LEVELS:
-                        raise ValueError("book_response_limit: reduce selected range")
                     response_states.extend(span.states)
                 for state in span.states:
                     due = state.effective_at.astimezone(UTC).replace(microsecond=0) + timedelta(seconds=1)
@@ -2779,7 +2781,7 @@ class MarketStructureService:
     def certified_book_spans(
         self, *, definition_id: str, session_id: str, storage_root: Path = DEFAULT_STORAGE_ROOT,
         window: dict | None = None, delivery: BookDeliveryRange | None = None,
-        _quote_retry: int | None = None,
+        _quote_retry: int | None = None, _quote_selection: RetainedBookSelection | None = None,
     ) -> Iterator[CertifiedBookSpan]:
         """Stream a verified prefix of one managed book without generating research outputs."""
         from .book_projection import VERIFIER_VERSION, certified_projections, certified_window, prefix_hash
@@ -2788,7 +2790,7 @@ class MarketStructureService:
         scope = dict(definition_id=definition_id, session_id=session_id, store=store)
         projections = (certified_projections(self.repository, **scope) if window is None and delivery is None else
                        certified_window(self.repository, **scope, window=window, delivery=delivery,
-                                        quote_retry=_quote_retry))
+                                        quote_retry=_quote_retry, quote_selection=_quote_selection))
         chain = None
         for segment, project, records, _, high_water, at in projections:
             chain = project.prefix_hash or prefix_hash(chain, segment.digest)

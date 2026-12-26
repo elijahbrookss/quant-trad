@@ -268,3 +268,39 @@ def test_timer_carries_earlier_position_even_when_tail_has_older_effective_time(
 def test_incomplete_delivery_bounds_are_not_an_empty_decision(spans, changes):
     with pytest.raises(ValueError, match="bounds_invalid"):
         _range(spans[:1], **changes)
+
+
+def test_retained_ladder_budget_charges_peak_and_preserves_ties_and_late_updates(spans):
+    from market_data.market_state import ResponsePoint, RetainedBookSelection, select_book_states
+
+    _, contract = unpack_book_contract(_contract())
+    first, tied, late = (s.states[0] for s in spans[:3])
+    assert first.effective_at == tied.effective_at > late.effective_at
+    width = len(first.bids) + len(first.asks)
+    for incoming in (tied, late):
+        # The incoming view and the old winner coexist before reduction,
+        # whether the incoming state wins or loses.
+        selection = RetainedBookSelection(contract=contract, max_levels=2 * width - 1)
+        states = []
+        selection.append(states, first)
+        with pytest.raises(ValueError, match="book_response_limit"):
+            selection.append(states, incoming)
+        assert states == [first]
+
+    selection = RetainedBookSelection(contract=contract, max_levels=2 * width)
+    states = []
+    for state in (first, tied, late):
+        selection.append(states, state)
+    assert selection.remaining == width
+    assert states[1] is tied
+    assert isinstance(states[0], ResponsePoint) and isinstance(states[2], ResponsePoint)
+    assert select_book_states(states, contract=contract, computed_at=_at(1000)) == {_at(0): tied}
+    with pytest.raises(ValueError, match="candidate_missing"):
+        select_book_states(states[:1], contract=contract, computed_at=_at(1000))
+
+    # A carried spool cannot displace a fresh spool's winner or reset its budget.
+    fresh = []
+    selection.append(fresh, late)
+    assert fresh == [late] and selection.remaining == 0
+    with pytest.raises(ValueError, match="book_response_limit"):
+        selection.append([], first)
