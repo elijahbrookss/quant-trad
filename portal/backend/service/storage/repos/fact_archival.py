@@ -730,7 +730,7 @@ class PostgresCanonicalFactArchiveRepository:
             raise ValueError("canonical_archive_storage_day_invalid")
         return day
 
-    def _lock(self, session, day, *, statement_timeout_ms=None):
+    def _lock(self, session, day, *, statement_timeout_ms=None, book_input=False):
         self._day(day)
         self._check_budget()
         timeout = statement_timeout_ms if statement_timeout_ms is not None else self.statement_timeout_ms
@@ -743,8 +743,11 @@ class PostgresCanonicalFactArchiveRepository:
         ), {"name": f"quant-trad:canonical-archive:{day.isoformat()}"}).scalar_one()
         if not acquired:
             raise MarketStorageLifecycleBusyError(f"canonical_archive_partition_busy: storage_day={day}")
+        # A retained input never changes the partition. Match hot writers'
+        # SHARE lock while still fencing every transition of the day state.
+        lock = "SHARE" if book_input else "UPDATE"
         row = session.execute(text(
-            "SELECT * FROM market.fact_retention_partitions WHERE storage_day=:day FOR UPDATE"
+            f"SELECT * FROM market.fact_retention_partitions WHERE storage_day=:day FOR {lock}"
         ), {"day": day}).mappings().one_or_none()
         if row is None:
             raise RuntimeError(f"canonical_archive_partition_unknown: storage_day={day}")

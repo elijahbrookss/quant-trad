@@ -27,7 +27,8 @@ from tests.test_market_data.test_source_only_book_db import _capture, _make_book
 pytestmark = pytest.mark.db
 
 
-def _response_source(storage, tmp_path, monkeypatch, *, ends, late=False, terminal=True, deep=False, tail_us=None):
+def _response_source(storage, tmp_path, monkeypatch, *, ends, late=False, terminal=True, deep=False, tail_us=None,
+                     source_day=None):
     flow = _flow_fixture(storage, tmp_path, monkeypatch)
     feature_id = storage.repo.register_series(instrument_id="storage-fixture", fact_type="market.trade_flow_feature",
         contract_version="market.trade_flow_feature.v1", timeframe_seconds=1)
@@ -91,7 +92,7 @@ def _response_source(storage, tmp_path, monkeypatch, *, ends, late=False, termin
                          terminal=terminal and end == len(events))
             after = end
 
-    day, reader, _, _, _, scope = _prepare_day(storage, f, tmp_path, monkeypatch, False, capture=capture)
+    day, reader, _, _, _, scope = _prepare_day(storage, f, tmp_path, monkeypatch, False, capture=capture, day=source_day)
     monkeypatch.setattr(market_structure, "canonical_fact_storage_repository", reader)
     monkeypatch.setattr(market_structure, "market_data_repo", storage.repo)
     archive = PostgresCanonicalFactArchiveRepository(

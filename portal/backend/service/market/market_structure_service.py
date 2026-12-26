@@ -2632,7 +2632,8 @@ class MarketStructureService:
             with contextlib.suppress(Exception):
                 self.repository.release(claim)
 
-    def advance_book_quotes(self, *, session_id: str, storage_root: Path) -> dict | None:
+    def advance_book_quotes(self, *, session_id: str, storage_root: Path,
+                            publish_source: bool = False) -> dict | None:
         """Resolve at most one retained quote decision for this explicit source owner."""
         from .book_projection import VERIFIER_VERSION
 
@@ -2653,7 +2654,16 @@ class MarketStructureService:
                 timer = replace(prior, previous_manifest_id=head.unfinished["after"],
                                 previous_prefix_hash=head.unfinished["prefix"], computed_at=head.computed)
                 return self.retain_book_quotes(**target, ordinal=head.ordinal + 1, decision=timer)
-            raise RuntimeError("market_book_quote_source_uncertified")
+            if publish_source is True:
+                # Publish only this original spool, then sample both clocks
+                # again after commit. A concurrent decision gets its own turn.
+                self.repository.publish_book_quote_source(**target, day=head.storage_day, manifest_id=head.manifest_id)
+                fresh = self.repository.book_quote_head(session_id=session_id, verifier=VERIFIER_VERSION)
+                if (fresh.ordinal, fresh.manifest_id) != (head.ordinal, head.manifest_id):
+                    raise RuntimeError("market_book_quote_head_changed")
+                head = fresh
+            if not head.prefix or not head.source_at:
+                raise RuntimeError("market_book_quote_source_uncertified")
         if head.source_at > head.cutoff or (head.interruption and (
             head.interrupted_digest != head.digest or head.interrupted_at > head.cutoff
         )):

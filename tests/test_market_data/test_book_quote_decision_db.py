@@ -102,6 +102,8 @@ def test_no_quote_authority_for_source_only_session(storage, managed, tmp_path):
     with pytest.raises(ValueError, match="retained_contract_required"):
         managed.service.advance_book_quotes(session_id=managed.claim.session_id, storage_root=tmp_path)
     with pytest.raises(ValueError, match="retained_contract_required"):
+        managed.service.advance_book_quotes(session_id=managed.claim.session_id, storage_root=tmp_path, publish_source=True)
+    with pytest.raises(ValueError, match="retained_contract_required"):
         managed.service.retain_book_quotes(session_id=managed.claim.session_id, ordinal=1, storage_root=tmp_path)
 
 
@@ -577,7 +579,7 @@ def test_due_timer_uses_its_own_cut_while_next_spool_waits(storage, quotes, tmp_
     assert f.service.retain_book_quotes(**owner, ordinal=1, decision=initial)["versions"] == []
     monkeypatch.setattr(book_segments, "current_fact_storage_day", market_data.current_fact_storage_day)
     _capture(f, tmp_path, [UPDATE], ordinal=1, terminal=True)
-    timer = f.service.advance_book_quotes(**owner)
+    timer = f.service.advance_book_quotes(**owner, publish_source=True)
     assert timer["inserted"] == 4 and "response_count" not in timer
     with pytest.raises(RuntimeError, match="source_uncertified"):
         f.service.advance_book_quotes(**owner)

@@ -666,16 +666,26 @@ def _book_position_from_material(value: Mapping[str, Any]) -> BookSourcePosition
 class BookCertificationScope:
     """Bounded replay inputs under the existing maintenance transaction."""
 
-    def __init__(self, session, *, day, version, store):
+    def __init__(self, session, *, day, version, store, retained_input=None):
         self.session, self.version, self.store = session, version, store
         self.reader = day is None
-        self.pending = None if day is None else session.scalar(text("""
+        self.pending = None
+        if self.reader:
+            return
+        params = {"day": day, "v": version}
+        target = ""
+        if retained_input is not None:
+            params["sid"], params["id"] = retained_input
+            target = """AND s.manifest_id=:id AND s.session_id=:sid AND EXISTS (
+                SELECT FROM market.book_segment_sessions b
+                WHERE b.session_id=s.session_id AND b.contract->>'delivery'='retained')"""
+        self.pending = session.scalar(text(f"""
             SELECT s.manifest_id FROM market.book_segments s
-            WHERE s.storage_day=:day AND NOT EXISTS (
+            WHERE s.storage_day=:day {target} AND NOT EXISTS (
                 SELECT FROM market.book_segment_certificates c
                 WHERE c.manifest_id=s.manifest_id AND c.verifier_version=:v AND c.digest=s.digest)
             ORDER BY s.session_id,s.connection_epoch,s.first_receive_ordinal LIMIT 1
-        """), {"day": day, "v": version})
+        """), params)
 
     def load(self, manifest_id):
         from .book_segments import _raw_scope, committed_segment
@@ -5112,11 +5122,17 @@ class PostgresMarketStructureRepository:
                     value = max(value, max((row["market_commit_seq"] for row in rows if row[field] == expected), default=0))
         return int(value)
 
+    def publish_book_quote_source(self, *, session_id, storage_root, day, manifest_id):
+        """Certify an explicit retained input without sealing or transferring authority."""
+        from .book_segment_retention import publish_retained_input
+
+        publish_retained_input(db, storage_root=storage_root, day=day, session_id=session_id, manifest_id=manifest_id)
+
     def book_quote_head(self, *, session_id, verifier):
         """One statement snapshot. Never hold it during verification or feature writes."""
         with db.session() as session:
             head = session.execute(text("""
-                SELECT s.manifest_id,s.digest,c.receipt->>'prefix_hash' AS prefix,
+                SELECT s.manifest_id,s.storage_day,s.digest,c.receipt->>'prefix_hash' AS prefix,
                        CAST(c.receipt->>'known_at' AS timestamptz) AS source_at,
                        (SELECT max(high.max_commit_seq) FROM market.book_segments high
                         WHERE high.series_id=b.series_id) AS ceiling,

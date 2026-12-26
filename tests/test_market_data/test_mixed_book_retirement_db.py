@@ -29,10 +29,10 @@ def _check_reference(storage, identity):
         session.execute(text("INSERT INTO probe VALUES(:id)"), {"id": identity})
 
 
-def _prepare_day(storage, managed, tmp_path, monkeypatch, ordinary, *, split=False, capture=None):
+def _prepare_day(storage, managed, tmp_path, monkeypatch, ordinary, *, split=False, capture=None, day=None):
     f = managed
     monkeypatch.setenv("MARKET_STRUCTURE_STORAGE_ROOT", str(tmp_path))
-    day = storage.today - timedelta(days=16)
+    day = day or storage.today - timedelta(days=16)
     _placement(monkeypatch, day)
     monkeypatch.setattr(book_segments, "current_fact_storage_day", market_data.current_fact_storage_day)
     reader = PostgresCanonicalFactStorageRepository(object_store_factory=lambda: f.store,

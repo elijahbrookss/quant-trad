@@ -772,11 +772,12 @@ def _restore_previous(scope, segment, product, previous):
     return reducer
 
 
-def certify_next_book_segment(session, *, store, day, continuation=None):
+def certify_next_book_segment(session, *, store, day, continuation=None, retained_input=None):
     """Certify one immutable source span. The maintenance caller owns commit."""
     from ..storage.repos.market_structure import BookCertificationScope
 
-    scope = BookCertificationScope(session, day=day, store=store, version=VERIFIER_VERSION)
+    scope = BookCertificationScope(session, day=day, store=store, version=VERIFIER_VERSION,
+                                   retained_input=retained_input)
     if scope.pending is None:
         return None
     segment, _, _, reducer, receipt = _verify_segment(

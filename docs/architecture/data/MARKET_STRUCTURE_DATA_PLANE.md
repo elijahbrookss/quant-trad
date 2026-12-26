@@ -1685,8 +1685,30 @@ an interruption detected before an existing pin. Only an exact recorded
 decision may replay the prior absence of a marker for that endpoint. The
 next decision must account for the new marker. Ordinary unpinned replay
 still requires every applicable marker visible by its requested cutoff.
-This caller does not dispatch work, schedule certification or authorize
-consumption.
+In isolated qualification, an explicit `publish_source=True` lets this
+caller certify just its next missing original spool. It still resumes a
+pending decision first. A due timer on an earlier certified cut can close
+before the new publication. Default calls still wait for certification.
+
+Require the configured and saved movement gates, authorized archive root,
+capacity reserve and cold directory placement. Even an open day with no
+ordinary Facts has a registered partition from source admission. A missing
+registration stops publication. Take the usual lifecycle and archive day
+fences. Share the partition row with hot inserts while excluding any
+change of day state. Do not seal the day or change its authority.
+
+Use the same source verifier, immutable object, byte check and certificate
+transaction as normal maintenance. Resample the decision clocks after that
+commit. Stop if a competing decision advanced the head. If the process
+exits between publication and the first pin, the certificate survives
+and the next attempt takes a fresh decision. A committed pin still fixes
+the retry. Whole-day verification reuses the certificate and retains all
+current custody checks.
+
+No collector, spool acknowledgement, scheduling loop or consumer invokes
+this step. Enrollment stays closed. Before dispatch, prove timely progress
+outside the capture loop and recover the oldest outstanding owner across
+successive sessions.
 
 Before enabling delivery, the producer must retain the actual decision
 boundaries and delivered BBO and depth revisions, and compute response from

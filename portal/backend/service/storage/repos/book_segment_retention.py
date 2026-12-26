@@ -14,12 +14,48 @@ def has_segments(session, day):
         "SELECT EXISTS(SELECT FROM market.book_segments WHERE storage_day=:day)"), {"day": day})
 
 
-def publish_next(archive, session, day, continuation):
+def publish_retained_input(database, *, storage_root, day, session_id, manifest_id):
+    """Publish one immutable spool into the existing generation, leaving hot authority untouched."""
+    from core.settings import get_settings
+    from core.storage_mounts import configured_archive_root
+    from market_data.archive import FilesystemRawArchiveObjectStore
+    from ..history_policy import _archive_policy, _read
+    from .cold_history import cold_layout_active
+    from .fact_archival import PostgresCanonicalFactArchiveRepository
+    from .fact_retention import archive_admission_blockers, canonical_fact_retention_repository
+
+    lifecycle = get_settings().market_data_lifecycle
+    policy = lifecycle.canonical_retention
+    if not (lifecycle.enabled and lifecycle.execution_enabled and policy.execution_enabled):
+        raise RuntimeError("market_book_publication_disabled")
+    root = Path(storage_root).expanduser().resolve(strict=True)
+    if root != configured_archive_root().resolve(strict=True) or not (root / "objects").is_dir():
+        raise RuntimeError("market_book_publication_root_changed")
+    archive = PostgresCanonicalFactArchiveRepository(
+        database=database, object_store=FilesystemRawArchiveObjectStore(root / "objects"),
+        temporary_directory=root / "canonical-staging", statement_timeout_ms=policy.execution_statement_timeout_ms)
+    with database.session() as session:
+        partition = archive._lock(session, day, book_input=True)
+        if partition["state"] not in ("open", "sealed") or not cold_layout_active(session):
+            raise RuntimeError("market_book_publication_authority_changed")
+        require_directory_placement(session)
+        saved, _ = _read(session)
+        if saved is None or not saved.movement_enabled:
+            raise RuntimeError("market_book_publication_disabled")
+        policy = _archive_policy(session, saved, policy, root)
+        blockers = archive_admission_blockers(policy=policy, book_publication=True,
+            filesystem=canonical_fact_retention_repository._filesystem(root))
+        if blockers:
+            raise RuntimeError(f"market_book_publication_blocked: {blockers}")
+        publish_next(archive, session, day, None, retained_input=(session_id, manifest_id))
+
+
+def publish_next(archive, session, day, continuation, *, retained_input=None):
     """The caller discards the continuation on any failure or end of visit."""
     from ...market.book_projection import certify_next_book_segment
 
     certified = certify_next_book_segment(
-        session, store=archive.object_store, day=day, continuation=continuation,
+        session, store=archive.object_store, day=day, continuation=continuation, retained_input=retained_input,
     )
     if certified is None:
         return None
