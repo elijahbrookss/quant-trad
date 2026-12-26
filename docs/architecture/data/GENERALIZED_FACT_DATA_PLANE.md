@@ -18,6 +18,7 @@ tags:
 code_paths:
   - portal/backend/service/storage/repos/book_segment_retention.py
   - portal/backend/service/storage/repos/book_segments.py
+  - scripts/db/manual_migration_book_segments_v1.py
   - src/market_data/book_segments.py
   - src/market_data/contracts.py
   - src/market_data/canonical.py
@@ -2379,6 +2380,40 @@ old opaque versions through the existing hot and cold indexes. A new
 `l2p1_` version encodes the session, connection epoch, receive ordinal and
 event ordinal. Verify its exact position in the immutable accepted subset.
 A control record inside a segment's range need not be an accepted event.
+
+For an already active cold database, the explicit operator functions in
+`scripts/db/manual_migration_book_segments_v1.py` prepare the schema before
+any managed session. Do not repeat the initial cold conversion or apply
+these changes at runtime. Preserve the existing cold authority and all
+four archive reference triggers.
+
+1. Confirm the old release, database system identifier/OID and active
+   history placement. Commit `reserve_ids` against that identity in its
+   own transaction. Its two `NOWAIT` locks install the model checks
+   without scanning history. New generic hot and cold IDs must immediately
+   exclude the reserved prefix. If busy, roll back and retry later.
+2. Call `validate_ids` separately for `fact_identities` and
+   `cold_fact_locators`, committing each before continuing. Budget a
+   full read per unchecked table while regular DML can proceed. Coordinate
+   with maintenance and cap the statement time for the operating window.
+   A cancelled scan restarts only that unchecked table. Stop on a collision
+   and preserve the original IDs. Never promote a name-only or unvalidated
+   constraint.
+3. Hold all application clients, including the maintenance worker. On the
+   retained connection of `close_database_fence`, commit `change_schema`
+   in one transaction. It requires the exact prior trigger function,
+   creates the four empty tables from the models, follows locator placement
+   for the directory and uses the database default for the hot body.
+   Verify the committed model, placement and dependency bindings before
+   `reopen_database_fence`. Keep clients held until the compatible release
+   is selected. Old and new startup checks require different function
+   bodies. A worker-only rollout across this change is unsafe.
+4. Before binding, the same fence and `change_schema(reverse=True)` can
+   restore the prior function and remove only the four empty tables.
+   Namespace reservations remain compatible with the old release. Confirm
+   the prior bindings before reopening. After any binding, even before the
+   first frame, preserve all evidence and use a managed-compatible release.
+   Schema readiness grants no admission or deployment authority.
 
 The database keeps the session binding, one ordered directory row per raw
 manifest and a certificate for its exact digest and verifier. These durable
