@@ -100,7 +100,7 @@ def test_stream_publication_admits_before_raw_holder_and_lease_fence(session, mo
 def test_derived_feature_admits_before_canonical_source_witness(session, monkeypatch):
     monkeypatch.setattr(market_structure.market_data_repo, "register_source", lambda *a, **k: 1)
     monkeypatch.setattr(market_structure, "canonicalize_bbo_feature", lambda *a, **k: object())
-    monkeypatch.setattr(market_structure, "_require_book_state_source", _stop_after_admission)
+    monkeypatch.setattr(market_structure, "_managed_book_sources", _stop_after_admission)
     fact = SimpleNamespace(
         material_hash="material", source_l2_series_id=1,
         source_position=SimpleNamespace(material=lambda: {}),

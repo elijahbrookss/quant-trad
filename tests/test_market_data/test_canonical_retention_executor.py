@@ -1511,3 +1511,14 @@ def test_only_progressing_hidden_page_resumes_on_next_normal_tick(tmp_path, monk
     assert calls[-1]["after_storage_day"] == DAY - timedelta(days=1)
     assert second["failure_count"] == 1
     assert second["retry_schedule"][0]["next_eligible_in_seconds"] == policy.max_run_seconds
+
+
+def test_selected_book_progress_does_not_claim_whole_day_success(tmp_path, monkeypatch):
+    executor, _ = _executor([_plan([{**_item("verify_partition"), "page_count": 0}])])
+    monkeypatch.setattr(executor, "_execute_step", lambda **_: {"status": "book_segments_published", "segments": 64})
+    result = executor.run_selected(policy=CanonicalFactRetentionPolicy(execution_enabled=True),
+                                   storage_root=tmp_path, storage_day=DAY, expected_action="verify_partition",
+                                   execute=True)
+    assert result["status"] == "deferred"
+    assert result["failure_count"] == 0
+    assert result["prerequisite_commit_count"] == 64

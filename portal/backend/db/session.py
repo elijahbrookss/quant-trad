@@ -1072,6 +1072,11 @@ class Database:
             "book_validity_interval_versions",
             "book_checkpoint_manifests",
             "book_quality_event_links",
+            "book_segment_sessions",
+            "book_segments",
+            "book_segment_bodies",
+            "book_segment_certificates",
+            "book_quote_decisions",
             "dataset_archive_refs",
             "collector_operation_events",
         ):
@@ -1415,6 +1420,10 @@ class Database:
                 ) AS history ON TRUE
             """
             latest_commit = "COALESCE(GREATEST(latest.market_commit_seq, history.market_commit_seq), 0)"
+        if conn.scalar(text("SELECT to_regclass('market.book_segments')")):
+            latest_commit = f"""GREATEST({latest_commit}, COALESCE((
+                SELECT max(s.max_commit_seq) FROM market.book_segments s
+                WHERE s.series_id=rollups.series_id),0))"""
         stale_fact = conn.execute(
             text(
                 f"""

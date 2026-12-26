@@ -290,8 +290,11 @@ def select_fact_rows(
     latest_only: bool = True,
     include_invalidated: bool = False,
     causal_at_interval_close: bool = False,
+    max_revisions: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Resolve visibility across tiers using the canonical selection order."""
+    """Resolve visibility across tiers. Charge matching identities once before ranking."""
+    if max_revisions is not None and (type(max_revisions) is not int or max_revisions < 1):
+        raise ValueError("canonical_revision_limit_invalid")
     selection = _Selection.create(series_id, start, end, as_of_commit_seq, known_at_lte, source_identity_keys)
     versions = {}
     observations = {}
@@ -319,6 +322,8 @@ def select_fact_rows(
             raise RuntimeError(
                 f"canonical_cold_revision_conflict: series_id={series_id} observation_key={key} revision={revision}"
             )
+        if max_revisions is not None and len(versions) >= max_revisions:
+            raise ValueError("canonical_revision_limit_exceeded")
         versions[fact_id] = (row, tier)
         if causal_at_interval_close and not _visible_at_candle_close(row):
             continue

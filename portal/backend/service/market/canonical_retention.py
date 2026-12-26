@@ -22,7 +22,9 @@ from ..storage.repos.cold_retirement import prune_oldest_retired_identities
 from ..storage.repos.fact_archival import (
     PostgresCanonicalFactArchiveRepository, SelectedVerificationPage, validate_selected_verification_batch,
 )
-from ..storage.repos.fact_reclamation import FactReclamationLimits, PostgresCanonicalFactReclamationRepository
+from ..storage.repos.fact_reclamation import (
+    FactReclamationLimits, PostgresCanonicalFactReclamationRepository, ReclamationHandoffBusy,
+)
 from ..storage.repos.fact_retention import (
     COLD_RETIREMENT_ORDER_BLOCKER, archive_admission_blockers, canonical_fact_retention_repository,
     require_hot_window_elapsed,
@@ -133,8 +135,13 @@ class CanonicalFactRetentionExecutor:
             "next_eligible_in_seconds": max(0.0, state.next_eligible_at - now),
         } for state in sorted(self._retry_states.values(), key=lambda item: item.storage_day)]
 
-    def _schedule_retry(self, *, day, reason, policy, now, count_attempt=True):
+    def _schedule_retry(self, *, day, reason, policy, now, count_attempt=True, handoff_busy=False):
         state = self._retry_states.get(day)
+        # The worker selects due retries once at visit start. Allow only the
+        # first counted refusal at handoff to return on the next ordinary
+        # visit. Repeated contention pays the full cooldown, even if the
+        # conflicting lock changes. A retry must rebuild fresh evidence.
+        delay = 0 if handoff_busy and (state is None or not state.attempt_count) else policy.max_run_seconds
         if state is None:
             limit = max(1, policy.max_candidate_partitions)
             if len(self._retry_states) >= limit:
@@ -148,19 +155,19 @@ class CanonicalFactRetentionExecutor:
                 del self._retry_states[newest]
             state = _RetryState(
                 storage_day=day, first_failure_at=now, last_failure_at=now,
-                next_eligible_at=now + policy.max_run_seconds,
+                next_eligible_at=now + delay,
                 attempt_count=1 if count_attempt else 0, reason=reason,
             )
             self._retry_states[day] = state
         else:
             state.last_failure_at = now
-            state.next_eligible_at = now + policy.max_run_seconds
+            state.next_eligible_at = now + delay
             state.attempt_count += int(count_attempt)
             state.reason = reason
         logger.info(
             "canonical_retention_retry_scheduled | storage_day=%s attempt_count=%s "
             "retry_after_seconds=%s reason=%s",
-            day, state.attempt_count, policy.max_run_seconds, reason,
+            day, state.attempt_count, delay, reason,
         )
 
     def _clear_retry(self, day):
@@ -171,10 +178,11 @@ class CanonicalFactRetentionExecutor:
                 day, state.attempt_count,
             )
 
-    def _require_archive(self, *, policy, storage_root, action):
+    def _require_archive(self, *, policy, storage_root, action, book_publication=False):
         filesystem = self.repository._filesystem(storage_root)
         blockers = archive_admission_blockers(policy=policy, filesystem=filesystem,
-                                              publication=action in {"seal_partition", "stage_page"})
+                                              publication=book_publication or action in {"seal_partition", "stage_page"},
+                                              book_publication=book_publication)
         if blockers:
             raise RuntimeError(f"canonical_retention_archive_admission_failed: action={action} blockers={blockers}")
 
@@ -196,7 +204,8 @@ class CanonicalFactRetentionExecutor:
         if (self._retained_checkpoint_evidence is not None
                 and self._retained_checkpoint_scope != scope):
             self._dispose_retained_checkpoint_evidence(reason="action_or_scope_changed")
-        self._require_archive(policy=policy, storage_root=storage_root, action=action)
+        publishing = (action == "verify_partition" and item.get("book_segments", 0) > item.get("book_verified", 0))
+        self._require_archive(policy=policy, storage_root=storage_root, action=action, book_publication=publishing)
 
         def guard(session, partition):
             check_budget()
@@ -205,7 +214,8 @@ class CanonicalFactRetentionExecutor:
                 current_policy = require_saved_history_policy(session,
                     witness=storage_policy_witness, policy=policy, storage_root=storage_root)
             require_hot_window_elapsed(session, partition, policy=current_policy)
-            self._require_archive(policy=current_policy, storage_root=storage_root, action=action)
+            self._require_archive(policy=current_policy, storage_root=storage_root, action=action,
+                                  book_publication=publishing)
 
         # Reuse only the current run's staging repository. Its one-page buffer
         # avoids repeating hot hydration for each committed prefix interval.
@@ -594,7 +604,8 @@ class CanonicalFactRetentionExecutor:
                     outcome["reason"] = outcome.pop("error")
             outcomes.append(outcome)
             if outcome["status"] != _SELECTED_SUCCESS[expected_action]:
-                status, failure_count = outcome["status"], 1
+                status = outcome["status"]
+                failure_count = int(outcome.get("actual_status") != "book_segments_published")
                 break
         finished = monotonic()
         result = {
@@ -661,6 +672,10 @@ class CanonicalFactRetentionExecutor:
             )
             if outcome.get("status") == _SELECTED_SUCCESS[expected_action]:
                 return {**outcome, **scope}
+            if expected_action == "verify_partition" and outcome.get("status") == "book_segments_published":
+                return {**outcome, **scope, "status": "deferred", "actual_status": outcome["status"],
+                        "reason": "canonical_retention_book_progress",
+                        "prerequisite_commit_count": outcome["segments"]}
             return {
                 **outcome, **scope, "status": "failed", "actual_status": outcome.get("status"),
                 "error": (
@@ -693,6 +708,7 @@ class CanonicalFactRetentionExecutor:
         retry_followthrough = False
         budget_followthrough = {}
         staged_day = None
+        staging_reason = None
         fresh_day = None
         publication_day = None
         publication_at = None
@@ -707,7 +723,7 @@ class CanonicalFactRetentionExecutor:
                 # The existing cooldown, fresh-plan admission and one selected
                 # retry per run remain unchanged; storage day breaks ties.
                 retry_day = min(due, key=lambda item: (
-                    item.reason not in {"cold_page_admitted", "whole_day_ready"}, item.next_eligible_at, item.storage_day,
+                    item.reason not in {"cold_page_admitted", "book_segments_published", "whole_day_ready"}, item.next_eligible_at, item.storage_day,
                 )).storage_day
                 cursor = retry_day - timedelta(days=1)
             elif cursor is None:
@@ -897,6 +913,20 @@ class CanonicalFactRetentionExecutor:
                 next_day = plan["next_after_storage_day"]
                 cursor = date.fromisoformat(next_day) if next_day else None
                 if cursor is None:
+                    # Only after fresh discovery runs out, spend otherwise
+                    # idle capacity on one day with committed progress. Keep
+                    # the normal due-retry priority and every failure cooldown.
+                    if cold_cleanup and retry_day is None and not retry_attempted and not rewound_for_retirement:
+                        progress_day = min(
+                            (state for state in self._retry_states.values()
+                             if state.reason == "partition_followthrough"),
+                            key=lambda state: (state.next_eligible_at, state.storage_day), default=None,
+                        )
+                        if progress_day is not None:
+                            retry_day = progress_day.storage_day
+                            cursor = retry_day - timedelta(days=1)
+                            remaining_steps += 1  # Fresh plan still required before executing.
+                            continue
                     if cold_cleanup and not prune_attempted:
                         try:
                             if prune_one():
@@ -937,8 +967,8 @@ class CanonicalFactRetentionExecutor:
                 observe(stage="step_finished", completed_steps=len(outcomes),
                         storage_day=day.isoformat(), action=item["action"],
                         status=result.get("status"))
-                if result["status"] == "cold_page_admitted":
-                    staged_day = day
+                if result["status"] in {"cold_page_admitted", "book_segments_published"}:
+                    staged_day, staging_reason = day, result["status"]
                 if cold_cleanup and result["status"] == "page_acknowledged":
                     # One extra turn can reuse the same raw/checkpoint working
                     # set. Queue it at the first commit so already due retries
@@ -996,6 +1026,8 @@ class CanonicalFactRetentionExecutor:
                 self._schedule_retry(
                     day=day, reason=("cold_stage_pressure" if isinstance(exc, ColdStagePressure) else "lifecycle_busy"),
                     policy=policy, now=monotonic(),
+                    handoff_busy=(cold_cleanup and item["action"] == "reclaim_partition"
+                                  and isinstance(exc, ReclamationHandoffBusy)),
                 )
                 if day == retry_day:
                     retry_followthrough = False
@@ -1034,8 +1066,17 @@ class CanonicalFactRetentionExecutor:
                         {"action": item["action"], "storage_day": day.isoformat(),
                          "status": "deferred", "reason": "canonical_retention_relation_busy"}
                     ))
+                    # 55P03 also covers lock timeouts. Only the handoff's
+                    # market SHARE and ACCESS EXCLUSIVE probes qualify. Keep
+                    # placement guards (public or ACCESS SHARE) cooling.
+                    statement = getattr(exc, "statement", None)
                     self._schedule_retry(
                         day=day, reason="relation_busy", policy=policy, now=monotonic(),
+                        handoff_busy=(cold_cleanup and item["action"] == "reclaim_partition"
+                                      and isinstance(statement, str)
+                                      and statement.startswith(("LOCK TABLE ONLY market.", "LOCK TABLE market."))
+                                      and statement.endswith((" IN SHARE MODE NOWAIT",
+                                                              " IN ACCESS EXCLUSIVE MODE NOWAIT"))),
                     )
                     if day == retry_day:
                         retry_followthrough = False
@@ -1087,7 +1128,7 @@ class CanonicalFactRetentionExecutor:
             state = self._retry_states.get(fresh_day or staged_day or publication_day)
             if state is not None and state.reason in {"partition_followthrough", "time_budget"}:
                 if fresh_day or staged_day:
-                    state.reason = "whole_day_ready" if fresh_day else "cold_page_admitted"
+                    state.reason = "whole_day_ready" if fresh_day else staging_reason
                     state.next_eligible_at = monotonic()
                 else:
                     state.reason = "page_acknowledged"

@@ -12,6 +12,8 @@ import json
 from sqlalchemy import text
 
 from market_data.book_archive import restore_book_checkpoint_parquet
+from market_data.book_segments import PREFIX, event_id
+from market_data.canonical_adapters import decode_bbo_feature_record, decode_depth_feature_record
 from market_data.canonical_storage import record_from_storage_row
 from market_data.fact_archive import FactArchiveLimits
 from market_data.order_book import BOOK_RECONSTRUCTION_VERSION, L2ProductContract
@@ -40,7 +42,7 @@ def resolve_book_source_revisions(session, *, rows, object_store, max_rows, max_
             check_budget()
         _, position = _witness(row)
         evidence = row["provenance"]["_qt_bbo_evidence" if row["fact_type"] == "market.bbo" else "_qt_depth_evidence"]
-        requests.append({"root_id": row["id"], "series_id": evidence.get("source_l2_series_id"),
+        requests.append({"root_id": row["id"], "feature_row": row, "series_id": evidence.get("source_l2_series_id"),
             "position": position, "state_hash": row["payload"]["source_state_hash"],
             "validity_interval_id": row["payload"]["validity_interval_id"],
             "product_definition_version_id": row["payload"]["product_definition_version_id"] if row["fact_type"] == "market.bbo" else None,
@@ -73,10 +75,22 @@ def resolve_book_position_revisions(session, *, requests, object_store, max_rows
         key = ":".join(str(position[name]) for name in
                        ("definition_id", "session_id", "connection_epoch", "receive_ordinal", "event_ordinal"))
         indexed[item["root_id"]] = {**item, "observation_key": key}
-    locators = [{name: item[name] for name in ("root_id", "series_id", "observation_key", "commit_seq")} |
-                {"known_at": item["known_at"].isoformat()} for item in indexed.values()]
+    from .market_structure import _book_source_bindings, _book_source_id, _require_book_state_source
+    # Session IDs outside the reserved namespace cannot have a managed owner.
+    owners = _book_source_bindings(session, {
+        item["position"]["session_id"] for item in indexed.values()
+        if item["position"]["session_id"].startswith("mss_")
+    })
     selections = defaultdict(list)
-    count = 0
+    legacy = {}
+    for root, item in indexed.items():
+        if item["position"]["session_id"] in owners:
+            selections[root].append(_book_source_id(item["position"]))
+        else:
+            legacy[root] = item
+    locators = [{name: item[name] for name in ("root_id", "series_id", "observation_key", "commit_seq")} |
+                {"known_at": item["known_at"].isoformat()} for item in legacy.values()]
+    count = len(selections)
     for offset in range(0, len(locators), 128):
         if check_budget is not None:
             check_budget()
@@ -98,9 +112,9 @@ def resolve_book_position_revisions(session, *, requests, object_store, max_rows
         limits=FactArchiveLimits(max_rows=max(10_000, max_rows), max_logical_bytes=max_logical_bytes,
                                 max_file_bytes=max_file_bytes))
     candidates = defaultdict(set)
-    if _cold_enabled(session):
+    if legacy and _cold_enabled(session):
         cold = reader.cold_history(session)
-        for root, item in indexed.items():
+        for root, item in legacy.items():
             for identity in cold.key_candidate_ids(
                 session, series_id=item["series_id"], key=item["observation_key"], max_candidates=max_rows - count,
             ):
@@ -136,6 +150,22 @@ def resolve_book_position_revisions(session, *, requests, object_store, max_rows
         for identity in selections[request["root_id"]]:
             source = sources[identity]
             _, witness = _witness(source)
+            if position["session_id"] in owners:
+                owner, product = owners[position["session_id"]]
+                if (source["source_id"] != owner["source_id"] or source["source_identity_key"] != owner["identity_key"]
+                        or request["series_id"] != owner["series_id"]
+                        or position["provider_product_id"] != product.provider_product_id
+                        or source["payload"]["product_definition_version_id"] != product.product_definition_version_id):
+                    raise RuntimeError("canonical_book_source_scope_mismatch")
+                feature = request.get("feature_row")
+                if feature is not None:
+                    decode = decode_bbo_feature_record if feature["fact_type"] == "market.bbo" else decode_depth_feature_record
+                    _require_book_state_source(
+                        session, feature=decode(record_from_storage_row(feature)).fact,
+                        series_id=request["series_id"], position=position,
+                        validity_interval_id=request["validity_interval_id"], state_hash=request["state_hash"],
+                        managed_sources={position["session_id"]: (owner, product, sources)},
+                    )
             if (source["series_id"] != request["series_id"] or source["fact_type"] != "market.l2_book"
                     or source["observation_key"] != request["observation_key"]
                     or source["market_commit_seq"] > request["commit_seq"] or source["known_at"] > request["known_at"]
@@ -191,7 +221,7 @@ def verify_book_metadata_and_checkpoints(session, *, rows, object_store, byte_ve
     dependencies = {}
     checkpoint_contexts = []
     source_selections = {}
-    cold_candidates = {}
+    position_candidates = {}
     reader = PostgresCanonicalFactStorageRepository(object_store_factory=lambda: object_store,
         limits=FactArchiveLimits(max_rows=max(10_000, max_rows), max_logical_bytes=max_logical_bytes,
                                 max_file_bytes=max_file_bytes))
@@ -275,19 +305,30 @@ def verify_book_metadata_and_checkpoints(session, *, rows, object_store, byte_ve
             # canonical book Fact can commit. Both clocks are bounded by the
             # page root. Exact position and state checks below keep proof of the
             # checkpoint itself independent of the later canonical acceptance.
-            source_ids = session.execute(text("""
-                SELECT id FROM market.fact_versions
-                WHERE series_id=:series AND fact_type='market.l2_book' AND observation_key=:key
-                  AND market_commit_seq<=:seq AND known_at<=:known_at
-                ORDER BY market_commit_seq,id LIMIT :limit
-            """), {"series": series_id, "key": source_key, "seq": row["market_commit_seq"],
-                   "known_at": row["known_at"], "limit": max_rows - source_count + 1}).scalars().all()
+            managed = row["id"].startswith(PREFIX)
+            if managed:
+                source_ids = []
+                identity = event_id(checkpoint["session_id"], checkpoint["connection_epoch"],
+                                    checkpoint["receive_ordinal"], checkpoint["event_ordinal"])
+                # Apply the same scope and causal ceilings after exact hydration.
+                position_candidates[checkpoint["id"]] = (
+                    {identity}, row["market_commit_seq"], row["known_at"], series_id, source_key,
+                )
+                source_count += 1
+            else:
+                source_ids = session.execute(text("""
+                    SELECT id FROM market.fact_versions
+                    WHERE series_id=:series AND fact_type='market.l2_book' AND observation_key=:key
+                      AND market_commit_seq<=:seq AND known_at<=:known_at
+                    ORDER BY market_commit_seq,id LIMIT :limit
+                """), {"series": series_id, "key": source_key, "seq": row["market_commit_seq"],
+                       "known_at": row["known_at"], "limit": max_rows - source_count + 1}).scalars().all()
             source_count += len(source_ids)
-            if cold is not None:
+            if not managed and cold is not None:
                 candidates = set(cold.key_candidate_ids(
                     session, series_id=series_id, key=source_key, max_candidates=max_rows - source_count,
                 )) - set(source_ids)
-                cold_candidates[checkpoint["id"]] = (
+                position_candidates[checkpoint["id"]] = (
                     candidates, row["market_commit_seq"], row["known_at"], series_id, source_key,
                 )
                 source_count += len(candidates)
@@ -297,7 +338,7 @@ def verify_book_metadata_and_checkpoints(session, *, rows, object_store, byte_ve
             checkpoint_contexts.append((checkpoint, opening, position, contract))
     sources = {row["id"]: row for row in rows}
     requested = ({identity for ids in source_selections.values() for identity in ids}
-                 | {identity for ids, *_ in cold_candidates.values() for identity in ids})
+                 | {identity for ids, *_ in position_candidates.values() for identity in ids})
     additional = read_checkpoint_dependency_rows(session, sorted(requested - sources.keys()), reader=reader,
         byte_verifier=byte_verifier, max_logical_bytes=max_logical_bytes,
         max_objects=max_objects, check_budget=check_budget,
@@ -305,7 +346,7 @@ def verify_book_metadata_and_checkpoints(session, *, rows, object_store, byte_ve
     for source in additional.values():
         record_from_storage_row(source)
     sources.update(additional)
-    for checkpoint_id, (candidates, commit, known_at, series_id, source_key) in cold_candidates.items():
+    for checkpoint_id, (candidates, commit, known_at, series_id, source_key) in position_candidates.items():
         for identity in sorted(candidates):
             row = sources[identity]
             if (row["series_id"] != series_id or row["observation_key"] != source_key

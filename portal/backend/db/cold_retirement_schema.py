@@ -13,15 +13,43 @@ ARCHIVE_FACT_REFERENCE_TABLES = (
 )
 _FUNCTION = "market.require_hot_or_cold_fact"
 _TRIGGER = "trg_require_hot_or_cold_fact"
-_BODY = f"""
+_POSITION_GUARD = f"""    position_bytes bytea;
+    position_hex text;
+    receive_position bigint;
+    event_position bigint;
+BEGIN
+    IF left(NEW.fact_version_id,5)='l2p1_' THEN
+        IF NEW.fact_version_id ~ '^l2p1_[A-Za-z0-9_-]{{43}}$' THEN
+            position_bytes := decode(translate(substr(NEW.fact_version_id,6),'-_','+/') || '=', 'base64');
+            position_hex := encode(position_bytes,'hex');
+            receive_position := ('x'||substr(position_hex,41,16))::bit(64)::bigint;
+            event_position := ('x'||substr(position_hex,57,8))::bit(32)::bigint;
+            IF translate(rtrim(encode(position_bytes,'base64'),'='),'+/','-_')=substr(NEW.fact_version_id,6)
+                AND receive_position > 0 AND event_position < 2147483648 AND EXISTS (
+                SELECT FROM market.book_segments s
+                WHERE s.session_id='mss_'||left(position_hex,32)
+                  AND s.connection_epoch=('x'||substr(position_hex,33,8))::bit(32)::bigint
+                  AND receive_position BETWEEN s.first_receive_ordinal AND s.last_receive_ordinal
+                  AND (((receive_position - s.first_receive_ordinal) << 32) | event_position)=ANY(s.members)
+                  AND (EXISTS (SELECT FROM market.book_segment_bodies h
+                         WHERE h.storage_day=s.storage_day AND h.manifest_id=s.manifest_id)
+                       OR EXISTS (SELECT FROM market.cold_fact_retired_days d
+                         WHERE d.storage_day=s.storage_day))
+            ) THEN
+                RETURN NULL;
+            END IF;
+        END IF;
+        RAISE foreign_key_violation USING MESSAGE='canonical_archive_book_position_missing';
+    END IF;
+"""
+_FUNCTION_TEMPLATE = f"""
 DECLARE
     hot_day date;
     hot_series bigint;
     hot_key text;
     hot_revision integer;
     has_hot_header boolean;
-BEGIN
-    SELECT storage_day,series_id,observation_key,revision
+{{guard}}    SELECT storage_day,series_id,observation_key,revision
       INTO hot_day,hot_series,hot_key,hot_revision FROM market.fact_identities WHERE id=NEW.fact_version_id;
     IF FOUND THEN
         -- Use the registered date to prune partitions, including the sealed
@@ -54,6 +82,7 @@ BEGIN
     );
 END;
 """
+_BODY = _FUNCTION_TEMPLATE.format(guard=_POSITION_GUARD)
 
 
 def _fact_reference_foreign_keys(conn, table):
@@ -70,7 +99,30 @@ def _fact_reference_foreign_keys(conn, table):
     """), {"relation": f"market.{table}"}).all()
 
 
+BOOK_ID_TABLES = ("fact_identities", "cold_fact_locators")
+
+
+def book_namespace_validated(conn, table):
+    """Inspect the actual rule. A matching name alone cannot exclude collisions."""
+    row = conn.execute(text("""
+        SELECT contype, convalidated, pg_get_expr(conbin, conrelid)
+        FROM pg_constraint WHERE conrelid=to_regclass(:relation) AND conname=:name
+    """), {"relation": f"market.{table}", "name": f"ck_{table}_reserved_book_id"}).one_or_none()
+    if row is None:
+        return None
+    if row[0] != "c" or row[2] != """("left"((id)::text, 5) <> 'l2p1_'::text)""":
+        raise RuntimeError(f"book_namespace_constraint_invalid: relation=market.{table}")
+    return row[1]
+
+
 def assert_cold_dependency_bindings(conn) -> None:
+    _assert_reference_bindings(conn, _BODY)
+    for table in BOOK_ID_TABLES:
+        if not book_namespace_validated(conn, table):
+            raise RuntimeError(f"book_namespace_validation_required: relation=market.{table}")
+
+
+def _assert_reference_bindings(conn, expected_body) -> None:
     function = conn.execute(text("""
         SELECT p.prosrc,p.provolatile,p.prosecdef,p.proretset,p.proisstrict,
                p.prorettype='trigger'::regtype,p.proconfig,p.pronargs,p.prokind,l.lanname
@@ -78,7 +130,7 @@ def assert_cold_dependency_bindings(conn) -> None:
         WHERE p.oid=to_regprocedure(:signature)
     """), {"signature": _FUNCTION + "()"}).one_or_none()
     if function is None or tuple(function) != (
-        _BODY, "v", False, False, False, True, ["search_path=pg_catalog"], 0, "f", "plpgsql",
+        expected_body, "v", False, False, False, True, ["search_path=pg_catalog"], 0, "f", "plpgsql",
     ):
         raise RuntimeError("cold_fact_dependency_function_invalid")
     for table in ARCHIVE_FACT_REFERENCE_TABLES:

@@ -153,7 +153,7 @@ def test_cold_daily_retirement_publishes_and_prunes_exactly(storage, tmp_path, m
             cold_storage.cold_history(session).placement_claims(
                 session, identities, expected_staged_days=dict.fromkeys(identities, day),
             )
-    with pytest.raises(RuntimeError, match="archive_verification_byte_budget_exceeded"):
+    with pytest.raises(RuntimeError, match="archive_verification_byte_budget_exceeded: bytes_at_least="):
         reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True,
                                     verification_limits=ArchiveVerificationLimits(max_bytes=1))
     assert _physical(storage, day)["header_rows"] == len(identities)

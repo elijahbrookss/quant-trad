@@ -229,3 +229,54 @@ def test_cold_reclamation_respects_global_header_order_outside_the_candidate_pag
     result = build(policy=policy, inventory=inventory, filesystem=_filesystem())
     assert [row["eligible"] for row in result["actions"]] == [not legacy_present, False]
     assert result["metadata_eligible_reclaim_bytes"] == (0 if legacy_present else 4096)
+
+
+@pytest.mark.parametrize("state", ["sealed", "verified"])
+def test_known_failing_whole_day_is_blocked_without_starving_smaller_work(state):
+    policy = CanonicalFactRetentionPolicy(max_verification_bytes=4096, max_verification_pages=2,
+                                         max_verification_objects=2)
+    plan = _plan([
+        _row(age=34, state=state, archived_rows=3, expected_rows=3, page_count=3,
+             verified_page_count=3, canonical_page_bytes=4097),
+        _row(age=33, state="sealed", archived_rows=2, page_count=2, verified_page_count=2, canonical_page_bytes=4096),
+    ], policy=policy)
+    large, small = plan["actions"]
+    assert not large["eligible"] and large["canonical_page_bytes"] == 4097
+    assert set(large["blockers"]) == {"archive_verification_byte_budget_exceeded",
+                                     "archive_verification_object_budget_exceeded",
+                                     "canonical_archive_partition_page_budget_exceeded"}
+    assert small["eligible"] and small["action"] == "verify_partition"
+
+
+def test_pending_book_files_require_publication_headroom_and_current_receipts():
+    day = _row(state="sealed", expected_rows=0, managed_book=True, spans=2, certified=1, span_bytes=4097)
+    policy = CanonicalFactRetentionPolicy(max_verification_bytes=4096)
+    action = _plan([day], policy=policy, filesystem=_filesystem(available_bytes=0))["actions"][0]
+    assert action["action"] == "verify_partition"
+    assert "archive_free_reserve_reached" in action["blockers"]
+    assert "archive_verification_byte_budget_exceeded" in action["blockers"]
+    stale = dict(day, state="verified")
+    assert _plan([stale])["actions"][0]["action"] == "restart_verification"
+    current = dict(stale, certified=2)
+    action = _plan([current], filesystem=_filesystem(available_bytes=0))["actions"][0]
+    assert action["action"] == "reclaim_partition" and action["eligible"]
+
+
+def test_worker_rechecks_book_file_headroom_before_publishing_during_verification():
+    from types import SimpleNamespace
+    from market_data.book_segments import MAX_BYTES
+    from portal.backend.service.market.canonical_retention import CanonicalFactRetentionExecutor
+    policy = CanonicalFactRetentionPolicy(max_page_logical_bytes=4*1024**2)
+    fs = _filesystem(available_bytes=policy.archive_min_free_bytes + 4*MAX_BYTES - 1)
+    row = _row(state="sealed", expected_rows=0, managed_book=True, spans=2, certified=1, span_bytes=1000)
+    action = _plan([row], policy=policy, filesystem=fs)["actions"][0]
+    assert "archive_publication_headroom_insufficient" in action["blockers"]
+    repo = SimpleNamespace(_filesystem=lambda _: fs)
+    worker = CanonicalFactRetentionExecutor(repository=repo)
+    def guard(publish):
+        worker._require_archive(policy=policy, storage_root=None, action="verify_partition", book_publication=publish)
+    guard(False)
+    with pytest.raises(RuntimeError, match="headroom_insufficient"):
+        guard(True)
+    fs["available_bytes"] += 1
+    guard(True)

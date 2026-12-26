@@ -556,6 +556,13 @@ class BookApplyResult:
     state: Optional[BookStateView] = None
 
 
+_Levels = tuple[tuple[Decimal, Decimal], ...]
+
+
+def _ordered_levels(levels: Mapping[Decimal, Decimal]) -> _Levels:
+    return tuple(sorted(levels.items()))
+
+
 def book_state_hash(
     *,
     contract: L2ProductContract,
@@ -564,6 +571,20 @@ def book_state_hash(
     bids: Mapping[Decimal, Decimal],
     asks: Mapping[Decimal, Decimal],
 ) -> str:
+    return _ordered_state_hash(
+        contract=contract, position=position, ordering_assurance=ordering_assurance,
+        bids=_ordered_levels(bids), asks=_ordered_levels(asks),
+    )
+
+
+def _ordered_state_hash(
+    *,
+    contract: L2ProductContract,
+    position: BookSourcePosition,
+    ordering_assurance: OrderingAssurance,
+    bids: _Levels,
+    asks: _Levels,
+) -> str:
     return _stable_hash(
         {
             "schema_version": BOOK_STATE_HASH_VERSION,
@@ -571,14 +592,8 @@ def book_state_hash(
             "product_definition_version_id": contract.product_definition_version_id,
             "source_position": position.material(),
             "ordering_assurance": ordering_assurance.value,
-            "bids": [
-                [_canonical_decimal(price), _canonical_decimal(bids[price])]
-                for price in sorted(bids)
-            ],
-            "asks": [
-                [_canonical_decimal(price), _canonical_decimal(asks[price])]
-                for price in sorted(asks)
-            ],
+            "bids": [(_canonical_decimal(price), _canonical_decimal(size)) for price, size in bids],
+            "asks": [(_canonical_decimal(price), _canonical_decimal(size)) for price, size in asks],
         }
     )
 
@@ -604,6 +619,7 @@ class Level2BookReconstructor:
         self.current_state_hash: Optional[str] = None
         self.current_interval: Optional[BookValidityIntervalVersion] = None
         self._seen_events: dict[tuple[Any, ...], str] = {}
+        self.delivery_highwater: Optional[int] = None
         self._last_checkpoint_at: Optional[datetime] = None
         self._mutations_since_checkpoint = 0
 
@@ -688,14 +704,6 @@ class Level2BookReconstructor:
             raw_record_id=event.raw_record_id,
             invalidating=invalidating,
             evidence=dict(evidence or {}),
-        )
-
-    def _sorted_levels(
-        self,
-    ) -> tuple[tuple[tuple[Decimal, Decimal], ...], tuple[tuple[Decimal, Decimal], ...]]:
-        return (
-            tuple((price, self.bids[price]) for price in sorted(self.bids)),
-            tuple((price, self.asks[price]) for price in sorted(self.asks)),
         )
 
     def _validate_state(
@@ -844,6 +852,19 @@ class Level2BookReconstructor:
             quality=(quality,),
         )
 
+    def release_delivery_hashes(self) -> None:
+        """Only after exact earlier deliveries are recoverable by the next reducer step."""
+        self._seen_events.clear()
+
+    def previous_delivery(self, event: L2EventFact) -> Optional[str]:
+        """The first provider delivery for this key, including rejected events."""
+        return self._seen_events.get(self._event_key(event))
+
+    def remember_delivery(self, event: L2EventFact, provider_hash: str) -> None:
+        """Hydrate a verified pre-checkpoint delivery without applying it again."""
+        if self._seen_events.setdefault(self._event_key(event), provider_hash) != provider_hash:
+            raise ValueError("market_l2_checkpoint_duplicate_history_conflict")
+
     def process(self, event: L2EventFact) -> BookApplyResult:
         if event.position.provider_product_id != self.contract.provider_product_id:
             raise ValueError("market_l2_reconstructor_invalid: product mismatch")
@@ -852,6 +873,9 @@ class Level2BookReconstructor:
             != self.contract.product_definition_version_id
         ):
             raise ValueError("market_l2_reconstructor_invalid: definition mismatch")
+        sequence = event.position.provider_sequence_num
+        if sequence is not None and (self.delivery_highwater is None or sequence > self.delivery_highwater):
+            self.delivery_highwater = sequence
         key = self._event_key(event)
         prior_hash = self._seen_events.get(key)
         if prior_hash is not None:
@@ -902,33 +926,28 @@ class Level2BookReconstructor:
             reason="fresh snapshot replaced prior valid state",
             quality_hash=None,
         )
-        self.bids = bids
-        self.asks = asks
-        self.lifecycle = BookLifecycle.VALID
-        state_hash = book_state_hash(
-            contract=self.contract,
-            position=event.position,
-            ordering_assurance=self.ordering_assurance,
-            bids=bids,
-            asks=asks,
-        )
-        self.current_state_hash = state_hash
+        material_hash = event.material_hash
         interval_id = _id(
             "bvi",
             {
                 "schema_version": "market.book_validity_interval_id.v1",
                 "series_id": self.series_id,
                 "opening_position": event.position.material(),
-                "snapshot_hash": event.material_hash,
+                "snapshot_hash": material_hash,
             },
         )
+        state = self._state_view(event, interval_id, bids, asks)
+        self.bids = bids
+        self.asks = asks
+        self.lifecycle = BookLifecycle.VALID
+        self.current_state_hash = state.state_hash
         snapshot_id = _id(
             "l2s",
             {
                 "schema_version": L2_SNAPSHOT_FACT_VERSION,
                 "series_id": self.series_id,
-                "event_hash": event.material_hash,
-                "state_hash": state_hash,
+                "event_hash": material_hash,
+                "state_hash": state.state_hash,
             },
         )
         validity = BookValidityIntervalVersion(
@@ -946,23 +965,21 @@ class Level2BookReconstructor:
             opening_known_at=event.known_at,
             last_valid_position=event.position,
             last_valid_effective_at=event.effective_at,
-            last_state_hash=state_hash,
+            last_state_hash=state.state_hash,
             known_at=event.known_at,
         )
         self.current_interval = validity
-        levels = self._sorted_levels()
         snapshot = L2SnapshotFact(
             snapshot_id=snapshot_id,
             series_id=self.series_id,
             event=event,
             validity_interval_id=interval_id,
-            state_hash=state_hash,
-            bids=levels[0],
-            asks=levels[1],
+            state_hash=state.state_hash,
+            bids=state.bids,
+            asks=state.asks,
         )
-        checkpoint = self._checkpoint(event, mutation_count=0)
+        checkpoint = self._checkpoint(state, mutation_count=0)
         versions = ((prior_close,) if prior_close else ()) + (validity,)
-        state = self._state_view(event)
         return BookApplyResult(
             accepted=True,
             snapshot=snapshot,
@@ -1000,18 +1017,12 @@ class Level2BookReconstructor:
                 reason=f"atomic update rejected: {exc}",
             )
         before_hash = str(self.current_state_hash)
-        after_hash = book_state_hash(
-            contract=self.contract,
-            position=event.position,
-            ordering_assurance=self.ordering_assurance,
-            bids=working_bids,
-            asks=working_asks,
-        )
+        current = self.current_interval
+        state = self._state_view(event, current.interval_id, working_bids, working_asks)
+        after_hash = state.state_hash
         self.bids = working_bids
         self.asks = working_asks
         self.current_state_hash = after_hash
-        current = self.current_interval
-        assert current is not None
         # Keep the latest position in the disposable reducer projection. The
         # append-only validity table receives only opening and closing
         # revisions; every accepted batch carries its own exact state hash.
@@ -1049,7 +1060,7 @@ class Level2BookReconstructor:
         ):
             checkpoints = (
                 self._checkpoint(
-                    event, mutation_count=self._mutations_since_checkpoint
+                    state, mutation_count=self._mutations_since_checkpoint
                 ),
             )
         quality: tuple[BookQualityEvidence, ...] = ()
@@ -1063,7 +1074,6 @@ class Level2BookReconstructor:
                     evidence={"count": unknown_deletes},
                 ),
             )
-        state = self._state_view(event)
         return BookApplyResult(
             accepted=True,
             batch=batch,
@@ -1073,56 +1083,65 @@ class Level2BookReconstructor:
             state=state,
         )
 
-
-    def _state_view(self, event: L2EventFact) -> BookStateView:
-        if self.current_interval is None or self.current_state_hash is None:
-            raise RuntimeError("market_l2_state_view_invalid: no valid book state")
-        bids, asks = self._sorted_levels()
+    def _state_view(
+        self, event: L2EventFact, interval_id: str,
+        bids: Mapping[Decimal, Decimal], asks: Mapping[Decimal, Decimal],
+    ) -> BookStateView:
+        # The hash, view, snapshot and checkpoint describe the same accepted
+        # event. Share immutable ordered levels only within that event.
+        ordered_bids, ordered_asks = _ordered_levels(bids), _ordered_levels(asks)
+        state_hash = _ordered_state_hash(
+            contract=self.contract, position=event.position,
+            ordering_assurance=self.ordering_assurance, bids=ordered_bids, asks=ordered_asks,
+        )
         return BookStateView(
             series_id=self.series_id,
-            validity_interval_id=self.current_interval.interval_id,
+            validity_interval_id=interval_id,
             source_position=event.position,
             product_definition_version_id=self.contract.product_definition_version_id,
             provider_size_unit=self.contract.provider_size_unit,
             effective_at=event.effective_at,
             known_at=event.known_at,
-            state_hash=self.current_state_hash,
-            bids=bids,
-            asks=asks,
+            state_hash=state_hash,
+            bids=ordered_bids,
+            asks=ordered_asks,
         )
 
     def _checkpoint(
-        self, event: L2EventFact, *, mutation_count: int
+        self, state: BookStateView, *, mutation_count: int
     ) -> BookCheckpointFact:
-        if self.current_interval is None or self.current_state_hash is None:
-            raise RuntimeError("market_l2_checkpoint_invalid: no valid book state")
-        bids, asks = self._sorted_levels()
+        if (
+            self.current_interval is None
+            or self.current_interval.interval_id != state.validity_interval_id
+            or self.current_state_hash != state.state_hash
+        ):
+            raise RuntimeError("market_l2_checkpoint_invalid: no matching valid book state")
         checkpoint_id = _id(
             "bcp",
             {
                 "schema_version": BOOK_CHECKPOINT_VERSION,
                 "series_id": self.series_id,
                 "reconstruction_version": BOOK_RECONSTRUCTION_VERSION,
-                "source_position": event.position.material(),
-                "state_hash": self.current_state_hash,
+                "source_position": state.source_position.material(),
+                "state_hash": state.state_hash,
             },
         )
         result = BookCheckpointFact(
             checkpoint_id=checkpoint_id,
             series_id=self.series_id,
-            validity_interval_id=self.current_interval.interval_id,
-            source_position=event.position,
+            validity_interval_id=state.validity_interval_id,
+            source_position=state.source_position,
             product_definition_version_id=self.contract.product_definition_version_id,
             provider_size_unit=self.contract.provider_size_unit,
             ordering_assurance=self.ordering_assurance,
-            effective_at=event.effective_at,
-            known_at=event.known_at,
-            state_hash=self.current_state_hash,
-            bids=bids,
-            asks=asks,
+            effective_at=state.effective_at,
+            known_at=state.known_at,
+            state_hash=state.state_hash,
+            bids=state.bids,
+            asks=state.asks,
             mutation_count_since_prior=int(mutation_count),
         )
-        self._last_checkpoint_at = event.effective_at
+        self._last_checkpoint_at = state.effective_at
         self._mutations_since_checkpoint = 0
         return result
 

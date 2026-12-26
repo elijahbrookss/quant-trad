@@ -16,6 +16,10 @@ tags:
   - replay
   - migration
 code_paths:
+  - portal/backend/service/storage/repos/book_segment_retention.py
+  - portal/backend/service/storage/repos/book_segments.py
+  - scripts/db/manual_migration_book_segments_v1.py
+  - src/market_data/book_segments.py
   - src/market_data/contracts.py
   - src/market_data/canonical.py
   - src/market_data/canonical_storage.py
@@ -676,11 +680,25 @@ being replaced by a progress hint. If the existing bounded queue cannot represen
 a yielded day, the scan stays before that day. Stop requests and explicit manual
 cursors retain their prior resume behavior.
 
-Ordinary in-run page batching is unchanged. A yielded automatic partition
-normally shares the existing `max_run_seconds` cooldown even when it is the
-only remaining partition. This may leave an idle interval at the tail of a backlog. Follow-through
-hints remain volatile and share `max_candidate_partitions`; discovery fairness is
-bounded by that admitted queue capacity, not an unlimited backlog guarantee.
+Ordinary in-run page batching is unchanged.
+A cold day whose first counted refusal occurs at final handoff can retry
+on the next ordinary automatic visit. This applies only to the exclusive
+lifecycle fence or a PostgreSQL `55P03` on the handoff's explicit `SHARE` or
+`ACCESS EXCLUSIVE` table locks with `NOWAIT` in the market schema. Placement
+guards keep the full cooldown. The worker rolls back and schedules the day
+behind retries already due. The next visit repeats fresh admission and
+verification. A second refusal, even on a different lock, waits the full
+`max_run_seconds`. Manual cursors, pressure, statement timeouts, earlier
+lock conflicts and errors keep their existing behavior.
+
+A visit can finish its fresh scan while the only remaining day is waiting
+for its next priority turn. In the cold layout, when no retry was selected,
+the worker can use that idle time for one automatic follow-through day with
+committed progress. It chooses the earliest scheduled turn and replans from
+the preceding day within the same execution budget. Busy or failed attempts
+and first-page timeouts without progress still wait. Follow-through hints
+remain volatile and share `max_candidate_partitions`, so discovery fairness
+is bounded by the admitted queue capacity.
 Every retry starts from a fresh plan, and a changed blocker delays rather than
 bypasses admission. The run result and supervisor snapshot expose retry age,
 failure-attempt count, reason and next-eligibility delay.
@@ -1719,6 +1737,11 @@ longer load a whole checkpoint file into a bytes buffer merely to hash it. A
 read still returns one complete bounded checkpoint because reconstruction needs
 that state; bounded Arrow batches are not a claim of constant total state memory.
 
+For each accepted L2 event, the reducer orders each side of the validated
+book once. The v1 state hash, state view and any snapshot or checkpoint use
+the same immutable levels. Each replay builds its own levels and checks its
+own state hashes. No derived state carries across events as a hash cache.
+
 Collector recovery and retention share `restore_book_checkpoint_parquet` for
 immutable manifest/validity hydration and `Level2BookReconstructor.from_checkpoint`
 for state validation. This verifies checkpoint state consistency, not a second
@@ -2427,3 +2450,109 @@ complete partition catalogues (peak18474objects), not the entire unsized backlog
 Fresh whole-partition integrity/dependency/pin/placement verification is still
 required for every reclamation. The saved hot-history policy, reserve floors,
 resource cancellation, scheduling and concurrency protections remain unchanged.
+
+## Prospective managed L2 sessions
+
+[ADR 0086](../decisions/0086-manage-l2-by-session-position.md) applies only to
+explicitly bound sessions. The release has no automatic enrollment. Resolve
+old opaque versions through the existing hot and cold indexes. A new
+`l2p1_` version encodes the session, connection epoch, receive ordinal and
+event ordinal. Verify its exact position in the immutable accepted subset.
+A control record inside a segment's range need not be an accepted event.
+
+For a market response, preserve all accepted book revisions in the declared
+observation window, including unnamed intervening events. Use the immutable
+instrument and series, and the source only when specified. Search both
+legacy pages and managed segments. Check each event's commit and knowledge
+time against the response before merging in canonical revision order.
+Across overlapping windows, charge each managed segment once against the
+shared logical byte allowance. The directory records the encoded logical
+size of the header and accepted rows. Verify that count on decode before
+exposing any records.
+
+For an already active cold database, the explicit operator functions in
+`scripts/db/manual_migration_book_segments_v1.py` prepare the schema before
+any managed session. Do not repeat the initial cold conversion or apply
+these changes at runtime. Preserve the existing cold authority and all
+four archive reference triggers.
+
+1. Confirm the old release, database system identifier/OID and active
+   history placement. Commit `reserve_ids` against that identity in its
+   own transaction. Its two `NOWAIT` locks install the model checks
+   without scanning history. New generic hot and cold IDs must immediately
+   exclude the reserved prefix. If busy, roll back and retry later.
+2. Call `validate_ids` separately for `fact_identities` and
+   `cold_fact_locators`, committing each before continuing. Budget a
+   full read per unchecked table while regular DML can proceed. Coordinate
+   with maintenance and cap the statement time for the operating window.
+   A cancelled scan restarts only that unchecked table. Stop on a collision
+   and preserve the original IDs. Never promote a name-only or unvalidated
+   constraint.
+3. Hold all application clients, including the maintenance worker. On the
+   retained connection of `close_database_fence`, commit `change_schema`
+   in one transaction. It requires the exact prior trigger function,
+   creates five empty tables from the models, follows locator placement
+   for the directory and uses the database default for the hot body.
+   Verify the committed model, placement and dependency bindings before
+   `reopen_database_fence`. Keep clients held until the compatible release
+   is selected. Old and new startup checks require different function
+   bodies. A worker-only rollout across this change is unsafe.
+4. Before binding, the same fence and `change_schema(reverse=True)` can
+   restore the prior function and remove only those five empty tables.
+   Namespace reservations remain compatible with the old release. Confirm
+   the prior bindings before reopening. After any binding, even before the
+   first frame, preserve all evidence and use a managed-compatible release.
+   Schema readiness grants no admission or deployment authority.
+
+The database keeps the session binding, one ordered directory row per raw
+manifest and a certificate for its exact digest and verifier. These durable
+relations require registered history placement in the cold layout, including
+TOAST and indexes. Count the encoded membership vector in capacity estimates.
+The separate `market.book_quote_decisions` hold follows the same history
+placement and immutable mutation guard. It preserves a verified input and
+a committed result for each bounded quote decision, including empty ones.
+Both stay with the retained session. Its primary key serves exact retries
+and restart. Source certification never consults it. See the
+[market structure contract](MARKET_STRUCTURE_DATA_PLANE.md) for scope.
+
+Only the dated hot body retires. The existing maintenance worker publishes
+the same bytes to the archive and verifies them against the original raw
+evidence and checkpoints. Within one publication visit, reuse only the
+immediately preceding valid book when its complete receipt matches the
+current certified predecessor in the same epoch and that predecessor
+contains no new checkpoint. Cross a new checkpoint by restoring its
+persisted validity opening, typed levels and source tail. Discard the
+in-memory continuation on every yield or failure.
+Read back the destination and compare it byte for byte with the decoded,
+digest-bound source. A single day receipt changes visibility for the
+generic pages and all book segments, even for a day with no generic records.
+The last transaction must still confirm coverage, current objects, authority,
+pins and placement. A failed lock or file check leaves the hot owner intact.
+The subsequent identity cleanup applies to previously registered versions.
+
+The session binding holds every original raw manifest for replay, including
+trailing controls. The compaction planner excludes exactly those definition
+and session pairs before applying its candidate limit. A replacement would
+add a second mapping for every frame while the original must remain. Earlier
+unbound sessions of the same definition stay eligible under the usual rules.
+Existing placements, compaction lineage and expiry checks are unchanged.
+
+Exact position reads and one-manifest research replay under `READ COMMITTED`
+fetch ownership, digest, contract and any hot bytes in one statement. A
+read-only savepoint releases just that query's new locks before the reader
+decodes the bytes or replays the book. A handoff can then proceed during
+CPU work. The reader still verifies the captured digest, directory and
+contract. Each later lookup resolves the current owner again. Earlier
+caller locks, stronger snapshots, general time-range scans, writes and
+maintenance certification retain their transaction boundaries.
+
+A full session replay at `READ COMMITTED` fixes the ordered manifest IDs,
+digests, storage days and starting positions in one directory cursor.
+Each manifest uses the same buffered read. The cursor excludes later
+appends. A handoff between two reads may change where the bytes come from,
+while a missing or changed manifest fails the replay. This also covers
+depth calculations whose requested prefix lacks a certificate.
+
+The day plan reports book counts and bytes separately from generic pages.
+It can reject an oversized minimum. Only the distinct current-object pass
+can admit the whole scope. Never infer physical space from a row count.

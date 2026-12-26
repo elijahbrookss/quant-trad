@@ -656,3 +656,64 @@ loss of the deployment flock cannot erase this durable refusal. Read-only
 release status reports the hold without printing private receipt contents.
 This reuses the migration branch's existing refusal; it does not introduce a
 new state file, parse a receipt into authority, or enable the new storage layout.
+
+## Prospective managed L2 sessions
+
+[ADR 0086](../decisions/0086-manage-l2-by-session-position.md) preserves
+all existing deliveries until the reviewer resolves every live commitment
+for the selected stream. The base fleet manifest still declares L2, best
+quotes, depth and market response. Neither enrollment nor a normal restart
+authorizes a change.
+
+The internal supervisor method `request_book_handoff` accepts one externally
+approved `BookDeliveryRelease`. Supply the review reference, base manifest
+hash, exact definition, control and lease generations, current session,
+source series and three released output IDs. Reconcile every consuming
+workflow before supplying this input. A reference identifies the review.
+The method cannot authenticate it or decide whether delivery may stop.
+No CLI, environment flag, default or public request endpoint issues it.
+Missing, additional or mismatched output declarations block the transition.
+
+At the next spooled frame, only the selected task closes its transport.
+It retains the lease through the old feature writes, terminal acknowledgement
+and queue drain. A pause, changed owner, unconfirmed terminal boundary or
+pending spool prevents handoff. Under the existing cold authority,
+`handoff_closed_book` changes the selected definition's advertised
+`output_series`, advances its generation, records the reviewed release in
+the session contract and replaces the lease in one transaction. The runtime
+consumes the returned claim directly. The new connection starts with no
+valid book. Record the coverage gap until a fresh valid snapshot. The
+existing acknowledged resync path treats a fallback heartbeat position
+as transport progress only.
+
+Pair materialization resolves the registered one-second BBO inputs, futures
+basis and derivative-state outputs, and the exact spot mapping already known
+at the decision time. It can reuse historical BBO after release. It never
+asks the provider to provision a symbol, changes a stream definition or
+fills an absent BBO. Missing or conflicting bindings stop the request.
+Only the requested derived facts can be published.
+
+Keep explicit pair setup separate and offline. Serialize it with enrollment
+and collector controls. It is a multi-step provisioning operation for new or
+stopped, unowned ordinary pairs. It refuses partial configurations, aliases
+and supervised definitions before writing either side. Its preflight does
+not lock out another administrator.
+
+Keep the old feature series keys for historical tape replay. Reapplying
+the same base enrollment preserves the release. Restart recovers the
+bound spool and follows only the managed predecessor. Once bound, even
+an empty session requires a compatible release for rollback.
+
+For a bound source-only session, acknowledge the spool only after the exact
+segment, operational state, decision record and completion commit. Ordinary
+ordered arrivals use bounded in-memory duplicate evidence. After commit,
+ambiguous earlier deliveries can reopen the corresponding original raw
+evidence. A restart may replay the committed prefix. Reject a changed retry
+or any attempt to reinterpret an already bound session.
+
+When restoring a managed spool or closing an interrupted session, renew
+the existing recovery lease at completed replay spans when the heartbeat
+is due. Replay still checks the exact prefix and restores the reducer.
+It can discard intermediate states used only for research. A stalled
+read gets no independent renewal. Expiry or ownership loss blocks the
+old worker from acknowledging the spool or recording an interruption.

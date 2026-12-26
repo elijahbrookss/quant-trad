@@ -9,6 +9,7 @@ import re
 import uuid
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1420,6 +1421,14 @@ class PostgresMarketDataRepository:
                 )
             ).scalar_one()
         )
+        from .book_segments import installed
+        if installed(session):
+            hot = max(hot, session.scalar(text("""
+                SELECT COALESCE(max(latest.seq),0) FROM market.series ser CROSS JOIN LATERAL (
+                    SELECT max_commit_seq AS seq FROM market.book_segments
+                    WHERE series_id=ser.id ORDER BY max_commit_seq DESC LIMIT 1
+                ) latest
+            """)))
         if not cold_layout_active(session):
             return hot
         cold = session.execute(text(f"""
@@ -1434,6 +1443,11 @@ class PostgresMarketDataRepository:
             "SELECT COALESCE(MAX(market_commit_seq), 0) "
             "FROM market.fact_versions WHERE series_id=:series_id"
         ), {"series_id": series_id}).scalar_one()
+        from .book_segments import installed
+        if installed(session):
+            hot = max(hot, session.scalar(text("""
+                SELECT COALESCE(max(max_commit_seq),0) FROM market.book_segments WHERE series_id=:id
+            """), {"id": series_id}))
         if not cold_layout_active(session):
             return int(hot)
         cold = session.execute(text(f"""
@@ -1707,8 +1721,9 @@ class PostgresMarketDataRepository:
         identity: SourceIdentity,
         *,
         lineage: Optional[Mapping[str, Any]] = None,
+        _session=None,
     ) -> int:
-        with db.session() as session:
+        with (db.session() if _session is None else nullcontext(_session)) as session:
             session.execute(
                 text(
                     """
@@ -2002,8 +2017,13 @@ class PostgresMarketDataRepository:
         ingestion_run_id: Optional[str] = None,
         allow_corrections: bool = True,
         collection_fence: Optional[Mapping[str, Any]] = None,
+        _resolved_ids: list[str] | None = None,
     ) -> IngestionOutcome:
-        """Persist non-book canonical Facts inside an existing transaction."""
+        """Persist non-book canonical Facts inside an existing transaction.
+
+        A receipt owner may collect the exact versions in canonical write
+        order, including no-ops. These IDs are provisional until commit.
+        """
 
         return self._ingest_facts_in_session(
             session,
@@ -2016,6 +2036,7 @@ class PostgresMarketDataRepository:
             allow_corrections=allow_corrections,
             collection_fence=collection_fence,
             require_l2_book=False,
+            _resolved_ids=_resolved_ids,
         )
 
     def ingest_l2_book_facts_in_session(
@@ -2072,6 +2093,7 @@ class PostgresMarketDataRepository:
         allow_corrections: bool,
         collection_fence: Optional[Mapping[str, Any]],
         require_l2_book: bool,
+        _resolved_ids: list[str] | None = None,
     ) -> IngestionOutcome:
         """Persist canonical Facts through an explicitly selected writer lane."""
 
@@ -2185,6 +2207,7 @@ class PostgresMarketDataRepository:
             rows=rows,
             allow_corrections=bool(allow_corrections),
             collection_fence=collection_fence,
+            _resolved_ids=_resolved_ids,
         )
 
     def ingest_candles(
@@ -2768,6 +2791,7 @@ class PostgresMarketDataRepository:
         collection_fence: Optional[Mapping[str, Any]] = None,
         require_same_source: bool = False,
         fill_missing_only: bool = False,
+        _resolved_ids: list[str] | None = None,
     ) -> IngestionOutcome:
         inserted_count = 0
         corrected_count = 0
@@ -2883,6 +2907,8 @@ class PostgresMarketDataRepository:
                     noop_count += 1
                     continue
                 if str(latest["row_hash"]) == fact.row_hash:
+                    if _resolved_ids is not None:
+                        _resolved_ids.append(latest["id"])
                     noop_count += 1
                     continue
                 if not allow_corrections:
@@ -2906,10 +2932,12 @@ class PostgresMarketDataRepository:
                     market_commit_seq=commit_seq, fact=fact, ingestion_run_id=run_id,
                 )
                 cold_batch.append(record_to_storage_row(record, series_dimensions=series_dimensions))
+                if _resolved_ids is not None:
+                    _resolved_ids.append(record.fact_version_id)
                 max_commit_seq = max(max_commit_seq, commit_seq)
                 latest_by_key[fact.observation_key] = {
-                    "source_id": source_id, "revision": revision, "row_hash": fact.row_hash,
-                    "market_commit_seq": commit_seq,
+                    "id": record.fact_version_id, "source_id": source_id, "revision": revision,
+                    "row_hash": fact.row_hash, "market_commit_seq": commit_seq,
                 }
                 if latest is None:
                     inserted_count += 1
@@ -3005,8 +3033,12 @@ class PostgresMarketDataRepository:
                 "quality": _json_text(fact.quality),
             })
             max_commit_seq = max(max_commit_seq, commit_seq)
-            latest_by_key[fact.observation_key] = {"source_id": source_id, "revision": revision, "row_hash": fact.row_hash,
-                                                  "market_commit_seq": commit_seq}
+            latest_by_key[fact.observation_key] = {
+                "id": version_id, "source_id": source_id, "revision": revision,
+                "row_hash": fact.row_hash, "market_commit_seq": commit_seq,
+            }
+            if _resolved_ids is not None:
+                _resolved_ids.append(version_id)
             if latest is None:
                 inserted_count += 1
             else:
@@ -3121,12 +3153,20 @@ class PostgresMarketDataRepository:
         causal_at_interval_close: bool = False,
         batch_rows: int = 512,
         storage_repository: PostgresCanonicalFactStorageRepository | None = None,
+        max_revisions: int | None = None,
     ) -> Iterable[Mapping[str, Any]]:
         if type(batch_rows) is not int or not 1 <= batch_rows <= 4096:
             raise ValueError("canonical_read_batch_rows_invalid: expected 1..4096")
         execution_checkpoint()
         storage_repository = storage_repository or canonical_fact_storage_repository
         cold_active = cold_layout_active(session)
+        from .book_segments import installed, range_rows
+        managed = installed(session) and session.scalar(text(
+            "SELECT EXISTS (SELECT FROM market.book_segment_sessions WHERE series_id=:series)"
+        ), {"series": series_id})
+        # Only the unified hot/cold revision reader counts the complete cut.
+        if max_revisions is not None and (not cold_active or managed):
+            raise ValueError("canonical_revision_limit_requires_cold_fact_reader")
         selection_sql, params = PostgresMarketDataRepository._canonical_selection_sql(
             series_id=series_id, start=start, end=end,
             as_of_commit_seq=as_of_commit_seq, known_at_lte=known_at_lte,
@@ -3151,8 +3191,11 @@ class PostgresMarketDataRepository:
                 if rows is None:
                     break
                 execution_checkpoint()
+                # Hot identities are unique and SQL has applied the selection clocks.
+                if max_revisions is not None and len(eligible) + len(rows) > max_revisions:
+                    raise ValueError("canonical_revision_limit_exceeded")
                 hydrated = storage_repository.hydrate_rows(session, list(rows))
-                if not causal_at_interval_close and not cold_active:
+                if not causal_at_interval_close and not cold_active and not managed:
                     yield from hydrated
                 else:
                     eligible.extend(hydrated)
@@ -3160,6 +3203,15 @@ class PostgresMarketDataRepository:
             if control is not None:
                 control.unregister(result)
             result.close()
+        if managed:
+            eligible.extend(range_rows(session, series_id=series_id, start=start, end=end,
+                                       store_factory=storage_repository.object_store_factory))
+            if not cold_active:
+                yield from select_fact_rows(eligible, (), series_id=series_id, start=start, end=end,
+                    as_of_commit_seq=as_of_commit_seq, known_at_lte=known_at_lte,
+                    source_identity_keys=source_identity_keys, latest_only=latest_only,
+                    include_invalidated=include_invalidated, causal_at_interval_close=causal_at_interval_close)
+                return
         if cold_active:
             repository = storage_repository.cold_history(session)
             page_scope = dict(series_id=series_id, start=start, end=end, as_of_commit_seq=as_of_commit_seq)
@@ -3167,7 +3219,7 @@ class PostgresMarketDataRepository:
                 session, **page_scope, known_at_lte=known_at_lte, source_identity_keys=source_identity_keys,
             )
             yield from select_fact_rows(
-                eligible, cold_rows, **page_scope, known_at_lte=known_at_lte,
+                eligible, cold_rows, **page_scope, known_at_lte=known_at_lte, max_revisions=max_revisions,
                 source_identity_keys=source_identity_keys, latest_only=latest_only,
                 include_invalidated=include_invalidated, causal_at_interval_close=causal_at_interval_close,
             )

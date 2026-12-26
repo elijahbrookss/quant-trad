@@ -10,8 +10,8 @@ import logging
 import os
 import socket
 import time
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -41,6 +41,7 @@ from market_data.archive import (
     publish_spool_archive,
     read_raw_archive_parquet,
 )
+from market_data.book_certification import BookDeliveryRange, CertifiedBookSpan, unpack_book_contract
 from market_data.book_archive import (
     publish_book_checkpoint,
     read_book_checkpoint_parquet,
@@ -66,8 +67,12 @@ from market_data.market_state import (
     RESPONSE_FACT_VERSION,
     TRADE_FLOW_FEATURE_FACT_TYPE,
     TRADE_FLOW_FEATURE_FACT_VERSION,
+    BboFeatureFact,
+    DepthFeatureFact,
     MarketStateValuationContract,
     derive_basis_features,
+    ResponsePoint,
+    RetainedBookSelection,
     derive_book_features,
     derive_derivative_state_features,
     derive_response_features,
@@ -79,6 +84,7 @@ from market_data.order_book import (
     BookLifecycle,
     BookQualityEvidence,
     BookSourcePosition,
+    BookStateView,
     L2ProductContract,
     Level2BookReconstructor,
     checkpoint_canonical_rows,
@@ -101,6 +107,8 @@ from market_data.structure import (
     translate_coinbase_market_trade,
 )
 from market_data.stream_enrollment import (
+    BookDeliveryRelease,
+    book_output_series,
     QualificationEvidence,
     StreamEnrollment,
     StreamEnrollmentManifest,
@@ -188,6 +196,29 @@ MARKET_STRUCTURE_PAIRS: Mapping[str, MarketStructurePairContract] = {
 }
 
 
+def _pair_contract(pair_id: str) -> MarketStructurePairContract:
+    pair = MARKET_STRUCTURE_PAIRS.get(str(pair_id or "").strip().lower())
+    if pair is None:
+        raise ValueError(f"market_structure_pair_invalid: allowed={','.join(MARKET_STRUCTURE_PAIRS)}")
+    return pair
+
+
+def _pair_definition_ids(product_id: str) -> tuple[str, str]:
+    slug = product_id.lower().replace("-", "_")
+    return f"ms_coinbase_{slug}", f"ms_coinbase_l2_{slug}"
+
+
+def _pair_mapping(pair: MarketStructurePairContract, spot_id: str) -> dict[str, Any]:
+    return dict(
+        primary_instrument_id=pair.futures_instrument_id,
+        related_instrument_id=spot_id,
+        role="spot_reference",
+        effective_from=AUTHENTICATED_STREAM_PROOF_EFFECTIVE_AT,
+        mapping_reason="operator-approved futures/spot market-structure relationship",
+        mapping_source="market_structure_authenticated_stream_proof.v1",
+    )
+
+
 def _trade_fleet_manifest() -> StreamEnrollmentManifest:
     return load_stream_enrollment_manifest(DEFAULT_TRADE_FLEET_MANIFEST)
 
@@ -235,6 +266,115 @@ def _stable_hash(payload: Mapping[str, Any]) -> str:
             default=str,
         ).encode("utf-8")
     ).hexdigest()
+
+
+def _quote_bounds(decision):
+    return {**asdict(decision), **{key: getattr(decision, key).astimezone(UTC).isoformat()
+                                 for key in ("source_cutoff", "computed_at")}}
+
+
+def retained_book_features(
+    spans: Iterable[CertifiedBookSpan], *, contract: dict, session_id: str,
+    decision: BookDeliveryRange, carry: BookDeliveryRange | None = None,
+    _recorded_carry: bool = False,
+) -> tuple[tuple[BboFeatureFact, ...], tuple[DepthFeatureFact, ...]]:
+    """Project one bounded delivery decision from the certified reader.
+
+    The caller supplies its exact source boundaries and clock. Consume the
+    entire decision before selecting outputs. A storage chunk is never a new
+    decision. The returned candidates do not attest to publication.
+    """
+    from .book_projection import VERIFIER_VERSION, prefix_hash
+
+    product, valuation = unpack_book_contract(contract)
+    if contract["delivery"] != "retained" or contract["contract_version"] != L2_BOOK_FACT_VERSION:
+        raise ValueError("market_book_retained_contract_required")
+    review = BookDeliveryRelease(**contract["config"]["book_delivery_release"])
+    if not session_id or session_id == review.session_id:
+        raise ValueError("market_book_successor_session_required")
+    binding = _stable_hash(contract)
+    cutoff = decision.computed_at
+    valuation_hash = valuation.material_hash
+    if carry is not None and (
+        carry.previous_manifest_id != decision.previous_manifest_id
+        or carry.previous_prefix_hash != decision.previous_prefix_hash
+        or carry.as_of_commit_seq > decision.as_of_commit_seq
+        or carry.source_cutoff > decision.source_cutoff or carry.computed_at > cutoff
+        or (carry.through_manifest_id == decision.through_manifest_id and carry.computed_at == cutoff)
+    ):
+        raise ValueError("market_book_delivery_carry_invalid")
+
+    def accepted_states() -> Iterator[BookStateView | ResponsePoint]:
+        chain = decision.previous_prefix_hash
+        previous = None
+        pending = carry
+        for span in spans:
+            if chain == decision.through_prefix_hash or (chain is None and span.first_receive_ordinal != 1):
+                raise ValueError("market_book_delivery_scope_mismatch")
+            chain = prefix_hash(chain, span.source_hash)
+            if (span.prefix_hash != chain or span.contract_hash != binding
+                    or span.verifier_version != VERIFIER_VERSION or span.series_id != review.series_id
+                    or span.valuation_hash != valuation_hash or span.session_id != session_id
+                    or span.trade_series_id != contract["config"]["trade_series_id"]
+                    or not 1 <= span.first_receive_ordinal <= span.last_receive_ordinal
+                    or not span.first_received_at <= span.last_received_at <= span.known_at <= decision.source_cutoff
+                    or not 0 <= span.max_commit_seq <= decision.as_of_commit_seq):
+                raise ValueError("market_book_delivery_scope_mismatch")
+            if pending and (span.known_at > pending.source_cutoff or span.max_commit_seq > pending.as_of_commit_seq):
+                raise ValueError("market_book_delivery_carry_invalid")
+            if (span.interrupted_at is None) != (span.interruption_hash is None) or (
+                span.interrupted_at is not None and (
+                    not span.known_at <= span.interrupted_at <= decision.source_cutoff
+                    or chain != decision.through_prefix_hash
+                )
+            ):
+                raise ValueError("market_book_delivery_interruption_changed")
+            if previous is not None and (
+                span.known_at < previous.known_at or span.max_commit_seq < previous.max_commit_seq
+                or span.connection_epoch < previous.connection_epoch
+                or span.first_receive_ordinal != (
+                    previous.last_receive_ordinal + 1 if span.connection_epoch == previous.connection_epoch else 1
+                )
+            ):
+                raise ValueError("market_book_delivery_discontinuity")
+            last = None
+            for state in span.states:
+                pos = state.source_position
+                position = (pos.receive_ordinal, pos.event_ordinal)
+                if (state.series_id != review.series_id or pos.definition_id != review.definition_id
+                        or pos.session_id != session_id or pos.connection_epoch != span.connection_epoch
+                        or pos.provider_product_id != product.provider_product_id
+                        or not span.first_receive_ordinal <= pos.receive_ordinal <= span.last_receive_ordinal
+                        or (last is not None and position <= last)
+                        or not state.validity_interval_id or state.known_at > span.known_at):
+                    raise ValueError("market_book_delivery_state_mismatch")
+                last = position
+                # Replay the prior prefix in source order. Only its unfinished
+                # seconds can still win. Later inputs may correct any second.
+                if pending and state.effective_at < pending.computed_at.replace(microsecond=0):
+                    continue
+                yield state
+            if pending and span.manifest_id == pending.through_manifest_id:
+                # An interruption detected before the prior cutoff may have
+                # committed later. The prior pin records actual visibility.
+                visible = span.interrupted_at and span.interrupted_at <= pending.source_cutoff
+                if _recorded_carry and pending.interruption_hash is None:
+                    visible = False
+                if (chain != pending.through_prefix_hash
+                        or (span.interruption_hash if visible else None) != pending.interruption_hash):
+                    raise ValueError("market_book_delivery_carry_invalid")
+                pending = None
+            previous = span
+        if (previous is None or pending or chain != decision.through_prefix_hash
+                or previous.manifest_id != decision.through_manifest_id):
+            raise ValueError("market_book_delivery_incomplete")
+        if previous.interruption_hash != decision.interruption_hash:
+            raise ValueError("market_book_delivery_interruption_changed")
+
+    return derive_book_features(
+        accepted_states(), contract=valuation, bbo_series_id=review.bbo_series_id,
+        depth_series_id=review.depth_series_id, computed_at=cutoff,
+    )
 
 
 def _build_execution_book_tape_from_replay(
@@ -564,31 +704,9 @@ class MarketStructureService:
             else:
                 tick_size = _instrument_decimal(instrument, "tick_size")
                 quantity_step = _instrument_decimal(instrument, "qty_step")
-                output_series = [
-                    {
-                        "fact_type": L2_BOOK_FACT_TYPE,
-                        "schema_version": enrollment.contract_version,
-                        "series_id": series_id,
-                    },
-                    {
-                        "fact_type": BBO_FACT_TYPE,
-                        "schema_version": BBO_FACT_VERSION,
-                        "series_id": bbo_series_id,
-                        "timeframe_seconds": 1,
-                    },
-                    {
-                        "fact_type": DEPTH_FACT_TYPE,
-                        "schema_version": DEPTH_FACT_VERSION,
-                        "series_id": depth_series_id,
-                        "timeframe_seconds": 1,
-                    },
-                    {
-                        "fact_type": RESPONSE_FACT_TYPE,
-                        "schema_version": RESPONSE_FACT_VERSION,
-                        "series_id": response_series_id,
-                        "timeframe_seconds": 1,
-                    },
-                ]
+                output_series = book_output_series(
+                    series_id, bbo_series_id, depth_series_id, response_series_id,
+                )
                 runtime_config = {
                     "schema_version": "market_structure_l2_stream_config.v1",
                     "enrollment_id": enrollment.enrollment_id,
@@ -656,6 +774,75 @@ class MarketStructureService:
             "definitions": definitions,
         }
 
+    def _pair_definitions(self, pair: MarketStructurePairContract):
+        """Read both sides together. Never substitute another product or venue."""
+        expected = {}
+        products = (pair.futures_product_id, pair.spot_product_id)
+        for product in products:
+            trades, book = _pair_definition_ids(product)
+            expected[trades] = product, ("market_trades", "heartbeats"), MARKET_TRADE_FACT_VERSION
+            expected[book] = product, ("level2", "heartbeats"), L2_BOOK_FACT_VERSION
+        instruments = {pair.futures_product_id: pair.futures_instrument_id}
+        found = {}
+        for row in self.repository.list_stream_definitions():
+            key = row["id"]
+            coinbase = row["provider"] == "COINBASE" and row["venue"] == "COINBASE_DIRECT"
+            if key not in expected:
+                # Definition upsert resolves by identity, even under an alias.
+                if (coinbase and row["provider_product_id"] in products
+                        and tuple(row["channels"]) in (("market_trades", "heartbeats"), ("level2", "heartbeats"))):
+                    raise RuntimeError(f"market_structure_pair_definition_alias: definition_id={key}")
+                continue
+            product, channels, contract = expected[key]
+            instrument = instruments.setdefault(product, row["instrument_id"])
+            if (key in found or not coinbase or row["source_kind"] != "stream"
+                    or row["provider_product_id"] != product or row["instrument_symbol"] != product
+                    or tuple(row["channels"]) != channels or row["contract_version"] != contract
+                    or row["instrument_id"] != instrument):
+                raise RuntimeError(f"market_structure_pair_definition_mismatch: definition_id={key}")
+            found[key] = row
+        return found
+
+    def _pair_feature_inputs(self, pair: MarketStructurePairContract, known_at: datetime):
+        """Use only registered identities. Current delivery is separate from historical BBO."""
+        definitions = self._pair_definitions(pair)
+        bbo_ids = []
+        for product in (pair.futures_product_id, pair.spot_product_id):
+            _, key = _pair_definition_ids(product)
+            if key not in definitions:
+                raise RuntimeError(f"market_structure_pair_book_missing: definition_id={key}")
+            row = definitions[key]
+            cfg = row["config"]
+            bbo = market_data_repo.resolve_series_id(
+                instrument_id=row["instrument_id"], fact_type=BBO_FACT_TYPE,
+                contract_version=BBO_FACT_VERSION, timeframe_seconds=1)
+            if (row["series_fact_type"] != L2_BOOK_FACT_TYPE or row["timeframe_seconds"] is not None
+                    or cfg.get("schema_version") != "market_structure_l2_stream_config.v1"
+                    or type(cfg.get("bbo_series_id")) is not int or cfg["bbo_series_id"] != bbo):
+                raise RuntimeError(f"market_structure_pair_bbo_mismatch: definition_id={key}")
+            if "book_delivery_release" in cfg:
+                release = BookDeliveryRelease(**cfg["book_delivery_release"])
+                release.successor_config(cfg, installed=True)
+                if (release.definition_id, release.series_id) != (key, row["series_id"]):
+                    raise RuntimeError(f"market_structure_pair_release_mismatch: definition_id={key}")
+            elif {"enrollment_id", "manifest_hash", "output_series"} & cfg.keys():
+                expected = book_output_series(row["series_id"], bbo, cfg.get("depth_series_id"),
+                                              cfg.get("response_feature_series_id"))
+                if not cfg.get("enrollment_id") or not cfg.get("manifest_hash") or cfg.get("output_series") != expected:
+                    raise RuntimeError(f"market_structure_pair_outputs_mismatch: definition_id={key}")
+            elif cfg.get("pair_id") != pair.pair_id:
+                raise RuntimeError(f"market_structure_pair_owner_mismatch: definition_id={key}")
+            bbo_ids.append(bbo)
+        spot_id = definitions[_pair_definition_ids(pair.spot_product_id)[1]]["instrument_id"]
+        mapping_id = self.repository.require_instrument_mapping(**_pair_mapping(pair, spot_id), known_at=known_at)
+        basis = market_data_repo.resolve_series_id(
+            instrument_id=pair.futures_instrument_id, fact_type=BASIS_FACT_TYPE,
+            contract_version=BASIS_FACT_VERSION, timeframe_seconds=1)
+        derivative = market_data_repo.resolve_series_id(
+            instrument_id=pair.futures_instrument_id, fact_type=DERIVATIVE_STATE_FACT_TYPE,
+            contract_version=DERIVATIVE_STATE_FACT_VERSION, timeframe_seconds=None)
+        return bbo_ids[0], bbo_ids[1], mapping_id, basis, derivative
+
     def configure_pair(
         self,
         *,
@@ -664,14 +851,22 @@ class MarketStructureService:
         max_spool_bytes: int = DEFAULT_SPOOL_BYTES,
         max_segment_bytes: int = DEFAULT_SEGMENT_BYTES,
     ) -> dict[str, Any]:
-        normalized_pair = str(pair_id or "").strip().lower()
-        pair = MARKET_STRUCTURE_PAIRS.get(normalized_pair)
-        if pair is None:
-            raise ValueError(
-                f"market_structure_pair_invalid: allowed={','.join(MARKET_STRUCTURE_PAIRS)}"
-            )
+        pair = _pair_contract(pair_id)
+        normalized_pair = pair.pair_id
+        # Pair setup writes trade and book definitions separately. Reject the
+        # entire request before the first write if any sibling has another owner.
+        installed = self._pair_definitions(pair)
+        for row in installed.values():
+            cfg = row["config"]
+            if (row["enabled"] or row["lease_current"] or row["desired_state"] != "stopped"
+                    or cfg.get("pair_id") != pair.pair_id
+                    or {"manifest_hash", "enrollment_id", "book_delivery_release", "output_series"} & cfg.keys()):
+                raise RuntimeError(f"market_structure_pair_definition_owned: definition_id={row['id']}")
+        if installed and len(installed) != 4:
+            raise RuntimeError("market_structure_pair_incomplete: reconcile partial configuration")
         futures = get_instrument_record(pair.futures_instrument_id)
-        if str(futures.get("symbol")) != pair.futures_product_id:
+        if (str(futures.get("id")) != pair.futures_instrument_id
+                or str(futures.get("symbol")) != pair.futures_product_id):
             raise RuntimeError(
                 "market_structure_catalog_conflict: futures instrument/product mismatch"
             )
@@ -686,6 +881,10 @@ class MarketStructureService:
             raise RuntimeError(
                 f"market_structure_spot_registration_failed: product_id={pair.spot_product_id} error={error}"
             )
+        if (spot.get("symbol") != pair.spot_product_id or not spot.get("id")
+                or any(row["instrument_id"] != spot["id"] for row in installed.values()
+                       if row["provider_product_id"] == pair.spot_product_id)):
+            raise RuntimeError("market_structure_catalog_conflict: spot instrument/product mismatch")
         trade_source = SourceIdentity(
             provider="COINBASE",
             venue="COINBASE_DIRECT",
@@ -831,7 +1030,7 @@ class MarketStructureService:
                     "quantity_semantics": "provider_proven",
                 },
             )
-            definition_id = f"ms_coinbase_{product_id.lower().replace('-', '_')}"
+            definition_id, l2_definition_id = _pair_definition_ids(product_id)
             definition = self.repository.upsert_stream_definition(
                 definition_id=definition_id,
                 source_id=source_id,
@@ -860,9 +1059,6 @@ class MarketStructureService:
                 },
             )
             definitions.append(definition)
-            l2_definition_id = (
-                f"ms_coinbase_l2_{product_id.lower().replace('-', '_')}"
-            )
             l2_definition = self.repository.upsert_stream_definition(
                 definition_id=l2_definition_id,
                 source_id=l2_source_id,
@@ -937,14 +1133,7 @@ class MarketStructureService:
                     ).material_hash,
                 }
             )
-        mapping_id = self.repository.register_instrument_mapping(
-            primary_instrument_id=str(futures["id"]),
-            related_instrument_id=str(spot["id"]),
-            role="spot_reference",
-            effective_from=AUTHENTICATED_STREAM_PROOF_EFFECTIVE_AT,
-            mapping_reason="operator-approved futures/spot market-structure relationship",
-            mapping_source="market_structure_authenticated_stream_proof.v1",
-        )
+        mapping_id = self.repository.register_instrument_mapping(**_pair_mapping(pair, str(spot["id"])))
         return {
             "schema_version": "market_structure_pair_configuration.v1",
             "pair_id": normalized_pair,
@@ -971,13 +1160,8 @@ class MarketStructureService:
             raise ValueError(
                 "market_feature_materialization_invalid: end must follow start"
             )
-        configured = self.configure_pair(pair_id=pair_id)
-        pair = MARKET_STRUCTURE_PAIRS[str(configured["pair_id"])]
-        series_by_product = {
-            str(row["product_id"]): dict(row) for row in configured["series"]
-        }
-        futures = series_by_product[pair.futures_product_id]
-        spot = series_by_product[pair.spot_product_id]
+        pair = _pair_contract(pair_id)
+        futures_bbo_id, spot_bbo_id, mapping_id, basis_id, derivative_id = self._pair_feature_inputs(pair, decision_time)
 
         source_series = market_data_repo.list_series_metadata(
             instrument_id=pair.futures_instrument_id
@@ -1000,8 +1184,8 @@ class MarketStructureService:
             )
         lookback_start = start_at - timedelta(seconds=60)
         source_commit_seq = self.repository.cross_stream_input_commit_seq(
-            futures_bbo_series_id=int(futures["bbo_series_id"]),
-            spot_bbo_series_id=int(spot["bbo_series_id"]),
+            futures_bbo_series_id=futures_bbo_id,
+            spot_bbo_series_id=spot_bbo_id,
             oi_series_id=int(oi_series[0]["id"]) if oi_series else None,
             funding_series_id=(
                 int(funding_series[0]["id"]) if funding_series else None
@@ -1012,14 +1196,14 @@ class MarketStructureService:
         )
 
         futures_bbo = self.repository.read_bbo_features(
-            series_id=int(futures["bbo_series_id"]),
+            series_id=futures_bbo_id,
             start=start_at,
             end=end_at,
             known_at=decision_time,
             as_of_commit_seq=source_commit_seq,
         )
         spot_bbo = self.repository.read_bbo_features(
-            series_id=int(spot["bbo_series_id"]),
+            series_id=spot_bbo_id,
             start=start_at - timedelta(seconds=2),
             end=end_at,
             known_at=decision_time,
@@ -1028,10 +1212,13 @@ class MarketStructureService:
         basis_facts = derive_basis_features(
             futures_bbo,
             spot_bbo,
-            mapping_id=str(configured["mapping_id"]),
+            mapping_id=mapping_id,
             computed_at=decision_time,
-            series_id=int(futures["basis_series_id"]),
+            series_id=basis_id,
         )
+
+        if any(row.effective_at < AUTHENTICATED_STREAM_PROOF_EFFECTIVE_AT for row in basis_facts):
+            raise ValueError("market_structure_pair_mapping_not_effective")
 
         oi_records = (
             market_data_repo.read_open_interest(
@@ -1072,7 +1259,7 @@ class MarketStructureService:
                 oi_records=oi_records,
                 funding_records=funding_records,
                 oi_gaps=oi_gaps,
-                series_id=int(futures["derivative_state_series_id"]),
+                series_id=derivative_id,
                 expected_oi_interval_seconds=DERIVATIVE_OI_INTERVAL_SECONDS,
                 computed_at=decision_time,
             )
@@ -2445,6 +2632,274 @@ class MarketStructureService:
             with contextlib.suppress(Exception):
                 self.repository.release(claim)
 
+    def advance_book_quotes(self, *, storage_root: Path, session_id: str | None = None,
+                            definition_id: str | None = None, publish_source: bool = False) -> dict | None:
+        """Resolve at most one decision for a retained definition or explicit session."""
+        from .book_projection import VERIFIER_VERSION
+
+        if (session_id is None) == (definition_id is None):
+            raise ValueError("market_book_quote_owner_required")
+        if definition_id is not None:
+            head = self.repository.next_book_quote_head(definition_id=definition_id, verifier=VERIFIER_VERSION)
+            session_id = head.session_id
+        else:
+            head = self.repository.book_quote_head(session_id=session_id, verifier=VERIFIER_VERSION)
+        target = dict(session_id=session_id, storage_root=storage_root)
+        if head.ordinal and not head.completed:
+            return self.retain_book_quotes(**target, ordinal=head.ordinal)
+        if not head.manifest_id:
+            if head.ordinal or head.interrupted_digest:
+                raise RuntimeError("market_book_quote_source_missing")
+            return None
+        prior = BookDeliveryRange.from_bounds(head.previous) if head.previous else None
+        due = head.unfinished and datetime.fromisoformat(head.unfinished["due"]) <= head.computed
+        publication = None
+        if not head.prefix or not head.source_at:
+            if due and prior and prior.through_manifest_id != head.manifest_id:
+                # A missing certificate on the next spool cannot expand an
+                # earlier timer's verified scope or prevent it from closing.
+                timer = replace(prior, previous_manifest_id=head.unfinished["after"],
+                                previous_prefix_hash=head.unfinished["prefix"], computed_at=head.computed)
+                return self.retain_book_quotes(**target, ordinal=head.ordinal + 1, decision=timer)
+            if publish_source is True:
+                # Publish only this original spool, then sample both clocks
+                # again after commit. A concurrent decision gets its own turn.
+                publication = self.repository.publish_book_quote_source(
+                    **target, day=head.storage_day, manifest_id=head.manifest_id)
+                fresh = self.repository.book_quote_head(session_id=session_id, verifier=VERIFIER_VERSION)
+                if (fresh.ordinal, fresh.manifest_id) != (head.ordinal, head.manifest_id):
+                    raise RuntimeError("market_book_quote_head_changed")
+                head = fresh
+            if not head.prefix or not head.source_at:
+                raise RuntimeError("market_book_quote_source_uncertified")
+        if head.source_at > head.cutoff or (head.interruption and (
+            head.interrupted_digest != head.digest or head.interrupted_at > head.cutoff
+        )):
+            raise RuntimeError("market_book_quote_source_not_visible")
+        anchor = prefix = None
+        ceiling = head.ceiling
+        if prior:
+            ceiling = max(ceiling, prior.as_of_commit_seq)
+            anchor, prefix = prior.through_manifest_id, prior.through_prefix_hash
+            if anchor == head.manifest_id:
+                if prefix != head.prefix or (prior.interruption_hash and prior.interruption_hash != head.interruption):
+                    raise RuntimeError("market_book_quote_source_changed")
+                if prior.interruption_hash == head.interruption and not due:
+                    return None
+                anchor, prefix = prior.previous_manifest_id, prior.previous_prefix_hash
+            if head.unfinished:
+                anchor, prefix = head.unfinished["after"], head.unfinished["prefix"]
+
+        cut = BookDeliveryRange(
+            previous_manifest_id=anchor, previous_prefix_hash=prefix,
+            through_manifest_id=head.manifest_id, through_prefix_hash=head.prefix,
+            as_of_commit_seq=ceiling, source_cutoff=head.cutoff, computed_at=head.computed,
+            interruption_hash=head.interruption,
+        )
+        return self.retain_book_quotes(**target, ordinal=(head.ordinal or 0) + 1, decision=cut,
+                                       _publication=publication)
+
+    def retain_book_quotes(self, *, session_id: str, ordinal: int | None, storage_root: Path,
+                           decision: BookDeliveryRange | None = None, _publication=None) -> dict:
+        """Publish or resume an exact retained range. This is not a consumer acknowledgement."""
+        from market_data.book_calculation import RESPONSE_MAX_LEVELS
+        from market_data.book_segments import MAX_EVENTS
+        from .book_projection import VERIFIER_VERSION
+
+        if ordinal is None and decision is not None:
+            raise ValueError("market_book_quote_ordinal_required")
+        ordinal, contract, rows = self.repository.book_quote_context(session_id=session_id, ordinal=ordinal)
+        saved = rows.get((ordinal, False))
+        if saved is not None:
+            if decision is not None and _quote_bounds(decision) != saved["decision"]:
+                raise RuntimeError("market_book_quote_claim_changed")
+            result = rows.get((ordinal, True))
+            if result is not None:
+                if result["input_hash"] != _stable_hash(saved):
+                    raise RuntimeError("market_book_quote_receipt_changed")
+                return result
+            decision = BookDeliveryRange.from_bounds(saved["decision"])
+        if decision is None:
+            raise ValueError("market_book_quote_cut_required")
+
+        prior = rows.get((ordinal - 1, False))
+        carry = None
+        if prior is None:
+            if ordinal != 1 or decision.previous_manifest_id is not None:
+                raise ValueError("market_book_quote_origin_required")
+        else:
+            previous = BookDeliveryRange.from_bounds(prior["decision"])
+            if (rows[ordinal - 1, True]["input_hash"] != _stable_hash(prior)
+                    or decision.source_cutoff < previous.source_cutoff
+                    or decision.computed_at < previous.computed_at
+                    or decision.as_of_commit_seq < previous.as_of_commit_seq
+                    or (previous.interruption_hash is not None and
+                        (previous.through_manifest_id != decision.through_manifest_id
+                         or previous.interruption_hash != decision.interruption_hash))):
+                raise ValueError("market_book_quote_continuity_invalid")
+            if prior["unfinished"]:
+                carry = replace(previous, previous_manifest_id=prior["unfinished"]["after"],
+                                previous_prefix_hash=prior["unfinished"]["prefix"])
+            if decision.through_manifest_id == previous.through_manifest_id:
+                if decision.interruption_hash and not previous.interruption_hash:
+                    carry = carry or previous
+                elif not carry or decision.computed_at < datetime.fromisoformat(prior["unfinished"]["due"]):
+                    raise ValueError("market_book_quote_timer_not_due")
+            if not carry and (decision.previous_manifest_id, decision.previous_prefix_hash) != (
+                    previous.through_manifest_id, previous.through_prefix_hash):
+                raise ValueError("market_book_quote_source_skipped")
+
+        unfinished = None
+        response_states = []
+
+        def read():
+            nonlocal unfinished
+            count = 0
+            _, valuation = unpack_book_contract(contract)
+            selection = RetainedBookSelection(contract=valuation, max_levels=RESPONSE_MAX_LEVELS)
+            replay = carry is not None
+            after, prefix = decision.previous_manifest_id, decision.previous_prefix_hash
+            for span in self.certified_book_spans(definition_id=contract["definition_id"], session_id=session_id,
+                                                  storage_root=storage_root, delivery=decision,
+                                                  _quote_retry=ordinal if saved is not None else None,
+                                                  _quote_selection=selection,
+                                                  _publication=_publication if not carry and not saved else None):
+                count += len(span.states)
+                if count > MAX_EVENTS:
+                    raise ValueError("market_book_quote_limit: reduce selected range")
+                # Only new accepted states belong to this response decision.
+                # Earlier states are replayed solely to finish open quotes.
+                if replay:
+                    replay = span.manifest_id != carry.through_manifest_id
+                else:
+                    response_states.extend(span.states)
+                for state in span.states:
+                    due = state.effective_at.astimezone(UTC).replace(microsecond=0) + timedelta(seconds=1)
+                    if due > decision.computed_at:
+                        if unfinished is None:
+                            unfinished = dict(after=after, prefix=prefix, due=due.isoformat())
+                        else:
+                            unfinished["due"] = min(unfinished["due"], due.isoformat())
+                yield span
+                after, prefix = span.manifest_id, span.prefix_hash
+
+        bbo, depth = retained_book_features(
+            read(), contract=contract, session_id=session_id, decision=decision, carry=carry,
+            _recorded_carry=prior is not None)
+        pin = dict(version="market.book.quotes.v2", session=session_id, ordinal=ordinal,
+                   contract=_stable_hash(contract), verifier=VERIFIER_VERSION,
+                   prior=_stable_hash(rows[ordinal - 1, True]) if prior else None,
+                   decision=_quote_bounds(decision), unfinished=unfinished)
+        responses = ()
+        if response_states:
+            pin["response"], responses = self.repository._retained_book_responses(
+                response_states, contract=contract, saved=saved.get("response") if saved else None)
+            if datetime.fromisoformat(pin["response"]["computed_at"]) < decision.computed_at:
+                raise RuntimeError("market_book_quote_uncertified_or_future")
+        return self.repository._commit_book_quote(pin=pin, bbo=bbo, depth=depth, responses=responses)
+
+    def certified_book_spans(
+        self, *, definition_id: str, session_id: str, storage_root: Path = DEFAULT_STORAGE_ROOT,
+        window: dict | None = None, delivery: BookDeliveryRange | None = None,
+        _quote_retry: int | None = None, _quote_selection: RetainedBookSelection | None = None,
+        _publication=None,
+    ) -> Iterator[CertifiedBookSpan]:
+        """Stream a verified prefix of one managed book without generating research outputs."""
+        from .book_projection import VERIFIER_VERSION, certified_projections, certified_window, prefix_hash
+
+        store = FilesystemRawArchiveObjectStore(Path(storage_root).expanduser().resolve() / "objects")
+        scope = dict(definition_id=definition_id, session_id=session_id, store=store)
+        projections = (certified_projections(self.repository, **scope) if window is None and delivery is None else
+                       certified_window(self.repository, **scope, window=window, delivery=delivery,
+                                        quote_retry=_quote_retry, quote_selection=_quote_selection,
+                                        publication=_publication))
+        chain = None
+        for segment, project, records, _, high_water, at in projections:
+            chain = project.prefix_hash or prefix_hash(chain, segment.digest)
+            evidence = segment.evidence
+            contract = evidence["contract"]
+            _, valuation = unpack_book_contract(contract)
+            yield CertifiedBookSpan(
+                manifest_id=segment.manifest_id, series_id=segment.series_id, session_id=session_id,
+                connection_epoch=segment.connection_epoch,
+                first_receive_ordinal=segment.first_receive_ordinal,
+                last_receive_ordinal=segment.last_receive_ordinal,
+                first_received_at=records[0].received_at, last_received_at=records[-1].received_at,
+                known_at=at, states=tuple(project.states),
+                closures=tuple(v for v in project.validity if v.closing_position is not None),
+                max_commit_seq=high_water, source_hash=segment.digest, prefix_hash=chain,
+                verifier_version=VERIFIER_VERSION,
+                contract_hash=_stable_hash(contract), valuation_hash=valuation.material_hash,
+                trade_series_id=contract["config"].get("trade_series_id"),
+                interruption=project.interruption, interrupted_at=project.interrupted_at,
+                interruption_hash=project.interruption_hash,
+            )
+
+    def _replay_segment_session(self, *, definition_id, session_id, storage_root, execution_instrument_id):
+        from .book_projection import certified_projections
+
+        store = FilesystemRawArchiveObjectStore(Path(storage_root).expanduser().resolve() / "objects")
+        states, closures, hashes, manifests = [], [], [], []
+        snapshots = batches = checkpoints = raw_count = invalidations = 0
+        for segment, projection, records, _, _, _ in certified_projections(
+            self.repository, definition_id=definition_id, session_id=session_id, store=store,
+        ):
+            if execution_instrument_id is not None:
+                states.extend(projection.states)
+                closures.extend(row for row in projection.validity if row.closing_position is not None)
+                if projection.interruption:
+                    closures.append(projection.interruption)
+            snapshots += len(projection.snapshots)
+            batches += len(projection.batches)
+            checkpoints += len(projection.checkpoints)
+            invalidations += sum(q.invalidating for q in projection.book_quality)
+            raw_count += len(records)
+            hashes.append(segment.digest)
+            if projection.interruption_hash:
+                hashes.append(projection.interruption_hash)
+                invalidations += 1
+            manifests.append(segment.manifest_id)
+        if not hashes:
+            raise RuntimeError("market_book_segment_session_empty")
+        evidence = segment.evidence
+        trade_records = ()
+        trade_series = evidence["contract"]["config"].get("trade_series_id")
+        if states and trade_series is not None:
+            trade_records = tuple(self.repository.read_trades(
+                series_id=int(trade_series),
+                start=min(row.effective_at for row in states) - timedelta(seconds=2),
+                end=max(row.effective_at for row in states) + timedelta(seconds=2),
+                known_at_lte=max(row.known_at for row in states),
+            ))
+        version = "market.book_session_replay.v2"
+        fingerprint = _stable_hash({
+            "schema_version": version, "definition_id": definition_id, "session_id": session_id,
+            "segments": hashes,
+            "execution_trades": [(row.version_id, row.fact.material_hash) for row in trade_records],
+        })
+        result = {
+            "schema_version": version, "definition_id": definition_id, "session_id": session_id,
+            "raw_manifest_ids": manifests, "raw_record_count": raw_count, "snapshot_count": snapshots,
+            "mutation_batch_count": batches, "checkpoint_count": checkpoints,
+            "checkpoint_delta_equal": True if checkpoints else None, "replay_fingerprint": fingerprint,
+            "final_state_hash": None if projection.interrupted_at else evidence["state_hash"],
+            "transport_invalidation_count": invalidations,
+            "reconciliation": {"equal": True, "certificate": "source_only"},
+            "features": {"bbo_count": 0, "depth_count": 0, "persisted_equal": None},
+        }
+        if execution_instrument_id is not None:
+            if not checkpoints or not states:
+                raise RuntimeError("market_book_tape_missing_certified_states")
+            tape = _build_execution_book_tape_from_replay(
+                states=states, closing_validity=closures, instrument_id=execution_instrument_id,
+                replay_fingerprint=fingerprint, trade_records=trade_records,
+            )
+            result["execution_book_tape"] = tape.to_dict()
+            result["execution_book_tape_bundle"] = ExecutionBookTapeBundle(
+                schema_version=EXECUTION_BOOK_TAPE_BUNDLE_SCHEMA_VERSION, tapes=(tape,),
+            ).to_dict()
+        return result
+
     def replay_book_session(
         self,
         *,
@@ -2455,6 +2910,11 @@ class MarketStructureService:
     ) -> dict[str, Any]:
         """Replay acknowledged raw objects without provider access."""
 
+        if self.repository.book_segment_session(session_id=session_id):
+            return self._replay_segment_session(
+                definition_id=definition_id, session_id=session_id,
+                storage_root=storage_root, execution_instrument_id=execution_instrument_id,
+            )
         definitions = self.repository.list_stream_definitions(
             definition_id=definition_id
         )

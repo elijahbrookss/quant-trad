@@ -48,6 +48,14 @@ def test_page_packing_keeps_codec_byte_bound_and_resumes_without_skipping(
             SELECT {CANONICAL_ROW_COLUMNS} {CANONICAL_ROW_FROM}
             WHERE versions.storage_day=:day ORDER BY versions.market_commit_seq,versions.id
         """), {"day": day}).mappings().all()
+        # The byte-budget query must return precisely the original typed
+        # columns and cursor order, including tails starting mid-page.
+        cursor = source[0]
+        packed = session.execute(fact_archival._ARCHIVE_SOURCE_PAGE_QUERY, {
+            "day": day, "seq": cursor["market_commit_seq"], "id": cursor["id"],
+            "limit": 2, "max_bytes": 1_000_000,
+        }).mappings().all()
+        assert packed == source[1:]
     expected = [{key: value for key, value in row.items() if key != "storage_day"} for row in source]
     # Enough for two ASCII rows and SQL's whitespace/clock allowance, but not
     # three. The former six-times-every-byte estimate could not admit even one.
