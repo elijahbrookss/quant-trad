@@ -1727,6 +1727,14 @@ registration stops publication. Take the usual lifecycle and archive day
 fences. Share the partition row with hot inserts while excluding any
 change of day state. Do not seal the day or change its authority.
 
+The [saved movement switch](../persistence/STORAGE_MANAGEMENT.md#one-saved-recent-data-window)
+governs archive and reclaim transactions. For automatic source publication,
+recheck the supervisor's exact saved policy revision and hash under that
+transaction's management lock. A pause blocks admission of further
+automatic turns, including timers and retries. It cannot cancel feature
+ingestion already admitted against certified history. An explicit request
+can still finish that historical decision without moving source data.
+
 Use the same source verifier, immutable object, byte check and certificate
 transaction as normal maintenance. Resample the decision clocks after that
 commit. Stop if a competing decision advanced the head. If the process

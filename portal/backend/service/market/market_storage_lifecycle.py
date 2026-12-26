@@ -41,7 +41,7 @@ from ..storage.repos.fact_retention import canonical_fact_retention_repository
 from ..storage_management import StorageConflict
 from .market_structure_service import DEFAULT_STORAGE_ROOT, MarketStructureService
 from .canonical_retention import CanonicalFactRetentionExecutor
-from ..storage.history_policy import saved_canonical_policy
+from ..storage.history_policy import require_saved_history_policy, saved_canonical_policy
 
 
 logger = logging.getLogger(__name__)
@@ -897,7 +897,7 @@ class MarketStorageLifecycleSupervisor:
             return dict(self._snapshot)
 
     def run_once(self) -> dict[str, Any]:
-        if self._retained_definitions and self._thread.is_alive() and threading.current_thread() is not self._thread:
+        if self._retained_definitions and threading.current_thread() is not self._thread:
             raise MarketStorageLifecycleBusyError("market_storage_lifecycle_owner_busy")
         with self._snapshot_lock:
             if self._snapshot["state"] in {"starting", "disabled"}:
@@ -1066,7 +1066,33 @@ class MarketStorageLifecycleSupervisor:
                     json.dumps(value, sort_keys=True, allow_nan=False))
         return value
 
-    def _retained_turns(self, next_visit: float) -> None:
+    @staticmethod
+    def _retained_witness(result):
+        # Independent follow-ups may have degraded the aggregate status. Only
+        # the actual raw and canonical visit establishes this opportunity.
+        canonical = result.get("canonical_retention", {})
+        plan = canonical.get("plan") or {}
+        # "blocked" also covers older-day ordering, even when every
+        # publication resource is available. Never override a write blocker.
+        if (canonical.get("status") not in ("bounded", "scan_complete", "no_eligible_work", "blocked")
+                or canonical.get("failure_count") != 0 or plan.get("execution_enabled") is not True
+                or plan.get("cold_layout") is not True or plan.get("execution_available") is not True
+                or plan.get("pressure", {}).get("archive_write_blockers") != []
+                or any(outcome["status"] == "failed" for outcome in result.get("outcomes", ()))):
+            return None
+        return canonical.get("storage_policy")
+
+    def _admit_retained_turn(self, witness):
+        # Even an already-certified head or a pending timer needs fresh
+        # automatic admission. End this transaction before taking source locks.
+        executor = self.service.canonical_executor
+        with executor.repository.database.session() as session:
+            policy = require_saved_history_policy(
+                session, witness=witness, policy=self.policy.canonical_retention, storage_root=self.storage_root)
+            executor._require_archive(policy=policy, storage_root=self.storage_root,
+                                      action="retained_delivery", book_publication=True)
+
+    def _retained_turns(self, next_visit: float, witness) -> None:
         """Use only the ordinary wait between visits. No maintenance transaction is open."""
         books = MarketStructureService(repository=self.service.market_repository)
         definitions = self._retained_definitions
@@ -1097,8 +1123,10 @@ class MarketStorageLifecycleSupervisor:
                     control.limit(seconds=self.policy.canonical_retention.execution_statement_timeout_ms / 1000)
                     control.register_check(self, check_stop)
                     with controlled_execution(control, check_on_exit=False):
+                        self._admit_retained_turn(witness)
                         receipt = books.advance_book_quotes(
-                            definition_id=definition, storage_root=self.storage_root, publish_source=True)
+                            definition_id=definition, storage_root=self.storage_root, publish_source=True,
+                            _storage_policy_witness=witness)
                     if receipt is not None:
                         progressed = True
                 except Exception as exc:
@@ -1130,10 +1158,10 @@ class MarketStorageLifecycleSupervisor:
             wait = self.policy.interval_seconds
             try:
                 result = self.run_once()
-                if self._retained_definitions and result.get("canonical_retention", {}).get("storage_policy"):
+                if self._retained_definitions and (witness := self._retained_witness(result)):
                     due = monotonic() + wait
                     try:
-                        self._retained_turns(due)
+                        self._retained_turns(due, witness)
                     finally:
                         wait = max(0, due - monotonic())
             except MarketStorageLifecycleBusyError as exc:

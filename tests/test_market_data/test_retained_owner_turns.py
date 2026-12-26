@@ -21,7 +21,10 @@ BUSY = lifecycle.MarketStorageLifecycleBusyError
 
 def _run():
     return dict(status="completed", failure_count=0, plan={"summary": {}},
-                canonical_retention=dict(status="bounded", storage_policy={"policy_revision": 1}))
+                canonical_retention=dict(status="bounded", failure_count=0,
+                                         plan=dict(execution_available=True, execution_enabled=True,
+                                                   cold_layout=True, pressure={"archive_write_blockers": []}),
+                                         storage_policy={"policy_revision": 1, "policy_hash": "a"*64}))
 
 
 def _owner(definitions=("A", "B"), *, policy=POLICY, **options):
@@ -45,6 +48,14 @@ def test_retained_turns_require_the_existing_execution_and_saved_policy_gates():
         lifecycle.MarketStorageLifecycleSupervisor(policy=POLICY, retained_definitions=("A",))
 
 
+def test_scoped_run_once_refuses_external_ownership_even_before_thread_start(monkeypatch):
+    worker = _owner()
+    monkeypatch.setattr(worker.service, "run", lambda **kw: pytest.fail("concurrent external visit"))
+    with pytest.raises(BUSY, match="owner_busy"):
+        worker.run_once()
+    assert worker.snapshot()["state"] == "starting"
+
+
 def _walk(monkeypatch, worker, *, normal, advance):
     # Use the real recurring loop on a virtual wall clock. A due visit must
     # interrupt even a busy rotation. Do not mock selection or retry in it.
@@ -56,7 +67,8 @@ def _walk(monkeypatch, worker, *, normal, advance):
         assert at[0] < 1500
         return worker._stop.is_set()
 
-    def step(self, *, definition_id, storage_root, publish_source):
+    def step(self, *, definition_id, storage_root, publish_source, _storage_policy_witness):
+        assert _storage_policy_witness == _run()["canonical_retention"]["storage_policy"]
         assert publish_source is True and self.repository is worker.service.market_repository
         assert storage_root == worker.storage_root
         assert 0 < current_execution_control().remaining_seconds() <= 60
@@ -64,9 +76,12 @@ def _walk(monkeypatch, worker, *, normal, advance):
 
     monkeypatch.setattr(lifecycle, "monotonic", lambda: at[0])
     monkeypatch.setattr(worker._stop, "wait", elapse)
+    monkeypatch.setattr(worker, "_admit_retained_turn", lambda witness: None)
     monkeypatch.setattr(worker.service, "run", lambda **kw: normal(at[0], elapse))
     monkeypatch.setattr(MarketStructureService, "advance_book_quotes", step)
-    worker._run()
+    worker.start()
+    worker._thread.join(timeout=4)
+    assert not worker._thread.is_alive()
 
 
 def test_busy_and_failed_sources_do_not_starve_ordinary_work_or_healthy_sources(monkeypatch):
@@ -121,6 +136,63 @@ def test_no_delivery_when_paused_and_idle_polls_leave_the_next_visit_due(monkeyp
     assert calls == [(owner, sec) for sec in range(60, 120) for owner in ("A", "B")]
 
 
+@pytest.mark.parametrize("phase", ["blocked", "busy", "disabled", "dry_run", "stop_requested", "degraded",
+                                   "unknown", "canonical_fault", "raw_failure", "unconfigured", "missing_plan",
+                                   "execution_disabled", "wrong_layout", "unavailable"])
+def test_unsuccessful_maintenance_never_dispatches_from_stale_witness(monkeypatch, phase):
+    worker = _owner()
+    calls = []
+
+    def normal(now, elapse):
+        if now:
+            worker._stop.set()
+        result = _run()
+        if phase == "raw_failure":
+            result.update(status="degraded", failure_count=1, outcomes=[{"status": "failed"}])
+        elif phase == "canonical_fault":
+            result["canonical_retention"]["failure_count"] = 1
+        elif phase == "unconfigured":
+            result["canonical_retention"]["storage_policy"] = None
+        elif phase == "missing_plan":
+            result["canonical_retention"]["plan"] = None
+        elif phase == "execution_disabled":
+            result["canonical_retention"]["plan"]["execution_enabled"] = False
+        elif phase == "unavailable":
+            result["canonical_retention"]["plan"]["execution_available"] = False
+        elif phase == "wrong_layout":
+            result["canonical_retention"]["plan"]["cold_layout"] = False
+        elif phase == "blocked":
+            result["canonical_retention"]["status"] = phase
+            result["canonical_retention"]["plan"]["pressure"]["archive_write_blockers"] = ["archive_mount_unavailable"]
+        else:
+            result["canonical_retention"]["status"] = phase
+        return result
+
+    _walk(monkeypatch, worker, normal=normal, advance=lambda *args: calls.append(args[0]))
+    assert not calls
+
+
+@pytest.mark.parametrize("phase", ["bounded", "scan_complete", "no_eligible_work", "blocked"])
+def test_independent_recovery_refusal_preserves_admitted_turn(monkeypatch, phase):
+    worker = _owner(recovery_runner=lambda **kw: dict(state="blocked", reason="backup_reserve"))
+    calls = []
+
+    def normal(now, elapse):
+        result = _run()
+        result["canonical_retention"]["status"] = phase
+        if now:
+            worker._stop.set()
+        return result
+
+    def advance(owner, now, elapse):
+        calls.append(owner)
+        worker._stop.set()
+
+    _walk(monkeypatch, worker, normal=normal, advance=advance)
+    assert calls == ["A"]
+    assert worker.snapshot()["last_run"]["status"] == "degraded"
+
+
 def test_supervisor_orders_followups_before_delivery_and_interrupts_existing_owner(monkeypatch):
     started = Event()
     events = []
@@ -144,6 +216,7 @@ def test_supervisor_orders_followups_before_delivery_and_interrupts_existing_own
         pytest.fail("stop did not interrupt the retained turn")
 
     monkeypatch.setattr(worker.service, "run", normal)
+    monkeypatch.setattr(worker, "_admit_retained_turn", lambda witness: None)
     monkeypatch.setattr(MarketStructureService, "advance_book_quotes", active)
     worker.start()
     try:

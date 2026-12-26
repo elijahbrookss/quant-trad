@@ -2633,7 +2633,8 @@ class MarketStructureService:
                 self.repository.release(claim)
 
     def advance_book_quotes(self, *, storage_root: Path, session_id: str | None = None,
-                            definition_id: str | None = None, publish_source: bool = False) -> dict | None:
+                            definition_id: str | None = None, publish_source: bool = False,
+                            _storage_policy_witness=None) -> dict | None:
         """Resolve at most one decision for a retained definition or explicit session."""
         from .book_projection import VERIFIER_VERSION
 
@@ -2665,7 +2666,8 @@ class MarketStructureService:
                 # Publish only this original spool, then sample both clocks
                 # again after commit. A concurrent decision gets its own turn.
                 publication = self.repository.publish_book_quote_source(
-                    **target, day=head.storage_day, manifest_id=head.manifest_id)
+                    **target, day=head.storage_day, manifest_id=head.manifest_id,
+                    storage_policy_witness=_storage_policy_witness)
                 fresh = self.repository.book_quote_head(session_id=session_id, verifier=VERIFIER_VERSION)
                 if (fresh.ordinal, fresh.manifest_id) != (head.ordinal, head.manifest_id):
                     raise RuntimeError("market_book_quote_head_changed")

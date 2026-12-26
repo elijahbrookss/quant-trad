@@ -579,9 +579,19 @@ does not change raw-object expiry rules or add a timer.
 
 The same supervisor can take a fixed tuple of retained stream definitions
 for isolated qualification. No deployed entry point supplies it. The
-ordinary visit runs first, including configured follow-ups. Only a visit
-with an enabled saved canonical policy leaves its normal waiting interval
-available to [retained book decisions](MARKET_STRUCTURE_DATA_PLANE.md).
+ordinary visit runs first, including configured follow-ups. With a retained
+scope, only that supervisor thread can enter `run_once`, even at startup.
+
+Failed raw or canonical work, an unavailable or disabled cold plan and
+archive-write blockers preclude delivery during that interval. A clean
+scan, a budget yield or day-level retirement limits can still leave room
+for [retained book decisions](MARKET_STRUCTURE_DATA_PLANE.md). An
+independently refused recovery remains visible without vetoing these
+turns. Neither an old witness nor a successful visit is permission to
+publish. Before each automatic turn, require the same saved revision and
+hash, enabled movement, writable target, reserve and current publication
+headroom. Release that admission transaction before taking source locks.
+
 The same thread handles one decision per definition in rotation, outside
 the maintenance transactions. The rotation continues across visits.
 After a full round without progress, wait at most one second before

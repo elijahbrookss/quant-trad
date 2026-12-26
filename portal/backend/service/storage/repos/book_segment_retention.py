@@ -14,13 +14,13 @@ def has_segments(session, day):
         "SELECT EXISTS(SELECT FROM market.book_segments WHERE storage_day=:day)"), {"day": day})
 
 
-def publish_retained_input(database, *, storage_root, day, session_id, manifest_id):
+def publish_retained_input(database, *, storage_root, day, session_id, manifest_id, storage_policy_witness=None):
     """Publish one immutable spool into the existing generation, leaving hot authority untouched."""
     from core.settings import get_settings
     from core.storage_mounts import configured_archive_root
     from market_data.archive import FilesystemRawArchiveObjectStore
     from ...market.book_projection import RetainedInput
-    from ..history_policy import _archive_policy, _read
+    from ..history_policy import _archive_policy, _read, require_saved_history_policy
     from .cold_history import cold_layout_active
     from .fact_archival import PostgresCanonicalFactArchiveRepository
     from .fact_retention import archive_admission_blockers, canonical_fact_retention_repository
@@ -40,10 +40,14 @@ def publish_retained_input(database, *, storage_root, day, session_id, manifest_
         if partition["state"] not in ("open", "sealed") or not cold_layout_active(session):
             raise RuntimeError("market_book_publication_authority_changed")
         require_directory_placement(session)
-        saved, _ = _read(session)
-        if saved is None or not saved.movement_enabled:
-            raise RuntimeError("market_book_publication_disabled")
-        policy = _archive_policy(session, saved, policy, root)
+        if storage_policy_witness is not None:
+            policy = require_saved_history_policy(session, witness=storage_policy_witness,
+                                                  policy=policy, storage_root=root)
+        else:
+            saved, _ = _read(session)
+            if saved is None or not saved.movement_enabled:
+                raise RuntimeError("market_book_publication_disabled")
+            policy = _archive_policy(session, saved, policy, root)
         blockers = archive_admission_blockers(policy=policy, book_publication=True,
             filesystem=canonical_fact_retention_repository._filesystem(root))
         if blockers:

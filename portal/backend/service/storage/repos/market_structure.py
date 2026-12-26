@@ -5137,12 +5137,12 @@ class PostgresMarketStructureRepository:
                     value = max(value, max((row["market_commit_seq"] for row in rows if row[field] == expected), default=0))
         return int(value)
 
-    def publish_book_quote_source(self, *, session_id, storage_root, day, manifest_id):
+    def publish_book_quote_source(self, *, session_id, storage_root, day, manifest_id, storage_policy_witness=None):
         """Certify an explicit retained input without sealing or transferring authority."""
         from .book_segment_retention import publish_retained_input
 
-        return publish_retained_input(db, storage_root=storage_root, day=day,
-                                      session_id=session_id, manifest_id=manifest_id)
+        return publish_retained_input(db, storage_root=storage_root, day=day, session_id=session_id,
+                                      manifest_id=manifest_id, storage_policy_witness=storage_policy_witness)
 
     def next_book_quote_head(self, *, definition_id, verifier):
         """Find the oldest outstanding source since the last admitted handoff."""

@@ -6,6 +6,7 @@ from time import monotonic, sleep
 import pytest
 from sqlalchemy import event, text
 
+from portal.backend.db.storage_target_models import StoragePolicyRecord, StorageTargetRecord
 from portal.backend.service.market.market_storage_lifecycle import (
     MarketStorageLifecycleService, MarketStorageLifecycleSupervisor,
 )
@@ -144,3 +145,79 @@ def test_interrupted_publication_leaves_no_claim_then_retries_busy_original(stor
     assert not worker.snapshot()["last_error"]
     assert _counts(storage) == (1, 1, 1, 1)
     assert outputs == [f.service.retain_book_quotes(session_id=f.claim.session_id, ordinal=1, storage_root=tmp_path)]
+
+
+@pytest.mark.parametrize("quotes", ["carry"], indirect=True)
+@pytest.mark.parametrize("change", ["pause", "reserve"])
+def test_timer_requires_current_turn_admission_but_explicit_completion_is_preserved(
+    storage, tmp_path, monkeypatch, quotes, change,
+):
+    f = quotes
+    initial = _cut(f.spans[-1])
+    owner = dict(session_id=f.claim.session_id, storage_root=tmp_path)
+    assert not f.service.retain_book_quotes(**owner, ordinal=1, decision=initial)["versions"]
+    settings, saved = _policy(storage, tmp_path, monkeypatch)
+    worker = _supervisor(storage, tmp_path, settings, f)
+    run, admit = worker.run_once, worker._admit_retained_turn
+    refused, errors = Event(), []
+
+    def change_after_visit():
+        result = run()
+        assert result["canonical_retention"]["storage_policy"]["policy_hash"] == saved.fingerprint
+        with storage.database.session() as tx:
+            lock_header_storage(tx)
+            if change == "pause":
+                tx.get(StoragePolicyRecord, 1).policy = replace(saved, movement_enabled=False).to_dict()
+            else:
+                tx.get(StorageTargetRecord, "activation-fixture").reserved_bytes = 2**60
+        return result
+
+    def check(witness):
+        try:
+            admit(witness)
+        except (StorageConflict, RuntimeError) as exc:
+            errors.append(str(exc))
+            refused.set()
+            raise
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "run_once", change_after_visit)
+        patch.setattr(worker, "_admit_retained_turn", check)
+        patch.setattr(MarketStructureService, "advance_book_quotes",
+                      lambda *a, **kw: pytest.fail("ineligible automatic timer"))
+        worker.start()
+        try:
+            assert refused.wait(10), worker.snapshot()
+        finally:
+            worker.stop(timeout_seconds=4)
+    assert ("history_policy_changed" if change == "pause" else "archive_free_reserve_reached") in errors[0]
+    assert _counts(storage)[2:] == (1, 1)
+    assert f.service.advance_book_quotes(**owner)["inserted"] == 4
+    assert _counts(storage)[2:] == (2, 2)
+
+
+def test_changed_policy_revision_fences_source_even_after_turn_admission(storage, tmp_path, monkeypatch):
+    f, *_ = _response_source(storage, tmp_path, monkeypatch, ends=(4,), source_day=storage.today)
+    settings, _ = _policy(storage, tmp_path, monkeypatch)
+    worker = _supervisor(storage, tmp_path, settings, f)
+    advance = MarketStructureService.advance_book_quotes
+    refused = Event()
+
+    def revise(self, **kwargs):
+        with storage.database.session() as tx:
+            lock_header_storage(tx)
+            tx.get(StoragePolicyRecord, 1).revision += 1
+        try:
+            return advance(self, **kwargs)
+        except StorageConflict as exc:
+            assert "history_policy_changed" in str(exc)
+            refused.set()
+            raise
+
+    monkeypatch.setattr(MarketStructureService, "advance_book_quotes", revise)
+    worker.start()
+    try:
+        assert refused.wait(10), worker.snapshot()
+    finally:
+        worker.stop(timeout_seconds=4)
+    assert _counts(storage) == (1, 0, 0, 0)
