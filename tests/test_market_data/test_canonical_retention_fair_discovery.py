@@ -412,6 +412,8 @@ def test_first_handoff_refusal_gets_one_fresh_automatic_visit(tmp_path, monkeypa
     ("reclaim_partition", True, True, _lock_error(_PARENT_LOCK), 0),
     ("reclaim_partition", True, False, _lock_error("SELECT 1 FOR UPDATE NOWAIT"), 0),
     ("reclaim_partition", True, False, _lock_error("LOCK TABLE market.fact_versions"), 0),
+    ("reclaim_partition", True, False, _lock_error("LOCK TABLE public.portal_storage_targets IN SHARE MODE NOWAIT"), 0),
+    ("reclaim_partition", True, False, _lock_error("LOCK TABLE ONLY market.cold_fact_pages IN ACCESS SHARE MODE NOWAIT"), 0),
     ("reclaim_partition", True, False, _lock_error(_PARENT_LOCK, "57014"), 1),
     ("reclaim_partition", True, False, module.MarketStorageLifecycleBusyError("shared lock"), 0),
     ("reclaim_partition", True, False, module.ColdStagePressure("storage pressure"), 0),

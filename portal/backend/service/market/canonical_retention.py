@@ -1041,14 +1041,17 @@ class CanonicalFactRetentionExecutor:
                         {"action": item["action"], "storage_day": day.isoformat(),
                          "status": "deferred", "reason": "canonical_retention_relation_busy"}
                     ))
-                    # 55P03 also covers lock timeouts. Only explicit table
-                    # NOWAIT probes in reclaim are immediate handoff refusals.
+                    # 55P03 also covers lock timeouts. Only the handoff's
+                    # market SHARE and ACCESS EXCLUSIVE probes qualify. Keep
+                    # placement guards (public or ACCESS SHARE) cooling.
                     statement = getattr(exc, "statement", None)
                     self._schedule_retry(
                         day=day, reason="relation_busy", policy=policy, now=monotonic(),
                         handoff_busy=(cold_cleanup and item["action"] == "reclaim_partition"
-                                      and isinstance(statement, str) and statement.startswith("LOCK TABLE ")
-                                      and statement.endswith(" MODE NOWAIT")),
+                                      and isinstance(statement, str)
+                                      and statement.startswith(("LOCK TABLE ONLY market.", "LOCK TABLE market."))
+                                      and statement.endswith((" IN SHARE MODE NOWAIT",
+                                                              " IN ACCESS EXCLUSIVE MODE NOWAIT"))),
                     )
                     if day == retry_day:
                         retry_followthrough = False
