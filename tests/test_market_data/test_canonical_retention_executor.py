@@ -1645,3 +1645,34 @@ def test_prior_failure_or_deferral_preserves_retry_and_precludes_delivery(tmp_pa
         _between_pages=lambda *a: pytest.fail("service after a failed or deferred page"))
     assert [item["status"] for item in result["outcomes"]] == [status, "page_acknowledged", "page_acknowledged"]
     assert any(item["storage_day"] == DAY.isoformat() for item in result["retry_schedule"])
+
+
+@pytest.mark.parametrize("miss", ["lifecycle_busy", "55P03", "57014"])
+def test_cleanup_lock_miss_keeps_turn_and_next_cleanup_but_statement_timeout_yields(
+    tmp_path, monkeypatch, miss,
+):
+    worker, _ = _scoped_pages(monkeypatch, dict(_item(), archived_rows=0, expected_rows=4))
+    events = []
+
+    def prune(db, **kw):
+        events.append("cleanup")
+        if len(events) > 1:
+            return dict(status="cold_identity_pruned", storage_day=DAY.isoformat(), rows_removed=1, day_complete=True)
+        if miss == "lifecycle_busy":
+            raise module.MarketStorageLifecycleBusyError("cold_fact_identity_prune_lifecycle_busy")
+        error = RuntimeError(miss)
+        reason = "canceling statement due to statement timeout" if miss == "57014" else "could not obtain lock"
+        error.orig = SimpleNamespace(pgcode=miss, diag=SimpleNamespace(message_primary=reason))
+        raise error
+
+    def page(**kw):
+        events.append("page")
+        return dict(status="page_acknowledged", row_count=1)
+
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", prune)
+    monkeypatch.setattr(worker, "_execute_step", page)
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_run_seconds=600, max_steps_per_run=2)
+    result = worker.run(policy=policy, storage_root=tmp_path, execute=True,
+                        _between_pages=lambda *a: events.append("turn"))
+    assert events == (["cleanup", "page", "page"] if miss == "57014" else ["cleanup", "page", "turn", "cleanup"])
+    assert result["failure_count"] == 0

@@ -588,8 +588,14 @@ The raw phase must have released its lock after successful admission.
 No archive transaction stays open. Require another ordinary step available
 and enough remaining visit time for the turn, a full plan and one full
 statement. Each turn uses one statement budget. The visit clock keeps
-running. A deferred or failed step, stop request or handoff to a fresh
-whole-day visit skips the opportunity. The retry order stays intact.
+running. A stop request or handoff to a fresh whole-day visit skips
+the opportunity. The retry order stays intact.
+
+A deferred or failed canonical action or a confirmed identity cleanup
+statement timeout (`57014`) prevents further retained turns inside this
+visit. If cleanup finds the lifecycle lock busy or receives a lock
+refusal (`55P03`), only that cleanup attempt yields. A successful page
+can still admit a turn, and cleanup keeps its next ordinary opportunity.
 
 Failed raw or canonical work, an unavailable or disabled cold plan and
 archive-write blockers preclude delivery during that interval. A clean
