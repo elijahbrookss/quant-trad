@@ -166,7 +166,8 @@ def verify_book_metadata_and_checkpoints(session, *, rows, object_store, byte_ve
     Checkpoints are optional acceleration artifacts; a session with no saved
     checkpoint is valid. Existing admitted checkpoints must remain readable.
     Reverification uses its committed checkpoint set, not future publications.
-    Full raw prefixes are verified separately before this function is called.
+    Return the retained source witnesses so the caller can verify their
+    exact raw placements together with the page's full raw prefixes.
     """
     scopes = {}
     members = defaultdict(list)
@@ -252,7 +253,7 @@ def verify_book_metadata_and_checkpoints(session, *, rows, object_store, byte_ve
                 raise RuntimeError(f"canonical_book_checkpoint_sources_invalid: checkpoint_id={checkpoint['id']}")
             # Check exact delivery mappings, not min/max manifest ranges. An
             # expired original may have a verified compacted replacement in the
-            # already-admitted raw prefix; original metadata itself is immutable.
+            # committed raw prefix. Original metadata itself is immutable.
             count = session.execute(text("""
                 SELECT count(DISTINCT manifests.id)
                 FROM market.raw_archive_manifests AS manifests

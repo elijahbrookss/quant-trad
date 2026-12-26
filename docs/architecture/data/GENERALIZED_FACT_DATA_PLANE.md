@@ -1149,11 +1149,14 @@ opening proof or any hot payloads. An interruption after flushing a new chunk
 rolls it and its holds back together; restoring the object permits the same
 ordinal to resume.
 
-Before publishing or verifying a canonical page, admission validates the whole
-contiguous chunk chain, its scope, descriptor hashes, and permanent dependency
-catalogs, then checks current object checksums. This reuses deep raw decoding,
-not old filesystem stamps. Each exact canonical root binds to objects from its
-own certified interval: a later placement cannot substitute another raw frame
+Before publishing or verifying a canonical page, admission selects its checkpoint
+sources. Each comes from a page root's stream at or before that root's ordinal.
+One traversal validates the whole contiguous chunk chain for both sets of roots,
+its scope, descriptor hashes, permanent dependency catalogs and current object
+checksums. Exact raw mapping and decode budgets remain separate for page and
+additional checkpoint witnesses. Admission reuses deep raw decoding and checks
+current files. Each exact canonical root binds to objects from its own certified
+interval. A later placement cannot substitute another raw frame
 at the same position. A previously certified larger interval may conservatively
 hold additional frames for a smaller root; it grants no access to future Facts
 and changes no known-at selection. Receipts and holds are append-only, and user

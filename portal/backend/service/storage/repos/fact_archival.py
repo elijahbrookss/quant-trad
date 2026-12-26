@@ -940,35 +940,64 @@ class PostgresCanonicalFactArchiveRepository:
         groups = defaultdict(list)
         for row in rows:
             groups[(row["series_id"], row["fact_type"])].append(row)
-        references = {}
         objects = ArchiveVerificationBatch(self.object_store, limits=ArchiveVerificationLimits(
             max_objects=self.max_dependency_objects, max_bytes=self.max_dependency_bytes,
         ), check_budget=self.check_budget)
         evidence_cache = self._dependency_evidence_cache()
         exact_rows = [row for row in rows if row["fact_type"] in EXACT_RAW_FACT_TYPES]
-        prefix_refs, root_bindings = resolve_verified_book_prefixes(
-            session, rows=exact_rows, byte_verifier=objects, max_objects=self.max_dependency_objects,
+        # Every retained checkpoint source has the same stream and an
+        # ordinal no later than its page root. Bind both sets to their own
+        # exact chunks in one traversal of the page's contiguous prefixes.
+        checkpoints, checkpoint_sources = _timed_verification_detail(
+            observer=measurement_observer, phase="book_checkpoint_proof",
+            operation=lambda: verify_book_metadata_and_checkpoints(
+                session, rows=rows, object_store=self.object_store,
+                byte_verifier=objects, max_objects=self.max_dependency_objects,
+                max_rows=self.max_raw_mapping_rows,
+                max_logical_bytes=self.limits.max_logical_bytes,
+                max_file_bytes=self.limits.max_file_bytes,
+                bound_checkpoint_ids=bound_checkpoint_ids,
+                check_budget=self.check_budget,
+                source_evidence_cache=self._checkpoint_evidence_cache(),
+            ),
+            summarize=lambda found: {
+                "root_count": len(rows), "object_count": len(found[0]),
+                "row_count": len(found[1]),
+            },
+        )
+        exact_ids = {row["id"] for row in exact_rows}
+        additional = [row for row in checkpoint_sources if row["id"] not in exact_ids]
+        references, root_bindings = resolve_verified_book_prefixes(
+            session, rows=(*exact_rows, *additional), byte_verifier=objects, max_objects=self.max_dependency_objects,
             bound_manifest_ids=bound_manifest_ids, check_budget=self.check_budget,
             measurement_observer=measurement_observer,
         )
-        references.update(prefix_refs)
-        exact_refs = _timed_verification_detail(
-            observer=measurement_observer, phase="exact_raw_proof",
-            operation=lambda: resolve_canonical_raw_archive_refs(
-                session, rows=exact_rows, object_store=self.object_store,
-                byte_verifier=objects, limits=self.raw_read_limits,
-                max_mapping_rows=self.max_raw_mapping_rows,
-                bound_manifest_ids=bound_manifest_ids,
-                check_budget=self.check_budget,
-                witness_manifest_ids=root_bindings,
-                identity_spool_directory=self.temporary_directory,
-                evidence_cache=evidence_cache,
-            ),
-            summarize=lambda found: {
-                "root_count": len(exact_rows), "object_count": len(found),
-            },
-        )
-        references.update(exact_refs)
+
+        def verify_exact_raw(witnesses, phase):
+            exact_refs = _timed_verification_detail(
+                observer=measurement_observer, phase=phase,
+                operation=lambda: resolve_canonical_raw_archive_refs(
+                    session, rows=witnesses, object_store=self.object_store,
+                    byte_verifier=objects, limits=self.raw_read_limits,
+                    max_mapping_rows=self.max_raw_mapping_rows,
+                    bound_manifest_ids=bound_manifest_ids,
+                    witness_manifest_ids=root_bindings,
+                    check_budget=self.check_budget,
+                    identity_spool_directory=self.temporary_directory,
+                    evidence_cache=evidence_cache,
+                ),
+                summarize=lambda found: {
+                    "root_count": len(witnesses), "object_count": len(found),
+                },
+            )
+            for identity, reference in exact_refs.items():
+                if references.setdefault(identity, reference) != reference:
+                    raise RuntimeError(f"canonical_archive_dependency_conflict: target_id={identity}")
+
+        # Keep the separate mapping and decode budgets for exact witnesses.
+        verify_exact_raw(exact_rows, "exact_raw_proof")
+        if additional:
+            verify_exact_raw(additional, "checkpoint_raw_proof")
         flow_refs = _timed_verification_detail(
             observer=measurement_observer, phase="flow_raw_proof",
             operation=lambda: self._flow_references(
@@ -1043,53 +1072,6 @@ class PostgresCanonicalFactArchiveRepository:
             operation=verify_current_objects,
             summarize=lambda _unused: {"object_count": len(references)},
         )
-        checkpoints, checkpoint_sources = _timed_verification_detail(
-            observer=measurement_observer, phase="book_checkpoint_proof",
-            operation=lambda: verify_book_metadata_and_checkpoints(
-                session, rows=rows, object_store=self.object_store,
-                byte_verifier=objects, max_objects=self.max_dependency_objects,
-                max_rows=self.max_raw_mapping_rows,
-                max_logical_bytes=self.limits.max_logical_bytes,
-                max_file_bytes=self.limits.max_file_bytes,
-                bound_checkpoint_ids=bound_checkpoint_ids,
-                check_budget=self.check_budget,
-                source_evidence_cache=self._checkpoint_evidence_cache(),
-            ),
-            summarize=lambda found: {
-                "root_count": len(rows), "object_count": len(found[0]),
-                "row_count": len(found[1]),
-            },
-        )
-        exact_ids = {row["id"] for row in exact_rows}
-        additional = [row for row in checkpoint_sources if row["id"] not in exact_ids]
-        if additional:
-            checkpoint_refs, checkpoint_bindings = resolve_verified_book_prefixes(
-                session, rows=additional, byte_verifier=objects, max_objects=self.max_dependency_objects,
-                bound_manifest_ids=bound_manifest_ids, check_budget=self.check_budget,
-                measurement_observer=measurement_observer)
-            checkpoint_exact_refs = _timed_verification_detail(
-                observer=measurement_observer, phase="checkpoint_raw_proof",
-                operation=lambda: resolve_canonical_raw_archive_refs(
-                    session, rows=additional, object_store=self.object_store,
-                    byte_verifier=objects, limits=self.raw_read_limits,
-                    max_mapping_rows=self.max_raw_mapping_rows,
-                    bound_manifest_ids=bound_manifest_ids,
-                    witness_manifest_ids=checkpoint_bindings,
-                    check_budget=self.check_budget,
-                    identity_spool_directory=self.temporary_directory,
-                    evidence_cache=evidence_cache,
-                ),
-                summarize=lambda found: {
-                    "root_count": len(additional), "object_count": len(found),
-                },
-            )
-            checkpoint_refs.update(checkpoint_exact_refs)
-            for identity, reference in sorted(checkpoint_refs.items()):
-                if identity not in references:
-                    result.append({"target_kind": "raw_manifest", "target_id": identity,
-                        "object_key": reference["object_key"], "object_sha256": reference["object_sha256"]})
-                elif references[identity] != reference:
-                    raise RuntimeError(f"canonical_archive_dependency_conflict: target_id={identity}")
         result.extend(checkpoints)
         if len(result) > self.max_dependency_objects:
             raise RuntimeError("canonical_archive_dependency_object_budget_exceeded: reduce page row limit")

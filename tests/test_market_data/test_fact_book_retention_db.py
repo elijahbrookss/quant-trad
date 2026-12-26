@@ -231,3 +231,50 @@ def _cold_book_handoff(storage, tmp_path, monkeypatch, split_sources):
 @pytest.mark.parametrize("split_sources", [False, True, "handoff", "legacy", "paged"])
 def test_cold_book_handoff_preserves_frozen_features_checkpoint_and_replay(storage, tmp_path, monkeypatch, split_sources):
     _cold_book_handoff(storage, tmp_path, monkeypatch, split_sources)
+
+
+def test_page_and_checkpoint_bind_once_to_their_own_raw_intervals(storage, tmp_path, monkeypatch):
+    from portal.backend.service.storage.repos import fact_book_prefix
+
+    fixture = _raw_book_fixture(storage, tmp_path, monkeypatch)
+    for index in range(len(fixture.results)):
+        _publish_book_result(fixture, index)
+    checkpoint = fixture.results[0].checkpoints[0]
+    encoded, ack = publish_book_checkpoint(checkpoint, object_store=fixture.store,
+                                           temporary_directory=tmp_path / "checkpoints")
+    fixture.structures.commit_book_checkpoint(fixture.claim, checkpoint=checkpoint, encoded=encoded,
+        acknowledgement=ack, source_manifest_ids=[fixture.manifests[0]])
+    archive = fact_archival.PostgresCanonicalFactArchiveRepository(
+        database=storage.database, object_store=fixture.store, temporary_directory=tmp_path / "staging",
+        limits=FactArchiveLimits(max_rows=1, row_group_size=1), max_raw_mapping_rows=4)
+    archive.seal_partition(fixture.day)
+    assert archive.stage_next_page(fixture.day)["last_receive_ordinal"] == 1
+    first = archive.stage_next_page(fixture.day)
+    assert archive.stage_next_page(fixture.day)["last_receive_ordinal"] == 2
+    assert archive.stage_next_page(fixture.day)["last_receive_ordinal"] == 3
+
+    # The second page needs a checkpoint on the first page. Even when both
+    # objects are admitted a later interval cannot stand in for the earlier one.
+    resolve = fact_book_prefix.resolve_verified_book_prefixes
+    traversals = []
+    def observe(session, **kwargs):
+        refs, bindings = resolve(session, **kwargs)
+        traversals.append({row["provenance"]["_qt_l2_evidence"]["receive_ordinal"]: bindings[row["id"]]
+                           for row in kwargs["rows"] if row["fact_type"] == "market.l2_book"})
+        return refs, bindings
+
+    def substitute_later_interval(session, **kwargs):
+        refs, bindings = observe(session, **kwargs)
+        return refs, {identity: {fixture.manifests[-1]} for identity in bindings}
+
+    monkeypatch.setattr(fact_book_prefix, "resolve_verified_book_prefixes", substitute_later_interval)
+    with pytest.raises(RuntimeError, match="canonical_raw_lineage_mapping_missing"):
+        archive.stage_next_page(fixture.day)
+    assert archive.inspect_partition(fixture.day)["page_count"] == 1
+    expected = {1: {fixture.manifests[0]}, 3: {fixture.manifests[-1]}}
+    assert traversals == [expected]
+    monkeypatch.setattr(fact_book_prefix, "resolve_verified_book_prefixes", observe)
+    assert archive.stage_next_page(fixture.day)["manifest_id"] != first["manifest_id"]
+    assert archive.verify_next_page(fixture.day)["status"] == "page_verified"
+    assert archive.verify_next_page(fixture.day)["status"] == "page_verified"
+    assert traversals == [expected, expected, {1: expected[1]}, expected]
