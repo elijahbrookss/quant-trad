@@ -186,3 +186,79 @@ groups:
           owner: qt-infra
           severity: warning
         isPaused: false
+      - uid: qt-collector-book-invalid
+        title: Collector has no current L2 book
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: quanttrad-postgres
+            model:
+              datasource:
+                type: grafana-postgresql-datasource
+                uid: quanttrad-postgres
+              editorMode: code
+              format: table
+              rawQuery: true
+              rawSql: >-
+                SELECT d.id AS definition_id,
+                       CASE WHEN b.lifecycle = 'valid'
+                             AND b.session_id = r.session_id
+                             AND b.connection_epoch = r.connection_epoch
+                             AND r.last_received_at >= now() - interval '2 minutes'
+                            THEN 0.0 ELSE 1.0 END::double precision AS value
+                FROM market.stream_definitions d
+                JOIN market.series s ON s.id = d.series_id
+                LEFT JOIN market.book_reconstruction_state b
+                  ON b.series_id = d.series_id AND b.definition_id = d.id
+                LEFT JOIN LATERAL (
+                  SELECT session_id, connection_epoch, last_received_at
+                  FROM market.raw_archive_manifests
+                  WHERE definition_id = d.id
+                  ORDER BY first_received_at DESC LIMIT 1
+                ) r ON true
+                WHERE d.enabled AND d.desired_state = 'running'
+                  AND s.fact_type = 'market.l2_book'
+          - refId: C
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: __expr__
+            model:
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              reducer: last
+              type: threshold
+              conditions:
+                - evaluator:
+                    params: [0]
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params: [C]
+                  reducer:
+                    params: []
+                    type: last
+                  type: query
+        noDataState: OK
+        execErrState: Alerting
+        for: 5m
+        annotations:
+          first_action: >-
+            Check Operations for the last valid book, snapshot, disconnects and
+            raw capture. Preserve the gap even if a fresh snapshot recovers.
+          recovery: >-
+            Confirm the book is valid and accepted updates have resumed.
+          summary: >-
+            Collector {{ $labels.definition_id }} has lacked current L2 book coverage
+            for five minutes.
+        labels:
+          component: market-data-collector
+          owner: qt-infra
+          severity: warning
+        isPaused: false
