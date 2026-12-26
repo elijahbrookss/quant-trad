@@ -42,6 +42,10 @@ _ADMITTED_FACT_TYPES = SELF_CONTAINED_FACT_TYPES | frozenset({
 })
 
 
+class ReclamationHandoffBusy(MarketStorageLifecycleBusyError):
+    """The exclusive lifecycle fence refused a prepared retirement."""
+
+
 def unproven_reclamation_fact_types(fact_types):
     """Shared admission status for planning and the final destructive gate."""
     return sorted(family for family in set(fact_types) - _ADMITTED_FACT_TYPES
@@ -405,7 +409,7 @@ class PostgresCanonicalFactReclamationRepository:
                 "SELECT pg_try_advisory_xact_lock(hashtextextended(:name,0))"
             ), {"name": _LIFECYCLE_LOCK_NAME}).scalar_one()
             if not acquired:
-                raise MarketStorageLifecycleBusyError(f"canonical_reclaim_lifecycle_busy: storage_day={day}; retry later")
+                raise ReclamationHandoffBusy(f"canonical_reclaim_lifecycle_busy: storage_day={day}; retry later")
             # _lock's shared acquisition is reentrant on THIS connection's
             # already-owned exclusive fence, never a second-connection wait.
             partition = self.archive._lock(session, day, statement_timeout_ms=self.limits.statement_timeout_ms)

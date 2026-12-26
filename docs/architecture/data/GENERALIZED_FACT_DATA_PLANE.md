@@ -640,6 +640,15 @@ being replaced by a progress hint. If the existing bounded queue cannot represen
 a yielded day, the scan stays before that day. Stop requests and explicit manual
 cursors retain their prior resume behavior.
 
+A cold day whose first counted refusal occurs at final handoff can retry
+on the next ordinary automatic visit. This applies only to the exclusive
+lifecycle fence or a PostgreSQL `55P03` on an explicit `LOCK TABLE … NOWAIT`
+during reclaim. The worker rolls back, moves on, and schedules the day
+behind retries already due. The next visit repeats fresh admission and
+verification. A second refusal, even on a different lock, waits the full
+`max_run_seconds`. Manual cursors, pressure, statement timeouts, earlier
+lock conflicts and errors keep their existing behavior.
+
 A visit can finish its fresh scan while the only remaining day is waiting
 for its next priority turn. In the cold layout, when no retry was selected,
 the worker can use that idle time for one automatic follow-through day with

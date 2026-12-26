@@ -22,7 +22,9 @@ from ..storage.repos.cold_retirement import prune_oldest_retired_identities
 from ..storage.repos.fact_archival import (
     PostgresCanonicalFactArchiveRepository, SelectedVerificationPage, validate_selected_verification_batch,
 )
-from ..storage.repos.fact_reclamation import FactReclamationLimits, PostgresCanonicalFactReclamationRepository
+from ..storage.repos.fact_reclamation import (
+    FactReclamationLimits, PostgresCanonicalFactReclamationRepository, ReclamationHandoffBusy,
+)
 from ..storage.repos.fact_retention import (
     COLD_RETIREMENT_ORDER_BLOCKER, archive_admission_blockers, canonical_fact_retention_repository,
     require_hot_window_elapsed,
@@ -133,8 +135,13 @@ class CanonicalFactRetentionExecutor:
             "next_eligible_in_seconds": max(0.0, state.next_eligible_at - now),
         } for state in sorted(self._retry_states.values(), key=lambda item: item.storage_day)]
 
-    def _schedule_retry(self, *, day, reason, policy, now, count_attempt=True):
+    def _schedule_retry(self, *, day, reason, policy, now, count_attempt=True, handoff_busy=False):
         state = self._retry_states.get(day)
+        # The worker selects due retries once at visit start. Allow only the
+        # first counted refusal at handoff to return on the next ordinary
+        # visit. Repeated contention pays the full cooldown, even if the
+        # conflicting lock changes. A retry must rebuild fresh evidence.
+        delay = 0 if handoff_busy and (state is None or not state.attempt_count) else policy.max_run_seconds
         if state is None:
             limit = max(1, policy.max_candidate_partitions)
             if len(self._retry_states) >= limit:
@@ -148,19 +155,19 @@ class CanonicalFactRetentionExecutor:
                 del self._retry_states[newest]
             state = _RetryState(
                 storage_day=day, first_failure_at=now, last_failure_at=now,
-                next_eligible_at=now + policy.max_run_seconds,
+                next_eligible_at=now + delay,
                 attempt_count=1 if count_attempt else 0, reason=reason,
             )
             self._retry_states[day] = state
         else:
             state.last_failure_at = now
-            state.next_eligible_at = now + policy.max_run_seconds
+            state.next_eligible_at = now + delay
             state.attempt_count += int(count_attempt)
             state.reason = reason
         logger.info(
             "canonical_retention_retry_scheduled | storage_day=%s attempt_count=%s "
             "retry_after_seconds=%s reason=%s",
-            day, state.attempt_count, policy.max_run_seconds, reason,
+            day, state.attempt_count, delay, reason,
         )
 
     def _clear_retry(self, day):
@@ -994,6 +1001,8 @@ class CanonicalFactRetentionExecutor:
                 self._schedule_retry(
                     day=day, reason=("cold_stage_pressure" if isinstance(exc, ColdStagePressure) else "lifecycle_busy"),
                     policy=policy, now=monotonic(),
+                    handoff_busy=(cold_cleanup and item["action"] == "reclaim_partition"
+                                  and isinstance(exc, ReclamationHandoffBusy)),
                 )
                 if day == retry_day:
                     retry_followthrough = False
@@ -1032,8 +1041,14 @@ class CanonicalFactRetentionExecutor:
                         {"action": item["action"], "storage_day": day.isoformat(),
                          "status": "deferred", "reason": "canonical_retention_relation_busy"}
                     ))
+                    # 55P03 also covers lock timeouts. Only explicit table
+                    # NOWAIT probes in reclaim are immediate handoff refusals.
+                    statement = getattr(exc, "statement", None)
                     self._schedule_retry(
                         day=day, reason="relation_busy", policy=policy, now=monotonic(),
+                        handoff_busy=(cold_cleanup and item["action"] == "reclaim_partition"
+                                      and isinstance(statement, str) and statement.startswith("LOCK TABLE ")
+                                      and statement.endswith(" MODE NOWAIT")),
                     )
                     if day == retry_day:
                         retry_followthrough = False

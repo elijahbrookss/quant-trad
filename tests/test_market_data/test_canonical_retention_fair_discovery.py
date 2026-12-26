@@ -351,3 +351,106 @@ def test_cold_idle_replan_respects_new_blocker_and_keeps_attempt_count(tmp_path,
     state = executor._retry_states[day]
     assert state.reason == "fresh_plan_not_eligible" and state.next_eligible_at == 630
     assert state.attempt_count == 2
+
+
+def _lock_error(statement, code="55P03"):
+    original = RuntimeError("database refused statement")
+    original.pgcode = code
+    return OperationalError(statement, {}, original)
+
+
+_PARENT_LOCK = "LOCK TABLE ONLY market.fact_versions IN ACCESS EXCLUSIVE MODE NOWAIT"
+
+
+@pytest.mark.parametrize("first", ["relation", "lifecycle"])
+@pytest.mark.parametrize("next_visit", ["reclaimed", "busy", "blocked"])
+def test_first_handoff_refusal_gets_one_fresh_automatic_visit(tmp_path, monkeypatch, first, next_visit):
+    day = date(2026, 9, 21)
+    clock, attempts = [30.], []
+
+    def plan(**kwargs):
+        after = kwargs["after_storage_day"]
+        eligible = not attempts or next_visit != "blocked"
+        actions = [] if after == day else [_item("reclaim_partition", day, eligible=eligible)]
+        return _plan(actions) | {"cold_layout": True}
+
+    def execute(**kwargs):
+        attempts.append(clock[0])
+        if len(attempts) == 1 and first == "lifecycle":
+            raise module.ReclamationHandoffBusy("exclusive lifecycle fence unavailable")
+        if len(attempts) == 1 or next_visit == "busy":
+            raise _lock_error(_PARENT_LOCK)
+        return {"status": "partition_reclaimed"}
+
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", lambda *a, **k: None)
+    worker = module.CanonicalFactRetentionExecutor(repository=SimpleNamespace(plan=plan, database=object()))
+    monkeypatch.setattr(worker, "_execute_step", execute)
+    worker._retry_states[day] = module._RetryState(day, 0, 0, 0, 0, "whole_day_ready")
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_run_seconds=600, max_steps_per_run=4)
+    run = dict(policy=policy, storage_root=tmp_path, execute=True)
+    visit = worker.run(**run)
+    assert attempts == [30.]  # No retry in the transaction or in the same visit.
+    assert visit["outcomes"][0]["status"] == "deferred"
+    assert visit["retry_schedule"][0]["next_eligible_in_seconds"] == 0
+    assert visit["retry_schedule"][0]["attempt_count"] == 1
+    clock[0] += 60
+    visit = worker.run(**run)
+    assert attempts == ([30.] if next_visit == "blocked" else [30., 90.])
+    if next_visit == "reclaimed":
+        assert not visit["retry_schedule"]
+    else:
+        state = visit["retry_schedule"][0]
+        assert state["next_eligible_in_seconds"] == 600
+        assert state["attempt_count"] == (1 if next_visit == "blocked" else 2)
+        assert state["reason"] == ("fresh_plan_not_eligible" if next_visit == "blocked" else "relation_busy")
+
+
+@pytest.mark.parametrize("action, cold, explicit, error, failures", [
+    ("stage_page", True, False, _lock_error(_PARENT_LOCK), 0),
+    ("reclaim_partition", False, False, _lock_error(_PARENT_LOCK), 0),
+    ("reclaim_partition", True, True, _lock_error(_PARENT_LOCK), 0),
+    ("reclaim_partition", True, False, _lock_error("SELECT 1 FOR UPDATE NOWAIT"), 0),
+    ("reclaim_partition", True, False, _lock_error("LOCK TABLE market.fact_versions"), 0),
+    ("reclaim_partition", True, False, _lock_error(_PARENT_LOCK, "57014"), 1),
+    ("reclaim_partition", True, False, module.MarketStorageLifecycleBusyError("shared lock"), 0),
+    ("reclaim_partition", True, False, module.ColdStagePressure("storage pressure"), 0),
+    ("reclaim_partition", True, False, RuntimeError("evidence changed"), 1),
+])
+def test_other_refusals_keep_full_cooldown(tmp_path, monkeypatch, action, cold, explicit, error, failures):
+    day = date(2026, 9, 21)
+    plan = _plan([_item(action, day)]) | {"cold_layout": cold}
+    worker = module.CanonicalFactRetentionExecutor(
+        repository=SimpleNamespace(plan=lambda **kw: plan, database=object()))
+
+    def refuse(**kwargs):
+        raise error
+
+    monkeypatch.setattr(module, "monotonic", lambda: 30.)
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", lambda *a, **k: None)
+    monkeypatch.setattr(worker, "_execute_step", refuse)
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_run_seconds=600, max_steps_per_run=1)
+    visit = worker.run(policy=policy, storage_root=tmp_path, execute=True,
+                       after_storage_day=day - timedelta(days=1) if explicit else None)
+    assert visit["failure_count"] == failures
+    assert visit["retry_schedule"][0]["next_eligible_in_seconds"] == 600
+
+
+def test_handoff_retry_joins_behind_an_older_due_failure(tmp_path, monkeypatch):
+    day, later = date(2026, 9, 21), date(2026, 9, 22)
+    plans = []
+
+    def plan(**kwargs):
+        plans.append(kwargs["after_storage_day"])
+        return _plan([_item("verify_page", later)]) | {"cold_layout": True}
+
+    worker = module.CanonicalFactRetentionExecutor(repository=SimpleNamespace(plan=plan, database=object()))
+    monkeypatch.setattr(module, "monotonic", lambda: 45.)
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", lambda *a, **k: None)
+    monkeypatch.setattr(worker, "_execute_step", lambda **kw: {"status": "page_verified"})
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_run_seconds=600, max_steps_per_run=1)
+    worker._retry_states[later] = module._RetryState(later, 0, 0, 20, 1, "relation_busy")
+    worker._schedule_retry(day=day, reason="relation_busy", policy=policy, now=30., handoff_busy=True)
+    worker.run(policy=policy, storage_root=tmp_path, execute=True)
+    assert plans == [later - timedelta(days=1)]
+    assert worker._retry_states[day].next_eligible_at == 30.
