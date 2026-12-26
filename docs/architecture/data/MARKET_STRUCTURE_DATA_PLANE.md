@@ -1546,6 +1546,15 @@ certify the book against raw evidence, exact ordering, decisions and checkpoint
 continuation. A missing optional feature is neither a source gap nor a recorded
 delivery. Existing tapes and stored versions keep their original commitments.
 
+When a feature names an input book state, resolve ownership from its recorded
+session. For managed sessions the canonical reader checks accepted positions
+in the original hot or retired segment, batching shared inputs. The source
+identity, product contract, position, validity, state and causal clocks must
+agree with the declaration. A missing managed input fails admission without
+falling back to legacy history. Source membership alone grants no delivery
+authority. A pair decision can also require the exact previously registered
+mapping known and effective at its decision time.
+
 Use the frozen dataset service's `prepare_book_calculation` for an explicit
 window, availability cutoff, commit ceiling, valuation contract and requested
 depth bands. The verified source prefix, calculation version, actual computation

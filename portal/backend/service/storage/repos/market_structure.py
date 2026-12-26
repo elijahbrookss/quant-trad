@@ -32,6 +32,7 @@ from market_data.book_archive import (
     BOOK_CHECKPOINT_FORMAT,
     EncodedBookCheckpoint,
 )
+from market_data.book_segments import event_id as book_event_id
 from market_data.canonical_adapters import (
     DERIVED_MARKET_STATE_SOURCE,
     canonicalize_basis_feature,
@@ -387,6 +388,46 @@ def _advance_book_fact_rollup(
 
 
 
+def _book_source_id(position):
+    return book_event_id(position["session_id"], position["connection_epoch"],
+                         position["receive_ordinal"], position["event_ordinal"])
+
+
+def _managed_book_sources(session, positions):
+    """Resolve the batch once per immutable session, including repeated feature inputs."""
+    from market_data.book_certification import unpack_book_contract
+    from .book_segments import installed
+
+    groups = defaultdict(list)
+    for position in positions:
+        groups[position["session_id"]].append(position)
+    if not groups or not installed(session):
+        return {}
+    owners = session.execute(text("""
+        SELECT b.session_id,b.definition_id,b.series_id,b.source_id,b.contract,
+               src.identity_key,series.fact_type,series.contract_version
+        FROM market.book_segment_sessions b
+        LEFT JOIN market.sources src ON src.id=b.source_id
+        LEFT JOIN market.series series ON series.id=b.series_id
+        WHERE b.session_id=ANY(:sessions)
+    """), {"sessions": list(groups)}).mappings()
+    result = {}
+    for owner in owners:
+        contract = owner["contract"]
+        if (owner["fact_type"] != "market.l2_book"
+                or owner["contract_version"] != L2_BOOK_FACT_VERSION
+                or contract["contract_version"] != L2_BOOK_FACT_VERSION
+                or contract["definition_id"] != owner["definition_id"]
+                or contract["series_id"] != owner["series_id"]):
+            raise RuntimeError("market_feature_book_binding_mismatch")
+        product, _ = unpack_book_contract(contract)
+        sid = owner["session_id"]
+        ids = {_book_source_id(p) for p in groups[sid]}
+        rows = canonical_fact_storage_repository.read_rows_by_ids(session, sorted(ids))
+        result[sid] = owner, product, rows
+    return result
+
+
 def _require_book_state_source(
     session,
     *,
@@ -394,6 +435,8 @@ def _require_book_state_source(
     position: Mapping[str, Any],
     validity_interval_id: str,
     state_hash: str,
+    feature: BboFeatureFact | DepthFeatureFact | ResponseFeatureFact | None = None,
+    managed_sources=None,
 ) -> None:
     """Require a canonical archive-acknowledged snapshot or mutation state."""
 
@@ -405,6 +448,41 @@ def _require_book_state_source(
                         for key in ("connection_epoch", "receive_ordinal", "event_ordinal"))
                 and row["payload"].get("validity_interval_id") == str(validity_interval_id)
                 and row["payload"].get("after_state_hash") == str(state_hash))
+
+    if managed_sources is None:
+        managed_sources = _managed_book_sources(session, [position])
+    if position["session_id"] in managed_sources:
+        # The exact reader verifies the segment digest, directory, decision and
+        # accepted position. A bound session must never fall back to legacy rows.
+        owner, product, rows = managed_sources[position["session_id"]]
+        row = rows[_book_source_id(position)]
+        evidence = row["provenance"]["_qt_l2_evidence"]
+        payload = row["payload"]
+        if (feature is None or owner["series_id"] != series_id or row["series_id"] != series_id
+                or row["source_id"] != owner["source_id"] or row["source_identity_key"] != owner["identity_key"]
+                or row["payload_schema_id"] != L2_BOOK_FACT_VERSION or row["observation_key"] != observation_key
+                or position["provider_product_id"] != product.provider_product_id
+                or evidence != {**position, "raw_record_id": evidence["raw_record_id"]}
+                or payload["product_definition_version_id"] != product.product_definition_version_id
+                or payload["reconstruction_version"] != BOOK_RECONSTRUCTION_VERSION
+                or not matches(row)):
+            raise ValueError("market_feature_source_incomplete: managed book state mismatch")
+        if isinstance(feature, ResponseFeatureFact):
+            # The post state determines the response clock. Pre and trough may be earlier.
+            time_matches = row["observation_time"] <= feature.effective_at and (
+                position != feature.post_book_source_position.material()
+                or row["observation_time"] == feature.effective_at)
+        else:
+            if (feature.provider_size_unit != product.provider_size_unit
+                    or (isinstance(feature, BboFeatureFact)
+                        and feature.product_definition_version_id != product.product_definition_version_id)):
+                raise ValueError("market_feature_source_incomplete: managed book product mismatch")
+            time_matches = row["observation_time"] == feature.source_effective_at
+        if (not time_matches or row["known_at_method"] != "platform_acceptance"
+                or row["observation_time_method"] != "provider_event_time_max"
+                or not row["accepted_at"] <= row["known_at"] <= feature.known_at):
+            raise ValueError("market_feature_source_incomplete: managed book clock mismatch")
+        return
 
     with canonical_fact_storage_repository.stream_rows_by_ids(session, text("""
         SELECT id FROM market.fact_versions
@@ -5003,9 +5081,14 @@ class PostgresMarketStructureRepository:
             derivative_rows = typed_families[4][1]
             response_rows = typed_families[5][1]
 
-            for fact in (*bbo_rows, *depth_rows):
+            book_rows = (*bbo_rows, *depth_rows)
+            positions = [f.source_position.material() for f in book_rows]
+            positions.extend(position.material() for f in response_rows for position in (
+                f.pre_book_source_position, f.trough_book_source_position, f.post_book_source_position))
+            managed_sources = _managed_book_sources(session, positions)
+            for fact in book_rows:
                 _require_book_state_source(
-                    session,
+                    session, feature=fact, managed_sources=managed_sources,
                     series_id=fact.source_l2_series_id,
                     position=fact.source_position.material(),
                     validity_interval_id=fact.validity_interval_id,
@@ -5074,7 +5157,7 @@ class PostgresMarketStructureRepository:
                     (fact.post_book_source_position, fact.post_state_hash),
                 ):
                     _require_book_state_source(
-                        session,
+                        session, feature=fact, managed_sources=managed_sources,
                         series_id=fact.source_l2_series_id,
                         position=position.material(),
                         validity_interval_id=fact.validity_interval_id,
