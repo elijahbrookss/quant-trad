@@ -611,6 +611,17 @@ connection checkout, kernel I/O, codec calls and commit/fsync are not hard
 wall-clock interrupt guarantees. An interrupted unacknowledged publication is
 reused safely on retry; acknowledged pages/receipts survive worker restarts.
 
+The identity-reference transition admits one validated restrictive payload
+reference to the globally unique ID or to its existing (ID, storage day)
+pair. Every attached child must inherit the active parent and keep its
+checks enabled. A separately prepared child constraint cannot replace that
+evidence. The paired key lets PostgreSQL exclude unrelated hot days during
+identity cleanup. No writer, reader or startup code switches constraints.
+Bootstrap retains the current ID-only shape during this compatibility
+window. Once every deployment and supported restore path has completed
+the separately approved transition and reversal is no longer required,
+retire ID-only admission and update the clean model together.
+
 The worker retains only in-process **scheduling hints**, never an executable
 plan. It revisits a partially processed day and advances beyond a failed/busy
 day or fully blocked candidate page so later days are not starved. A failed or

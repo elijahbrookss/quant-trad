@@ -450,6 +450,28 @@ def test_a_header_cannot_commit_without_its_payload(storage, monkeypatch):
         assert session.execute(text("SELECT count(*) FROM market.fact_versions")).scalar_one() == 0
 
 
+def test_payload_reference_requires_one_complete_parent_during_cutover(storage):
+    from portal.backend.db.fact_identity_schema import assert_fact_identity_references
+
+    with storage.database.session() as session:
+        conn = session.connection()
+        assert_fact_identity_references(conn)
+        child = "market." + fact_partition_name(storage.today)
+        paired = "FOREIGN KEY (id, storage_day) REFERENCES market.fact_identities(id, storage_day) ON DELETE RESTRICT"
+        conn.exec_driver_sql(f"ALTER TABLE ONLY {child} ADD CONSTRAINT by_day {paired} NOT VALID")
+        assert_fact_identity_references(conn)
+        conn.exec_driver_sql(f"ALTER TABLE {child} VALIDATE CONSTRAINT by_day")
+        assert_fact_identity_references(conn)
+        conn.exec_driver_sql(f"ALTER TABLE market.fact_hot_payloads ADD CONSTRAINT by_day {paired}")
+        with pytest.raises(RuntimeError, match="canonical_identity_reference_invalid"):
+            assert_fact_identity_references(conn)
+        conn.exec_driver_sql("ALTER TABLE market.fact_hot_payloads DROP CONSTRAINT fact_hot_payloads_id_fkey")
+        assert_fact_identity_references(conn)
+        ensure_fact_payload_partition(conn, storage.today + timedelta(days=2))
+        assert_fact_identity_references(conn)
+        session.rollback()
+
+
 def test_partition_identity_and_payload_immutability_are_enforced(storage):
     _ingest(storage)
     tomorrow = storage.today + timedelta(days=1)
