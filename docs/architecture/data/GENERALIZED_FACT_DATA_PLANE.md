@@ -658,7 +658,7 @@ the earliest cooldown-expiry time gets one priority bounded run after the existi
 `max_run_seconds` interval, with storage day breaking ties. Rescheduling moves
 that entry behind retries already eligible, including when its failed, busy or
 nonterminal attempt consumes the whole run. An old storage day cannot repeatedly
-jump ahead of a later retry that has been waiting longer past its cooldown. A successful nonterminal retry keeps a follow-through hint for that
+jump ahead of a later retry that has been waiting longer past its cooldown. By default, a successful nonterminal retry keeps a follow-through hint for that
 partition and cools for another `max_run_seconds` interval before its next
 priority run. Unrelated eligible days continue during every cooling interval,
 while the recovered partition cannot disappear behind a later cursor after a
@@ -676,14 +676,24 @@ being replaced by a progress hint. If the existing bounded queue cannot represen
 a yielded day, the scan stays before that day. Stop requests and explicit manual
 cursors retain their prior resume behavior.
 
-Ordinary in-run page batching is unchanged. A yielded automatic partition now
-shares the existing `max_run_seconds` cooldown even when it is the only remaining
-partition; this may leave an idle interval at the tail of a backlog. Follow-through
+Ordinary in-run page batching is unchanged. A yielded automatic partition
+normally shares the existing `max_run_seconds` cooldown even when it is the
+only remaining partition. This may leave an idle interval at the tail of a backlog. Follow-through
 hints remain volatile and share `max_candidate_partitions`; discovery fairness is
 bounded by that admitted queue capacity, not an unlimited backlog guarantee.
 Every retry starts from a fresh plan, and a changed blocker delays rather than
 bypasses admission. The run result and supervisor snapshot expose retry age,
 failure-attempt count, reason and next-eligibility delay.
+
+When a time or step limit interrupts automatic cold publication after a
+`page_acknowledged` commit and the day still has rows to publish, the worker
+can offer that day one more visit before cooling. Its existing queue entry
+takes the time of the first acknowledgement that visit. Earlier due entries
+stay ahead. Outstanding failures, refusals or blockers suppress this offer.
+A follow-through visit cannot renew the offer, even after another commit.
+This gives adjacent pages a chance to reuse raw and checkpoint data without
+changing discovery limits, preserving a database snapshot or extending a run.
+The next visit still replans and gives identity cleanup its normal turn.
 
 The automatic cold worker ends a visit on the last successful page
 verification or last hidden locator admission. Its existing bounded queue
