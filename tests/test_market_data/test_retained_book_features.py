@@ -1,0 +1,196 @@
+"""Prospective candidate parity only. No enrollment, database or publication."""
+from dataclasses import replace
+from datetime import timedelta
+from types import SimpleNamespace
+
+import pytest
+
+from market_data.book_certification import CertifiedBookSpan, book_contract, unpack_book_contract
+from market_data.canonical_adapters import canonicalize_bbo_feature, canonicalize_depth_feature
+from market_data.market_state import derive_book_features
+from market_data.order_book import BookSide, L2EventType, Level2BookReconstructor
+from market_data.stream_enrollment import BookDeliveryRelease, book_output_series
+from portal.backend.service.market.book_projection import VERIFIER_VERSION, prefix_hash
+from portal.backend.service.market.market_structure_service import _stable_hash, retained_book_features
+from tests.test_market_data.test_market_state_phase3 import SOURCE
+from tests.test_market_data.test_order_book_phase2 import BASE_TIME, _event
+
+
+SESSION = "mss_" + "b" * 32
+
+
+def _at(ms):
+    return BASE_TIME + timedelta(milliseconds=ms)
+
+
+def _contract(delivery="retained"):
+    review = BookDeliveryRelease(
+        review_id="isolated", manifest_hash="a" * 64, definition_id="ms-l2-bip",
+        definition_generation=1, control_generation=0, session_id="mss_" + "a" * 32,
+        lease_generation=1, series_id=10, bbo_series_id=20, depth_series_id=21,
+        response_feature_series_id=22, delivery=delivery,
+    )
+    config = review.successor_config(dict(
+        schema_version="market_structure_l2_stream_config.v1", manifest_hash=review.manifest_hash,
+        bbo_series_id=20, depth_series_id=21, response_feature_series_id=22,
+        output_series=book_output_series(10, 20, 21, 22), trade_series_id=30,
+        flow_feature_series_ids={"1": 31}, base_currency="BTC", quote_currency="USD",
+        provider_size_unit="contracts", contract_size="0.01",
+        product_definition_version_id="coinbase.BIP-20DEC30-CDE.product_contract.v1",
+    ))
+    return book_contract(SimpleNamespace(
+        provider_product_id="BIP-20DEC30-CDE", definition_id=review.definition_id,
+        definition_generation=2, contract_version="market.l2_book.v1", series_id=10, config=config,
+    ))
+
+
+@pytest.fixture
+def spans():
+    # Real post-event states and validity intervals, synthetic receipt envelopes.
+    contract = _contract()
+    product, valuation = unpack_book_contract(contract)
+    reducer = Level2BookReconstructor(series_id=10, contract=product)
+    result = []
+    chain = None
+    clocks = [(100, 130), (100, 170), (50, 300), (1100, 1300),
+              (2200, 2300), (3100, 3200), (2900, 4650)]
+    for n, (effective, received) in enumerate(clocks, 1):
+        snapshot = n in (1, 5)
+        updates = [(BookSide.BID, "99.99", "0" if n == 4 else str(n))]
+        if snapshot:
+            updates.append((BookSide.ASK, "100.01", "9"))
+        event = _event(
+            event_type=L2EventType.SNAPSHOT if snapshot else L2EventType.UPDATE,
+            receive_ordinal=n, sequence_num=n, updates=updates,
+        )
+        event = replace(
+            event, position=replace(event.position, session_id=SESSION),
+            mutations=tuple(replace(m, provider_event_time=_at(effective)) for m in event.mutations),
+            provider_message_time=_at(effective), received_at=_at(received),
+            accepted_at=_at(received + 1), known_at=_at(received + 1),
+        )
+        applied = reducer.process(event)
+        assert applied.accepted == (n != 4)
+        chain = prefix_hash(chain, event.material_hash)
+        result.append(CertifiedBookSpan(
+            series_id=10, session_id=SESSION, connection_epoch=0,
+            first_receive_ordinal=n, last_receive_ordinal=n,
+            first_received_at=event.received_at, last_received_at=event.received_at,
+            known_at=_at(received + 2), states=(applied.state,) if applied.state else (),
+            closures=tuple(v for v in applied.validity_versions if v.closing_position),
+            max_commit_seq=n, source_hash=event.material_hash, prefix_hash=chain,
+            contract_hash=_stable_hash(contract), valuation_hash=valuation.material_hash,
+            verifier_version=VERIFIER_VERSION, trade_series_id=30,
+        ))
+    return result
+
+
+def _decision(spans, **changes):
+    args = dict(
+        contract=_contract(), session_id=SESSION, previous_prefix_hash=None,
+        through_prefix_hash=spans[-1].prefix_hash, as_of_commit_seq=6, computed_at=_at(3300),
+    )
+    return retained_book_features(iter(spans), **(args | changes))
+
+
+def _legacy(spans, cutoff):
+    return derive_book_features(
+        (state for span in spans for state in span.states),
+        contract=unpack_book_contract(_contract())[1], bbo_series_id=20,
+        depth_series_id=21, computed_at=cutoff,
+    )
+
+
+def test_one_decision_ties_gaps_and_incomplete_bucket(spans):
+    chunks = spans[:6]
+    expected = _legacy(chunks, _at(3300))
+    quotes, depth = _decision(chunks)
+    assert (quotes, depth) == expected
+    # Equal effective times pick the later position. A later-arriving older
+    # update loses. An invalid book generates no carry. Second three is open.
+    assert [q.source_position.receive_ordinal for q in quotes] == [2, 5]
+    assert [q.known_at for q in quotes] == [_at(1000), _at(3000)]
+    assert quotes[0].validity_interval_id != quotes[1].validity_interval_id
+    assert len(depth) == 6
+    for quote in quotes:
+        rows = [row for row in depth if row.bucket_start == quote.bucket_start]
+        assert [row.band_bps for row in rows] == [5, 10, 25]
+        assert all(row.bbo_input_fingerprint == quote.input_fingerprint for row in rows)
+    for adapter, actual, legacy in zip(
+        (canonicalize_bbo_feature, canonicalize_depth_feature), (quotes, depth), expected, strict=True,
+    ):
+        assert [adapter(row, source=SOURCE) for row in actual] == [adapter(row, source=SOURCE) for row in legacy]
+    assert _decision(chunks[3:4], previous_prefix_hash=chunks[2].prefix_hash) == ((), ())
+
+
+def test_physical_chunking_does_not_change_the_decision(spans):
+    first, second, third = spans[:3]
+    digest = _stable_hash({"inputs": [span.source_hash for span in spans[:3]]})
+    merged = replace(
+        third, first_receive_ordinal=1, first_received_at=first.first_received_at,
+        states=first.states + second.states + third.states,
+        source_hash=digest, prefix_hash=prefix_hash(None, digest),
+    )
+    assert _decision([merged]) == _decision(spans[:3])
+    assert _decision([merged], computed_at=_at(999)) == ((), ())
+    assert len(_decision([merged], computed_at=_at(1000))[0]) == 1
+    with pytest.raises(ValueError, match="state_mismatch"):
+        _decision([replace(merged, states=merged.states[::-1])])
+
+
+def test_separate_correction_does_not_synthesize_intermediate_delivery(spans):
+    initial = _decision(spans[:6])
+    later = _decision(spans[6:], previous_prefix_hash=spans[5].prefix_hash,
+                      as_of_commit_seq=7, computed_at=_at(5000))
+    assert later == _legacy(spans[6:], _at(5000))
+    (correction,), bands = later
+    assert correction.bucket_start == initial[0][-1].bucket_start
+    assert correction.source_position.receive_ordinal == 7
+    assert correction.known_at == _at(4651)
+    assert correction.input_fingerprint != initial[0][-1].input_fingerprint
+    assert len(bands) == 3 and all(row.known_at == correction.known_at for row in bands)
+    combined = _decision(spans, as_of_commit_seq=7, computed_at=_at(5000))
+    assert combined == _legacy(spans, _at(5000))
+    assert [q.source_position.receive_ordinal for q in combined[0]] == [2, 7, 6]
+    assert _decision(spans[:6]) == initial
+
+
+def test_exact_cut_and_ownership_required(spans):
+    with pytest.raises(ValueError, match="retained_contract_required"):
+        _decision(spans[:1], contract=_contract("source_only"))
+    with pytest.raises(ValueError, match="successor_session_required"):
+        _decision(spans[:1], session_id="mss_" + "a" * 32)
+    with pytest.raises(ValueError, match="incomplete"):
+        _decision(spans[:5], through_prefix_hash=spans[5].prefix_hash)
+    with pytest.raises(ValueError, match="scope_mismatch"):
+        _decision(spans[:3], through_prefix_hash=spans[1].prefix_hash)
+    for wrong in (spans[1:4], [spans[0], spans[2]], [spans[0]] * 2):
+        with pytest.raises(ValueError, match="scope_mismatch"):
+            _decision(wrong)
+    for changed in (dict(computed_at=_at(3201)), dict(as_of_commit_seq=5)):
+        with pytest.raises(ValueError, match="scope_mismatch"):
+            _decision(spans[:6], **changed)
+    for changed in (dict(contract_hash="f" * 64), dict(session_id="other"), dict(verifier_version="other")):
+        with pytest.raises(ValueError, match="scope_mismatch"):
+            _decision([replace(spans[0], **changed)])
+
+
+def test_bad_state_and_late_reader_errors_fail_entire_decision(spans):
+    one, two = spans[:2]
+    state, = two.states
+    for changed in ((state, state), (replace(state, known_at=_at(900)),),
+                    (replace(state, validity_interval_id=""),), one.states):
+        with pytest.raises(ValueError, match="state_mismatch"):
+            _decision([one, replace(two, states=changed)])
+    with pytest.raises(ValueError, match="product definition differs"):
+        _decision([replace(one, states=(replace(one.states[0], product_definition_version_id="other"),))])
+
+    def failing_reader():
+        yield one
+        raise RuntimeError("unaccounted raw")
+
+    with pytest.raises(RuntimeError, match="unaccounted raw"):
+        retained_book_features(
+            failing_reader(), contract=_contract(), session_id=SESSION, previous_prefix_hash=None,
+            through_prefix_hash=one.prefix_hash, as_of_commit_seq=1, computed_at=_at(1000),
+        )

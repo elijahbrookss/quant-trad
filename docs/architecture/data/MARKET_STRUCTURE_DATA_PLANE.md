@@ -1552,11 +1552,18 @@ trade and one-second flow inputs needed for response. Earlier source-only
 reviews keep their original serialized form. A retained decision cannot queue
 a handoff, start a collector or bind a session while delivery is unsupported.
 
-Before enabling it, the producer must consume accepted states in order, preserve
-delivered BBO and depth revisions when buckets span capture boundaries, and
-compute response from the exact trade, flow and book inputs available at its
-decision time. Preserve measured availability, late corrections and missing
-delivery intervals. Recover pending delivery after interruption without
+For one bounded delivery decision, `retained_book_features` consumes the exact
+certified source span sequence between two prefix boundaries at the recorded
+clock and commit cutoff. The existing selector runs once for that decision.
+A storage chunk cannot create a revision. A later decision can produce a
+correction. Candidates preserve the existing input watermark and do not prove
+delivery or establish when a consumer observed them.
+
+Before enabling delivery, the producer must retain the actual decision
+boundaries and delivered BBO and depth revisions, and compute response from
+the exact trade, flow and book inputs available at its decision time.
+Preserve measured availability, late corrections and missing delivery
+intervals. Recover pending delivery after interruption without
 delaying source acknowledgement or claiming that a later reconstruction was
 delivered live. Verify output versions, replay and consumer coverage separately
 from the source certificate.
