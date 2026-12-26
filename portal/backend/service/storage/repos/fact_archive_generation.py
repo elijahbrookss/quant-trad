@@ -617,7 +617,12 @@ class ArchiveGenerationCoordinator:
             cursor = None
             while True:
                 self._budget()
-                after = "AND (target_kind,target_id) > (:kind,:target)" if cursor else ""
+                # Match the complete primary key. A target-only lower bound can
+                # scan unrelated generations through the global target index.
+                after = (
+                    "AND (preparation_id,target_kind,target_id) > (:preparation_id,:kind,:target)"
+                    if cursor else ""
+                )
                 params = {"manifest_id": row["manifest_id"], "preparation_id": row["id"]}
                 if cursor:
                     params.update(kind=cursor[0], target=cursor[1])
