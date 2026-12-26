@@ -1,10 +1,15 @@
 """An isolated clean first handoff retains both formats in one logical series."""
 from datetime import timedelta
+from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import text
 
 from market_data.contracts import DatasetSeriesRequest
+from market_data.archive import FilesystemRawArchiveObjectStore
+from market_data.stream_enrollment import BookDeliveryRelease, load_stream_enrollment_manifest
+from portal.backend.service.market import market_structure_service
 from portal.backend.db.cold_history_models import COLD_HISTORY_LAYOUT_VERSION
 from portal.backend.db.cold_retirement_schema import prepare_cold_dependency_bindings
 from portal.backend.service.storage.repos import market_structure, market_data, book_segments, market_lifecycle
@@ -17,13 +22,71 @@ from tests.test_market_data.test_fact_storage_tiers_db import _placement
 from portal.backend.service.market import continuous_stream_collector as collector
 from portal.backend.service.storage.repos.market_structure import MarketStructureOwnershipError
 from tests.test_market_data.test_fact_storage_tiers_db import BASE, storage
-from tests.test_market_data.test_source_only_book_db import _make_book, _capture, SNAPSHOT, UPDATE
+from tests.test_market_data.test_source_only_book_db import _capture, SNAPSHOT, UPDATE
 
 pytestmark = pytest.mark.db
 
 
+def _enroll(storage, monkeypatch, *, tiny=False):
+    monkeypatch.setattr(market_structure, "db", storage.database)
+    monkeypatch.setattr(market_structure_service, "market_data_repo", storage.repo)
+    repo = market_structure.market_structure_repository
+    service = market_structure_service.MarketStructureService(repository=repo)
+    template = load_stream_enrollment_manifest("config/market_data/coinbase_perpetual_l2_fleet.v1.json")
+    row = replace(template.enrollments[0], instrument_id="storage-fixture")
+    rows = (row,)
+    if tiny:
+        from portal.backend.db import InstrumentRecord
+        sibling = replace(template.enrollments[1], instrument_id="fixture-sibling")
+        with storage.database.session() as session:
+            session.add(InstrumentRecord(
+                id=sibling.instrument_id, datasource="TEST", exchange="ISOLATED",
+                symbol=sibling.product_contract.provider_product_id, instrument_type="spot", can_short=False,
+                short_requires_borrow=False, has_funding=False, extra_metadata={},
+            ))
+        rows = (replace(row, max_segment_bytes=1024), sibling)
+    manifest = replace(template, manifest_hash="", enrollments=rows)
+    symbols = {r.instrument_id: r.product_contract.provider_product_id for r in rows}
+    monkeypatch.setattr(market_structure_service, "get_instrument_record", lambda i: {
+        "symbol": symbols[i],
+        "metadata": {"instrument_fields": {"tick_size": "0.01", "qty_step": "1"}},
+    })
+    definition = service.apply_stream_enrollment_manifest(manifest=manifest)["definitions"][0]
+    return SimpleNamespace(repo=repo, service=service, manifest=manifest, definition=definition,
+                           source=row, projection=collector.CoinbaseLevel2BookProjectionAdapter(),
+                           runtime=collector.ContinuousStreamRuntime(repository=repo), states={})
+
+
+def _cold(storage, store):
+    with storage.database.session() as session:
+        identity = session.scalar(text("""
+            SELECT (pg_control_system()).system_identifier::text || '/' || oid::text
+            FROM pg_database WHERE datname=current_database()
+        """))
+        _configure_fixture_catalog(session.connection(), identity, store.root)
+        prepare_cold_dependency_bindings(session.connection())
+        session.execute(text("UPDATE market.fact_storage_state SET layout_version=:layout"),
+                        {"layout": COLD_HISTORY_LAYOUT_VERSION})
+
+
+def _review(claim, generation):
+    return BookDeliveryRelease(
+        review_id="isolated-review", manifest_hash=claim.config["manifest_hash"],
+        definition_id=claim.definition_id, definition_generation=claim.definition_generation,
+        control_generation=generation, session_id=claim.session_id, lease_generation=claim.lease_generation,
+        series_id=claim.series_id, bbo_series_id=claim.config["bbo_series_id"],
+        depth_series_id=claim.config["depth_series_id"],
+        response_feature_series_id=claim.config["response_feature_series_id"],
+    )
+
+
 def test_closed_legacy_source_fenced_once(storage, tmp_path, monkeypatch):
-    f = _make_book(storage, tmp_path, monkeypatch, segmented=False)
+    f = _enroll(storage, monkeypatch)
+    f.claim = f.repo.claim_stream(definition_id=f.definition["id"], owner_id="book-fixture",
+                                  lease_seconds=600, bounded=False)
+    f.writer = collector._SessionEventWriter(f.repo, f.claim)
+    f.store = FilesystemRawArchiveObjectStore(tmp_path / "objects")
+    release = _review(f.claim, f.definition["control_generation"])
     monkeypatch.setenv("MARKET_STRUCTURE_STORAGE_ROOT", str(tmp_path))
     day = storage.today - timedelta(days=2)
     _placement(monkeypatch, day)
@@ -52,8 +115,18 @@ def test_closed_legacy_source_fenced_once(storage, tmp_path, monkeypatch):
     with storage.database.session() as session:
         closing = session.scalar(text("SELECT id FROM market.stream_session_events "
                                       "WHERE event_type='book_segment_canonicalized'"))
+    (tmp_path/"spool").mkdir(exist_ok=True)
+    _cold(storage, f.store)
+    with pytest.raises(MarketStructureOwnershipError, match="control_changed"):
+        f.repo.handoff_closed_book(prior, completion_id=closing, spool_root=tmp_path/"spool", lease_seconds=600,
+                                   release=replace(release, control_generation=release.control_generation + 1))
+    with pytest.raises(ValueError, match="commitments_unresolved"):
+        release.successor_config(dict(prior.config, output_series=prior.config["output_series"][:2]))
+    with pytest.raises(ValueError, match="commitments_unresolved"):
+        release.successor_config(dict(prior.config, output_series=[]))
+
     def switch(eid):
-        return f.repo.handoff_closed_book(prior, completion_id=eid, spool_root=tmp_path/"spool",
+        return f.repo.handoff_closed_book(prior, completion_id=eid, release=release, spool_root=tmp_path/"spool",
                                           lease_seconds=600)
     with pytest.raises(RuntimeError, match="terminal_mismatch"):
         switch("wrong")
@@ -85,14 +158,6 @@ def test_closed_legacy_source_fenced_once(storage, tmp_path, monkeypatch):
     with storage.database.session() as session:
         assert session.scalar(text("SELECT legacy_completion_id FROM market.book_segment_sessions")) == closing
 
-        identity = session.scalar(text("""
-            SELECT (pg_control_system()).system_identifier::text || '/' || oid::text
-            FROM pg_database WHERE datname=current_database()
-        """))
-        _configure_fixture_catalog(session.connection(), identity, f.store.root)
-        prepare_cold_dependency_bindings(session.connection())
-        session.execute(text("UPDATE market.fact_storage_state SET layout_version=:layout"),
-                        {"layout": COLD_HISTORY_LAYOUT_VERSION})
     def old_tape():
         return f.service.replay_book_session(definition_id=prior.definition_id, session_id=prior.session_id,
                                              storage_root=tmp_path, execution_instrument_id="storage-fixture")
@@ -111,3 +176,173 @@ def test_closed_legacy_source_fenced_once(storage, tmp_path, monkeypatch):
     assert reopen(old_frozen, old_ids) == old_rows
     assert freeze(old_ids).dataset_hash == old_frozen.dataset_hash
     assert old_tape() == tape
+
+
+@pytest.mark.parametrize("fail_close", [False, True])
+def test_live_supervisor_handoff_resync_and_restart(storage, tmp_path, monkeypatch, fail_close):
+    """Real manifest, scheduler, PostgreSQL, spool and source publication. Only the socket is fake."""
+    import asyncio
+    from datetime import UTC, datetime
+    import json
+    from data_providers.streams.contracts import ProviderRawMessage
+    from portal.backend.service.market import collector_supervisor as svc
+    from portal.backend.service.storage.repos import collector_operations
+
+    f = _enroll(storage, monkeypatch, tiny=True)
+    monkeypatch.setattr(collector_operations, "db", storage.database)
+    monkeypatch.setattr(svc, "DEFAULT_STORAGE_ROOT", tmp_path)
+    monkeypatch.setenv("MARKET_STRUCTURE_STORAGE_ROOT", str(tmp_path))
+    store = FilesystemRawArchiveObjectStore(tmp_path / "objects")
+    reader = PostgresCanonicalFactStorageRepository(object_store_factory=lambda: store,
+                                                     read_cache_factory=lambda: None)
+    for module in (market_structure, market_data):
+        monkeypatch.setattr(module, "canonical_fact_storage_repository", reader)
+    _cold(storage, store)
+
+    claims = []
+    siblings = []
+    sibling_active = asyncio.Event()
+    switched = asyncio.Event()
+    connects = []
+    released = asyncio.Event()
+    finished = asyncio.Event()
+
+    class Socket:
+        epoch = -1
+        def __init__(self, claim):
+            self.claim = claim
+            self.primary = claim.definition_id == f.definition["id"]
+            if self.primary:
+                claims.append(claim)
+                if claim.segmented_book:
+                    switched.set()
+            else:
+                siblings.append(claim)
+
+        async def connect(self):
+            self.epoch += 1
+            if self.primary:
+                connects.append((self.claim.session_id, self.epoch))
+            return self.epoch
+
+        async def subscribe(self, _subscriptions):
+            pass
+
+        async def close(self):
+            if fail_close and self.primary:
+                finished.set()
+                raise OSError("fixture_transport_close_failed")
+
+        async def raw_messages(self):
+            first_managed = self.claim.segmented_book and len(claims) == 2 and self.epoch == 0
+            plan = ("heartbeat", "heartbeat", "snapshot", "erase", "heartbeat", "heartbeat",
+                    "heartbeat") if first_managed else ("snapshot", "update")
+            opened = datetime.now(UTC) - timedelta(seconds=3)
+            for ordinal, kind in enumerate(plan, 1):
+                if not self.claim.segmented_book and ordinal == 2:
+                    if self.primary:
+                        await released.wait()
+                    else:
+                        sibling_active.set()
+                        await switched.wait()
+                if first_managed and ordinal > 2:
+                    # The fake socket waits for durable decisions on earlier
+                    # rotated spans while leaving one receive in flight.
+                    while True:
+                        with storage.database.session() as session:
+                            count = session.scalar(text(
+                                "SELECT count(*) FROM market.book_segments WHERE session_id=:sid"
+                            ), {"sid": self.claim.session_id})
+                        if count >= ordinal - 2:
+                            break
+                        await asyncio.sleep(0.02)
+                    await asyncio.sleep(0.1)
+                ts = (opened + timedelta(milliseconds=ordinal * 100)).isoformat()
+                if kind == "heartbeat":
+                    frame = dict(channel="heartbeats", sequence_num=ordinal-1,
+                                 events=[dict(current_time=ts, heartbeat_counter=str(ordinal))])
+                else:
+                    frame = dict(channel="l2_data", sequence_num=ordinal-1, events=[dict(
+                        type="snapshot" if kind == "snapshot" else "update",
+                        product_id=self.claim.provider_product_id,
+                        updates=[dict(side=side, price_level=price, event_time=ts,
+                                      new_quantity="0" if kind == "erase" else str(ordinal))
+                                 for side, price in (("bid", "100"), ("offer", "101"))],
+                    )])
+                frame["timestamp"] = ts
+                yield ProviderRawMessage.build(
+                    provider=self.claim.provider, venue=self.claim.venue, stream_session_id=self.claim.session_id,
+                    connection_epoch=self.epoch, receive_ordinal=ordinal, received_at=ts,
+                    raw_frame=json.dumps(frame))
+            if self.claim.segmented_book and not first_managed:
+                finished.set()
+            await asyncio.Event().wait()
+
+    class Runtime(collector.ContinuousStreamRuntime):
+        async def run(self, **kwargs):
+            return await super().run(**kwargs, storage_root=tmp_path)
+
+    async def run(restart=False):
+        adapter = svc.CoinbaseLevel2CollectorAdapter(Runtime(repository=f.repo))
+        monkeypatch.setattr(adapter.transport, "create_stream", Socket)
+        supervisor = svc.ContinuousCollectorSupervisor(
+            owner_id="fixture", repository=f.repo, registry=svc.CollectorAdapterRegistry([adapter]),
+            poll_seconds=0.25)
+        task = asyncio.create_task(supervisor._run())
+        try:
+            if not restart:
+                while not claims or not supervisor.snapshot()["tasks"] or not sibling_active.is_set():
+                    await asyncio.sleep(0.02)
+                approval = _review(claims[0], f.definition["control_generation"])
+                with pytest.raises(ValueError, match="commitments_unresolved"):
+                    supervisor.request_book_handoff(replace(approval, bbo_series_id=999999))
+                supervisor.request_book_handoff(approval)
+                released.set()
+            await finished.wait()
+        finally:
+            supervisor._stop.set()
+            await task
+        if fail_close:
+            assert supervisor.snapshot()["state"] == "failed", supervisor.snapshot()
+            assert "fixture_transport_close_failed" in supervisor.snapshot()["errors"][f.definition["id"]]
+        else:
+            assert supervisor.snapshot()["state"] == "stopped", supervisor.snapshot()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=30))
+    if fail_close:
+        from market_data.archive import discover_spool_segments
+        assert len(claims) == 1 and not claims[0].segmented_book
+        assert discover_spool_segments(tmp_path / "spool", definition_id=f.definition["id"])
+        assert f.repo.latest_book_session(definition_id=f.definition["id"]) is None
+        assert f.repo.list_stream_definitions(definition_id=f.definition["id"])[0]["config"] == f.definition["config"]
+        return
+    assert len(siblings) == 1 and not siblings[0].segmented_book
+    assert f.repo.list_session_manifests(definition_id=siblings[0].definition_id,
+                                         session_id=siblings[0].session_id)[-1]["last_receive_ordinal"] == 2
+    prior, current = claims
+    assert not prior.segmented_book and current.segmented_book
+    assert current.lease_generation == prior.lease_generation + 1
+    assert current.definition_generation == prior.definition_generation + 1
+    assert connects == [(prior.session_id, 0), (current.session_id, 0), (current.session_id, 1)]
+    assert current.config["output_series"] == prior.config["output_series"][:1]
+    with storage.database.session() as session:
+        old = session.scalar(text("""
+            SELECT count(*) FROM market.fact_versions WHERE series_id IN (:bbo, :depth)
+        """), {"bbo": prior.config["bbo_series_id"], "depth": prior.config["depth_series_id"]})
+        assert old > 0
+        assert session.scalar(text("""
+            SELECT count(*) FROM market.stream_session_events
+            WHERE session_id=:sid AND reason='projection_resync_required'
+        """), {"sid": current.session_id}) == 1
+        assert len(list(book_segments.session_records(session, session_id=current.session_id))) >= 3
+    # Reapply the same base manifest. Never re-enable surrendered output.
+    definition = f.service.apply_stream_enrollment_manifest(manifest=f.manifest)["definitions"][0]
+    assert definition["config"] == current.config
+    finished = asyncio.Event()
+    asyncio.run(asyncio.wait_for(run(restart=True), timeout=30))
+    assert len(claims) == 3 and claims[-1].segmented_book
+    with storage.database.session() as session:
+        assert session.scalar(text(
+            "SELECT predecessor FROM market.book_segment_sessions WHERE session_id=:id"
+        ), {"id": claims[-1].session_id}) == current.session_id
+        assert not session.scalar(text("SELECT EXISTS (SELECT FROM market.stream_lease_state)"))

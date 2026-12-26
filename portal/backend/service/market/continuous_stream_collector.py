@@ -153,6 +153,7 @@ class _SessionEventWriter:
         self.claim = claim
         self._lock = threading.Lock()
         self._ordinal = int(initial_ordinal)
+        self.terminal_book_completion: str | None = None
 
     def append(
         self,
@@ -608,6 +609,7 @@ class ContinuousStreamRuntime:
         projection: Optional[ContinuousProjectionAdapter] = None,
         transport: Optional[ContinuousTransportAdapter] = None,
         segment_source_only: bool = False,
+        take_book_release=None,
     ) -> dict[str, Any]:
         """Collect until the supervisor requests stop or a fatal invariant fails."""
 
@@ -641,6 +643,9 @@ class ContinuousStreamRuntime:
                 f"channels={definition_channels}"
             )
         primary = active_projection.primary_channel
+        if "book_delivery_release" in (definition.get("config") or {}):
+            # The repository still requires the durable managed predecessor.
+            segment_source_only = True
         if segment_source_only and primary != "level2":
             raise ValueError("managed_book_requires_level2_projection")
         policy_payload = dict(definition.get("config") or {}).get("runtime_policy")
@@ -682,6 +687,57 @@ class ContinuousStreamRuntime:
             bounded=bounded_validation,
             **binding,
         )
+        try:
+            while True:
+                result, release, completion = await self._capture_claim(
+                    claim=claim, active_projection=active_projection, active_transport=active_transport,
+                    stop_requested=stop_requested, bounded_validation=bounded_validation, policy=policy,
+                    spool_root=spool_root, object_store=object_store, temporary_root=temporary_root,
+                    backlog_tracker=backlog_tracker, take_book_release=take_book_release,
+                )
+                if release is None or stop_requested():
+                    return result
+                # The predecessor still owns its lease, but transport, spool and
+                # finalizer are drained. A commit returns the only successor.
+                change = asyncio.create_task(asyncio.to_thread(
+                    self.repository.handoff_closed_book, claim, release=release, completion_id=completion,
+                    spool_root=spool_root, lease_seconds=policy.lease_seconds,
+                ))
+                try:
+                    claim = await asyncio.shield(change)
+                except asyncio.CancelledError:
+                    # Never release the obsolete lease if cancellation raced commit.
+                    claim = await change
+                    raise
+                logger.info("continuous_book_handoff_committed | definition_id=%s predecessor=%s "
+                            "completion_id=%s successor=%s review_id=%s",
+                            definition_id, release.session_id, completion, claim.session_id, release.review_id)
+                if stop_requested():
+                    return result
+        finally:
+            try:
+                await asyncio.to_thread(self.repository.release, claim)
+            except Exception as exc:
+                logger.exception(
+                    "continuous_collector_lease_release_failed | "
+                    "definition_id=%s session_id=%s lease_generation=%s",
+                    definition_id,
+                    claim.session_id,
+                    claim.lease_generation,
+                )
+                raise RuntimeError(
+                    "continuous_collector_lease_release_failed: "
+                    f"definition_id={definition_id} session_id={claim.session_id}"
+                ) from exc
+
+    async def _capture_claim(
+        self, *, claim, active_projection, active_transport, stop_requested, bounded_validation, policy,
+        spool_root, object_store, temporary_root, backlog_tracker, take_book_release,
+    ):
+        definition_id = claim.definition_id
+        primary = active_projection.primary_channel
+        release = None
+        stream = active_transport.create_stream(claim)
         event_writer = _SessionEventWriter(self.repository, claim)
         queue: asyncio.Queue[_SegmentCheckpoint | None] = asyncio.Queue(
             maxsize=policy.max_inflight_segments
@@ -718,7 +774,6 @@ class ContinuousStreamRuntime:
             )
         )
         started_at = datetime.now(UTC)
-        stream = active_transport.create_stream(claim)
         current_segment: DurableRawSpoolSegment | None = None
         pending: asyncio.Task | None = None
         connection_epoch = -1
@@ -892,6 +947,11 @@ class ContinuousStreamRuntime:
                             disconnect_reason = "invalid_stream_evidence"
                             invalid_stream_state = True
                             break
+                        if (take_book_release and primary == "level2" and not claim.segmented_book
+                                and not bounded_validation and not stop_requested()):
+                            release = take_book_release(claim)
+                            if release is not None:
+                                break
                         # Act only after spooling this frame. A pending receive
                         # is never cancelled to satisfy projection feedback.
                         if (
@@ -933,10 +993,15 @@ class ContinuousStreamRuntime:
                         ):
                             await pending
                         pending = None
-                    with contextlib.suppress(Exception):
+                    if release is not None:
+                        # A failed close leaves the old spool recoverable. It
+                        # cannot certify that the transport stopped cleanly.
                         await stream.close()
+                    else:
+                        with contextlib.suppress(Exception):
+                            await stream.close()
 
-                stopping = stop_requested()
+                stopping = stop_requested() or release is not None
                 closing_event_id = await asyncio.to_thread(
                     event_writer.append,
                     connection_epoch=attempted_epoch,
@@ -946,9 +1011,8 @@ class ContinuousStreamRuntime:
                         else "provider_disconnected"
                     ),
                     occurred_at=datetime.now(UTC),
-                    reason=(
-                        "supervisor_stop_requested" if stopping else disconnect_reason
-                    ),
+                    reason=("managed_book_handoff" if release else
+                            "supervisor_stop_requested" if stopping else disconnect_reason),
                     evidence={
                         "raw_record_count": analyzer.raw_count,
                         "invalid_stream_state": invalid_stream_state,
@@ -1063,7 +1127,7 @@ class ContinuousStreamRuntime:
                 counters["manifests"],
                 counters["reconnects"],
             )
-            return result
+            return result, release, event_writer.terminal_book_completion
         except BaseException as exc:
             try:
                 await asyncio.shield(
@@ -1117,20 +1181,6 @@ class ContinuousStreamRuntime:
                     current_segment.close()
             with contextlib.suppress(Exception):
                 await stream.close()
-            try:
-                await asyncio.to_thread(self.repository.release, claim)
-            except Exception as exc:
-                logger.exception(
-                    "continuous_collector_lease_release_failed | "
-                    "definition_id=%s session_id=%s lease_generation=%s",
-                    definition_id,
-                    claim.session_id,
-                    claim.lease_generation,
-                )
-                raise RuntimeError(
-                    "continuous_collector_lease_release_failed: "
-                    f"definition_id={definition_id} session_id={claim.session_id}"
-                ) from exc
 
     async def _recover_orphaned_spools(
         self,
@@ -1973,7 +2023,11 @@ class ContinuousStreamRuntime:
         validity_versions, book_checkpoints = project.validity, project.checkpoints
         valid_states = project.states
         final_position = project.final_position
-        state.book_last_position = final_position
+        # The reducer also returns a transport cursor on control-only
+        # checkpoints. Waiting for the first snapshot is healthy until an
+        # update or an explicit invalidation has actually been processed.
+        if project.evidence["decisions"] or reducer.lifecycle is BookLifecycle.INVALID:
+            state.book_last_position = final_position
         if existing is not None:
             if (existing.session_id != claim.session_id
                     or existing.evidence["contract"] != book_contract(claim)):
@@ -2241,7 +2295,7 @@ class ContinuousStreamRuntime:
             len(bbo_facts) + len(depth_facts) + len(response_facts)
         )
         if not claim.segmented_book:
-            event_writer.append(
+            completion_id = event_writer.append(
                 connection_epoch=connection_epoch, event_type="book_segment_canonicalized",
                 occurred_at=datetime.now(UTC),
                 evidence=dict(completion, feature_inserted=feature_inserted, feature_noop=feature_noop,
@@ -2253,6 +2307,8 @@ class ContinuousStreamRuntime:
             object_sha256=acknowledgement.sha256,
         )
         segment.discard_acknowledged_spool()
+        if checkpoint.terminal and not claim.segmented_book:
+            event_writer.terminal_book_completion = completion_id
         logger.info(
             "continuous_l2_segment_committed | definition_id=%s session_id=%s "
             "connection_epoch=%s segment_id=%s records=%s snapshots=%s "

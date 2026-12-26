@@ -102,6 +102,7 @@ from market_data.structure import (
     translate_coinbase_market_trade,
 )
 from market_data.stream_enrollment import (
+    book_output_series,
     QualificationEvidence,
     StreamEnrollment,
     StreamEnrollmentManifest,
@@ -565,31 +566,9 @@ class MarketStructureService:
             else:
                 tick_size = _instrument_decimal(instrument, "tick_size")
                 quantity_step = _instrument_decimal(instrument, "qty_step")
-                output_series = [
-                    {
-                        "fact_type": L2_BOOK_FACT_TYPE,
-                        "schema_version": enrollment.contract_version,
-                        "series_id": series_id,
-                    },
-                    {
-                        "fact_type": BBO_FACT_TYPE,
-                        "schema_version": BBO_FACT_VERSION,
-                        "series_id": bbo_series_id,
-                        "timeframe_seconds": 1,
-                    },
-                    {
-                        "fact_type": DEPTH_FACT_TYPE,
-                        "schema_version": DEPTH_FACT_VERSION,
-                        "series_id": depth_series_id,
-                        "timeframe_seconds": 1,
-                    },
-                    {
-                        "fact_type": RESPONSE_FACT_TYPE,
-                        "schema_version": RESPONSE_FACT_VERSION,
-                        "series_id": response_series_id,
-                        "timeframe_seconds": 1,
-                    },
-                ]
+                output_series = book_output_series(
+                    series_id, bbo_series_id, depth_series_id, response_series_id,
+                )
                 runtime_config = {
                     "schema_version": "market_structure_l2_stream_config.v1",
                     "enrollment_id": enrollment.enrollment_id,

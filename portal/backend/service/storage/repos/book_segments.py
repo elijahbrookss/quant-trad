@@ -61,6 +61,9 @@ def bind_session(session, *, claim, contract, predecessor=None, legacy_completio
         raise ValueError("book_binding_contract_mismatch")
     if legacy_completion_id is not None and (current or predecessor):
         raise RuntimeError("book_legacy_boundary_not_first")
+    if current and (current["contract"].get("config", {}).get("book_delivery_release")
+                    != contract.get("config", {}).get("book_delivery_release")):
+        raise RuntimeError("book_binding_release_mismatch")
     if current and current["session_id"] == claim.session_id:
         if (current["contract"] != contract or current["source_id"] != claim.source_id
                 or current["series_id"] != claim.series_id):

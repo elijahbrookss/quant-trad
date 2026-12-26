@@ -40,7 +40,7 @@ def book_contract(claim) -> dict:
     selected = (
         "product_definition_version_id", "provider_size_unit", "price_increment",
         "quantity_increment", "base_currency", "quote_currency", "contract_size",
-        "trade_series_id",
+        "trade_series_id", "book_delivery_release",
     )
     config = {key: claim.config[key] for key in selected if key in claim.config}
     contract = {

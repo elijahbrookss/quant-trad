@@ -74,6 +74,7 @@ from market_data.order_book import (
     L2MutationBatchFact,
     L2SnapshotFact,
 )
+from market_data.stream_enrollment import BookDeliveryRelease
 from market_data.structure import (
     MARKET_TRADE_FACT_VERSION,
     MarketSide,
@@ -834,6 +835,8 @@ class PostgresMarketStructureRepository:
             "contract_version": str(contract_version),
         }
         identity_key = _stable_hash(identity)
+        if "book_delivery_release" in (config or {}):
+            raise ValueError("market_book_delivery_requires_fenced_handoff")
         insert_enabled = bool(enabled) if enabled is not None else False
         material = {
             "auth_mode": normalized_auth,
@@ -922,6 +925,13 @@ class PostgresMarketStructureRepository:
                         and operational_key not in next_config
                     ):
                         next_config[operational_key] = existing_config[operational_key]
+                if "book_delivery_release" in existing_config:
+                    # Re-applying the same base enrollment may not undo an
+                    # approved session transition or silently change its terms.
+                    release = BookDeliveryRelease(**existing_config["book_delivery_release"])
+                    next_config = release.successor_config(next_config)
+                    if next_config != existing_config:
+                        raise ValueError("market_book_managed_enrollment_changed")
                 prior_slots = (existing_config.get("runtime_policy") or {}).get(
                     "max_inflight_segments", ContinuousStreamPolicy.max_inflight_segments
                 )
@@ -1280,7 +1290,7 @@ class PostgresMarketStructureRepository:
             "observed_at": observed_at,
         }
 
-    def handoff_closed_book(self, claim, *, completion_id, spool_root, lease_seconds):
+    def handoff_closed_book(self, claim, *, completion_id, spool_root, lease_seconds, release):
         """One quiesced, reconciled predecessor. No background or automatic enrollment.
 
         The caller owns the stopped transport and its entire spool root. A terminal
@@ -1289,9 +1299,21 @@ class PostgresMarketStructureRepository:
         """
         from pathlib import Path
         from market_data.archive import discover_spool_segments
-        if claim.segmented_book or not Path(spool_root).is_dir():
+        if (not isinstance(release, BookDeliveryRelease) or not release.releases(claim)
+                or not Path(spool_root).is_dir()):
             raise ValueError("book_handoff_predecessor_required")
+        successor_config = release.successor_config(claim.config)
         with db.session() as session:
+            from .cold_history import cold_layout_active
+            if not cold_layout_active(session):
+                raise RuntimeError("market_book_handoff_requires_authoritative_cold")
+            # Same definition-before-lease lock order as ordinary claims.
+            row = session.execute(text("""
+                SELECT enabled, desired_state, control_generation FROM market.stream_definitions
+                WHERE id=:d FOR UPDATE
+            """), {"d": claim.definition_id}).one()
+            if tuple(row) != (True, "running", release.control_generation):
+                raise MarketStructureOwnershipError("market_book_handoff_control_changed")
             self._require_fence(session, claim, raw_mapping_access=True)
             session.execute(text("SELECT pg_advisory_xact_lock(:series)"), {"series": claim.series_id})
             if discover_spool_segments(spool_root, definition_id=claim.definition_id):
@@ -1320,10 +1342,14 @@ class PostgresMarketStructureRepository:
             if not valid:
                 raise RuntimeError("book_handoff_terminal_mismatch")
             self._require_fence(session, claim)
+            session.execute(text("""
+                UPDATE market.stream_definitions SET config=CAST(:config AS jsonb), generation=generation+1
+                WHERE id=:d
+            """), {"d": claim.definition_id, "config": _json(successor_config)})
             session.execute(text("UPDATE market.stream_lease_state SET expires_at=now() "
                                  "WHERE definition_id=:d"), {"d": claim.definition_id})
             return self.claim_stream(definition_id=claim.definition_id, owner_id=claim.owner_id,
-                                     lease_seconds=lease_seconds, bounded=True, segment_source_only=True,
+                                     lease_seconds=lease_seconds, bounded=False, segment_source_only=True,
                                      _handoff=(session, completion_id))
 
     def claim_stream(
@@ -1447,6 +1473,19 @@ class PostgresMarketStructureRepository:
                 segmented = segment_source_only or is_segment_session(session, session_id=session_id)
                 if not segmented and has_segment_owner(session, definition_id=definition_id):
                     raise MarketStructureOwnershipError("market_book_cannot_revert_managed_session")
+                if segment_source_only:
+                    config = definition["config"] or {}
+                    if not bounded and "book_delivery_release" not in config:
+                        raise ValueError("market_book_delivery_release_required")
+                    if "book_delivery_release" in config:
+                        release = BookDeliveryRelease(**config["book_delivery_release"])
+                        release.successor_config(config, installed=True)
+                        if (release.definition_id != definition_id or release.series_id != definition["series_id"]
+                                or not (_handoff or predecessor)):
+                            raise ValueError("market_book_managed_predecessor_required")
+                    elif any(k in config for k in (
+                            "output_series", "bbo_series_id", "depth_series_id", "response_feature_series_id")):
+                        raise ValueError("book_delivery_commitments_unresolved")
                 if segment_source_only and (
                     definition["contract_version"] != L2_BOOK_FACT_VERSION
                     or "level2" not in definition["channels"]
