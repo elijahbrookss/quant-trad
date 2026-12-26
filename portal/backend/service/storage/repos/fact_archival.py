@@ -1852,7 +1852,7 @@ class PostgresCanonicalFactArchiveRepository:
     @staticmethod
     def _assert_dependencies_unexpired(session, dependencies, *, check_budget=None):
         # The caller holds the lifecycle fence. Each bounded SQL statement checks
-        # exact kind/id pairs; results are never cached across pages or passes.
+        # exact kind/id pairs. No query result survives the call.
         for offset in range(0, len(dependencies), _EXPIRATION_QUERY_BATCH_ROWS):
             if check_budget is not None:
                 check_budget()
@@ -1875,6 +1875,16 @@ class PostgresCanonicalFactArchiveRepository:
         day = partition["storage_day"]
         check_budget = check_budget or self.check_budget
         final_handoff = handoff is not None and objects is None
+        # Queue requests, never expiry results. The lifecycle fence covers
+        # this pass. Both reclamation transactions already have the exact
+        # target set from capture_page and must query it independently.
+        expiry_targets = handoff.targets if handoff is not None else set()
+
+        def check_expiry():
+            self._assert_dependencies_unexpired(session,
+                [{"target_kind": kind, "target_id": identity} for kind, identity in sorted(expiry_targets)],
+                check_budget=check_budget)
+
         catalog_verification = None
         source_verification = None
         if objects is not None and (save_progress or handoff is not None):
@@ -2003,11 +2013,16 @@ class PostgresCanonicalFactArchiveRepository:
                     source_placements.append(placement_hash)
                     if handoff is not None:
                         handoff.record_source_hash(manifest.manifest_id, placement_hash)
-                    self._assert_dependencies_unexpired(
-                        session, catalogs["dependencies"], check_budget=check_budget)
                     for dependency in catalogs["dependencies"]:
                         if check_budget is not None:
                             check_budget()
+                        if handoff is None:
+                            expiry_targets.add((dependency["target_kind"], dependency["target_id"]))
+                            # Several target IDs can refer to one file. Flush
+                            # pending work instead of imposing a new ID limit.
+                            if len(expiry_targets) >= limits.max_objects:
+                                check_expiry()
+                                expiry_targets.clear()
                         if objects is not None:
                             objects.verify(dependency["object_key"], dependency["object_sha256"])
                     if source_verification is not None:
@@ -2030,15 +2045,11 @@ class PostgresCanonicalFactArchiveRepository:
             proofs = proofs[-start:] + proofs[:-start]
             source_placements = source_placements[-start:] + source_placements[:-start]
             ordinal = len(proofs)
-        if final_handoff:
-            # All catalog contents were freshly matched above. Check each exact
-            # target once, now, under the exclusive lifecycle fence; no expiry
-            # result survives this transaction or comes from the first pass.
-            self._assert_dependencies_unexpired(session,
-                [{"target_kind": kind, "target_id": identity} for kind, identity in sorted(handoff.targets)],
-                check_budget=check_budget)
-            if ordinal != len(handoff.pages):
-                raise RuntimeError("canonical_handoff_page_scope_changed")
+        # All page catalogs have been matched. The exclusive handoff
+        # repeats this check under its own current transaction.
+        check_expiry()
+        if final_handoff and ordinal != len(handoff.pages):
+            raise RuntimeError("canonical_handoff_page_scope_changed")
         if check_budget is not None:
             check_budget()
         count = retired["row_count"] if retired is not None else self._source_count(

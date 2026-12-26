@@ -1808,11 +1808,13 @@ an early `57014` while budget remains, or another SQL/data error disposes it.
 Dependency expiration checks use batches of at most 128 exact `(target_kind,
 target_id)` pairs under the existing lifecycle fence, instead of one SQL round
 trip per dependency. Publication uses this same bounded check for its collected
-raw dependencies before their final byte admission. Each page and each final
-verification/reclamation pass checks current expiration events again; there is
-no retained expiration, placement or transaction-authority result. The
-publication change is implemented locally;
-production throughput improvement still requires deployed measurement.
+raw dependencies before their final byte admission. Each individual page check
+queries current events. Whole-day verification groups outstanding exact pairs
+across pages under the same lifecycle fence, flushing at the object-count
+budget and again before admission. Both reclamation transactions independently
+query the exact pairs from the handoff after matching their current catalogs.
+No expiry result crosses a check, transaction or attempt. Catalog invalidation
+and the final exclusive checks still reject changed holds or new expiry events.
 Cancellation and the run deadline are checked between batches. This changes
 query grouping only: current-byte checks, expiration refusal, receipt format,
 verifier version, resource ceilings, and atomic reclamation remain unchanged.
