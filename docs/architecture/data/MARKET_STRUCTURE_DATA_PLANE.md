@@ -1748,10 +1748,12 @@ Use ordinary replay across a new checkpoint, a duplicate requiring
 historical lookup, a carry, timer, interruption, pending retry or change
 of scope. No book copy or mutable cursor passes to the next decision.
 
-No collector, spool acknowledgement, scheduling loop or consumer invokes
-this step. Enrollment stays closed. Before dispatch, prove timely progress
-outside the capture loop and recover the oldest outstanding owner across
-successive sessions.
+The [existing lifecycle owner](CONTINUOUS_COLLECTOR_RUNTIME.md#retained-delivery-in-isolation)
+can exercise these decisions between maintenance visits in isolation. No
+collector, spool acknowledgement or deployed service requests them.
+Enrollment stays closed. Before dispatch, prove timely progress under
+representative maintenance, including the oldest outstanding owner
+across successive sessions.
 
 Before enabling delivery, the producer must retain the actual decision
 boundaries and delivered BBO and depth revisions, and compute response from

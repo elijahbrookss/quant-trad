@@ -575,6 +575,30 @@ recheck the policy under the storage-management lock, so a pause or revision
 change after planning prevents mutation under stale authority. This connection
 does not change raw-object expiry rules or add a timer.
 
+### Retained delivery in isolation
+
+The same supervisor can take a fixed tuple of retained stream definitions
+for isolated qualification. No deployed entry point supplies it. The
+ordinary visit runs first, including configured follow-ups. Only a visit
+with an enabled saved canonical policy leaves its normal waiting interval
+available to [retained book decisions](MARKET_STRUCTURE_DATA_PLANE.md).
+The same thread handles one decision per definition in rotation, outside
+the maintenance transactions. The rotation continues across visits.
+After a full round without progress, wait at most one second before
+checking again. When the next visit falls due, finish the in-flight turn
+and return to maintenance before taking another. A turn uses the existing
+statement time budget for its entire controlled execution. Shutdown
+interrupts owned SQL and requests cancellation at checkpoints.
+
+A busy archive day or storage journal leaves the owner eligible for its
+next turn. Other errors degrade the worker and defer that definition to
+the next visit. Discovery always reopens the committed binding and receipt.
+The cursor affects fairness only. A restart needs no queue recovery.
+The heartbeat identifies an active `retained_delivery` turn separately
+from ordinary retention. Acquisition leases and spool acknowledgement
+remain independent. Long visits can delay every delivery, so aggregate
+throughput and lag must still be qualified before activation.
+
 ### Live working files and finished archives
 
 The continuous runtime and bounded stream-capture path can keep live spool and

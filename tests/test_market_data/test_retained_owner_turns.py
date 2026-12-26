@@ -1,0 +1,177 @@
+"""A retained producer takes turns only on the existing maintenance owner."""
+from dataclasses import replace
+from datetime import UTC, datetime
+from threading import Event, current_thread
+
+import pytest
+
+from core.execution_control import current_execution_control, execution_checkpoint
+from core.market_storage_lifecycle import CanonicalFactRetentionPolicy, MarketStorageLifecyclePolicy
+from portal.backend.service.market import market_storage_lifecycle as lifecycle
+from portal.backend.service.market.market_structure_service import MarketStructureService
+from portal.backend.service.storage.repos.capacity import _worker_phase_payload
+from portal.backend.service.storage_management import StorageConflict
+
+POLICY = MarketStorageLifecyclePolicy(
+    enabled=True, execution_enabled=True, interval_seconds=60,
+    canonical_retention=CanonicalFactRetentionPolicy(
+        execution_enabled=True, max_run_seconds=600, execution_statement_timeout_ms=60_000))
+BUSY = lifecycle.MarketStorageLifecycleBusyError
+
+
+def _run():
+    return dict(status="completed", failure_count=0, plan={"summary": {}},
+                canonical_retention=dict(status="bounded", storage_policy={"policy_revision": 1}))
+
+
+def _owner(definitions=("A", "B"), *, policy=POLICY, **options):
+    return lifecycle.MarketStorageLifecycleSupervisor(
+        policy=policy, retained_definitions=definitions,
+        service=lifecycle.MarketStorageLifecycleService(use_saved_history_policy=True), **options)
+
+
+@pytest.mark.parametrize("scope", ["abc", ["abc"], (None,), ("",), (" A",), ("A"*65,), ("A", "A")])
+def test_invalid_retained_scope_is_rejected(scope):
+    with pytest.raises(ValueError, match="retained"):
+        _owner(scope)
+
+
+def test_retained_turns_require_the_existing_execution_and_saved_policy_gates():
+    for policy in (replace(POLICY, enabled=False), replace(POLICY, execution_enabled=False),
+                   replace(POLICY, canonical_retention=CanonicalFactRetentionPolicy())):
+        with pytest.raises(ValueError, match="retained"):
+            _owner(policy=policy)
+    with pytest.raises(ValueError, match="retained"):
+        lifecycle.MarketStorageLifecycleSupervisor(policy=POLICY, retained_definitions=("A",))
+
+
+def _walk(monkeypatch, worker, *, normal, advance):
+    # Use the real recurring loop on a virtual wall clock. A due visit must
+    # interrupt even a busy rotation. Do not mock selection or retry in it.
+    at = [0.0]
+
+    def elapse(seconds):
+        assert seconds >= 0
+        at[0] += seconds
+        assert at[0] < 1500
+        return worker._stop.is_set()
+
+    def step(self, *, definition_id, storage_root, publish_source):
+        assert publish_source is True and self.repository is worker.service.market_repository
+        assert storage_root == worker.storage_root
+        assert 0 < current_execution_control().remaining_seconds() <= 60
+        return advance(definition_id, at[0], elapse)
+
+    monkeypatch.setattr(lifecycle, "monotonic", lambda: at[0])
+    monkeypatch.setattr(worker._stop, "wait", elapse)
+    monkeypatch.setattr(worker.service, "run", lambda **kw: normal(at[0], elapse))
+    monkeypatch.setattr(MarketStructureService, "advance_book_quotes", step)
+    worker._run()
+
+
+def test_busy_and_failed_sources_do_not_starve_ordinary_work_or_healthy_sources(monkeypatch):
+    worker = _owner(("A", "B", "C", "D"))
+    events = []
+
+    def normal(now, elapse):
+        events.append(("visit", now))
+        if now:
+            assert worker.snapshot()["state"] == "degraded"
+        elapse(3)
+        return _run()
+
+    def advance(owner, now, elapse):
+        events.append((owner, now))
+        if owner == "A" and now == 3:
+            raise StorageConflict("storage_journal_busy")
+        if owner == "B":
+            if now > 63:
+                worker._stop.set()
+                return None
+            raise StorageConflict("history_policy_changed")
+        if owner == "C":
+            raise BUSY("canonical_archive_partition_busy: storage_day=2026-11-06")
+        elapse(31)
+        return {"versions": []}
+
+    _walk(monkeypatch, worker, normal=normal, advance=advance)
+    assert events == [("visit", 0), ("A", 3), ("B", 3), ("C", 3), ("D", 3),
+                      ("A", 34), ("visit", 65), ("B", 68)]
+
+
+def test_no_delivery_when_paused_and_idle_polls_leave_the_next_visit_due(monkeypatch):
+    worker = _owner()
+    visits, calls = [], []
+
+    def normal(now, elapse):
+        visits.append(now)
+        if len(visits) == 1:
+            return dict(_run(), canonical_retention={"status": "disabled"})
+        if len(visits) == 3:
+            worker._stop.set()
+        return _run()
+
+    def advance(owner, now, elapse):
+        calls.append((owner, now))
+        if owner == "A":
+            raise StorageConflict("storage_journal_busy")
+
+    _walk(monkeypatch, worker, normal=normal, advance=advance)
+    assert visits == [0, 60, 120]
+    assert calls == [(owner, sec) for sec in range(60, 120) for owner in ("A", "B")]
+
+
+def test_supervisor_orders_followups_before_delivery_and_interrupts_existing_owner(monkeypatch):
+    started = Event()
+    events = []
+
+    def record(name):
+        events.append((name, current_thread()))
+        return {"state": "completed"}
+
+    worker = _owner(history_runner=lambda **kw: record("history"),
+                    recovery_runner=lambda **kw: record("recovery"))
+
+    def normal(**kwargs):
+        record("visit")
+        return _run()
+
+    def active(self, **kwargs):
+        record(kwargs["definition_id"])
+        started.set()
+        assert worker._stop.wait(4)
+        execution_checkpoint()
+        pytest.fail("stop did not interrupt the retained turn")
+
+    monkeypatch.setattr(worker.service, "run", normal)
+    monkeypatch.setattr(MarketStructureService, "advance_book_quotes", active)
+    worker.start()
+    try:
+        assert started.wait(3)
+        now = datetime.now(UTC)
+        snapshot = _worker_phase_payload([dict(heartbeat_at=now, state="idle",
+                                               phase=worker.snapshot()["current_phase"])], now)
+        assert snapshot["worker_phase"] == "retained_delivery"
+        assert snapshot["worker_phase_age_seconds"] >= 0
+        with pytest.raises(BUSY):
+            worker.run_once()
+    finally:
+        worker.stop(timeout_seconds=3)
+    assert events == [(k, worker._thread) for k in ("visit", "history", "recovery", "A")]
+    assert worker.snapshot()["current_phase"] is None
+    assert not worker.snapshot()["last_error"]
+
+
+def test_no_retained_scope_preserves_ordinary_visit_and_sleep(monkeypatch):
+    worker = _owner(())
+    visits = []
+
+    def normal(now, elapse):
+        visits.append(now)
+        elapse(600)
+        if len(visits) > 1:
+            worker._stop.set()
+        return _run()
+
+    _walk(monkeypatch, worker, normal=normal, advance=lambda *_: pytest.fail("unexpected delivery"))
+    assert visits == [0, 660]
