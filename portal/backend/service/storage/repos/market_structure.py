@@ -253,6 +253,18 @@ class FeatureIngestionOutcome:
     material_hashes: tuple[str, ...]
 
 
+def _quote_candidate_hash(bbo, depth):
+    """Bind clocks and provenance with the canonical hash in exact writer order."""
+    rows = []
+    for features, adapter in ((bbo, canonicalize_bbo_feature), (depth, canonicalize_depth_feature)):
+        for feature in features:
+            fact = adapter(feature, source=DERIVED_MARKET_STATE_SOURCE)
+            rows.append((fact.fact_type, feature.series_id, fact.observation_time.isoformat(),
+                         fact.observation_key, fact.row_hash))
+    rows.sort()
+    return _stable_hash({"rows": rows})
+
+
 def _require_book_operational_rollup(
     session,
     *,
@@ -5046,6 +5058,7 @@ class PostgresMarketStructureRepository:
 
     def _commit_book_quote(self, *, pin, bbo, depth):
         """Durably reserve this verified cut, then commit the exact outputs and receipt together."""
+        pin = {**pin, "candidates": _quote_candidate_hash(bbo, depth)}
         params = dict(sid=pin["session"], n=pin["ordinal"], mid=pin["decision"]["through_manifest_id"])
         with db.session() as session:
             # The source is immutable. Its verifier is independent of this decision.

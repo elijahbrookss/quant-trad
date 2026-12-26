@@ -1590,11 +1590,13 @@ After a decision, advance the source, close a due second, or record a newly
 visible interruption. A clock tick alone cannot create a new record.
 
 The feature write and completion commit together under the pin's row lock.
-Store exact IDs in canonical write order, independently of the candidate
-hashes. Never zip them by input order. A completed retry returns the original
-receipt even after corrections. To recover the latest ordinal without new
-input, pass `ordinal=None` with no decision. A pending ordinal replays its
-recorded range. A failure before the first pin leaves no accepted decision.
+The pin binds family, series, observation time, key and full canonical row
+hash in writer order. This includes availability and provenance. Store the
+exact IDs in that order, independent of input order. A completed retry
+returns the original receipt even after corrections. To recover the latest
+ordinal, pass `ordinal=None` with no decision. A pending ordinal replays its
+recorded range. An older, uncompleted test pin cannot authorize writes under
+the v2 commitment. A failure before the first pin leaves no accepted decision.
 Database recording times are neither commit visibility nor consumer times.
 
 This component serves only the first managed session of a retained binding.

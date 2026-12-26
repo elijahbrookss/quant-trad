@@ -2702,12 +2702,10 @@ class MarketStructureService:
 
         bbo, depth = retained_book_features(
             read(), contract=contract, session_id=session_id, decision=decision, carry=carry)
-        pin = dict(version="market.book.quotes.v1", session=session_id, ordinal=ordinal,
+        pin = dict(version="market.book.quotes.v2", session=session_id, ordinal=ordinal,
                    contract=_stable_hash(contract), verifier=VERIFIER_VERSION,
                    prior=_stable_hash(rows[ordinal - 1, True]) if prior else None,
-                   decision=_quote_bounds(decision), unfinished=unfinished,
-                   candidates=_stable_hash({"bbo": [f.material_hash for f in bbo],
-                                            "depth": [f.material_hash for f in depth]}))
+                   decision=_quote_bounds(decision), unfinished=unfinished)
         return self.repository._commit_book_quote(pin=pin, bbo=bbo, depth=depth)
 
     def certified_book_spans(

@@ -12,7 +12,7 @@ from sqlalchemy import text
 from market_data.archive import FilesystemRawArchiveObjectStore
 from market_data.book_certification import book_contract
 from market_data.contracts import DatasetSeriesRequest
-from portal.backend.service.market import book_projection, continuous_stream_collector as collector
+from portal.backend.service.market import book_projection, continuous_stream_collector as collector, market_structure_service
 from portal.backend.service.storage.repos import book_segments, market_data, market_structure
 from portal.backend.service.storage.repos.fact_archival import PostgresCanonicalFactArchiveRepository
 from portal.backend.service.storage.repos.fact_reclamation import PostgresCanonicalFactReclamationRepository
@@ -154,8 +154,28 @@ def test_quote_timer_correction_retry(storage, quotes, tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="predecessor_incomplete"):
         submit(3, _cut(control, first))
 
-    # A restarted worker can finish from the persisted cut alone.
-    a, twin = race(None, [None, None])
+    project = market_structure_service.retained_book_features
+
+    def altered(*args, **kwargs):
+        bbo, depth = project(*args, **kwargs)
+        if change is None:
+            return bbo, tuple(reversed(depth))
+        prior = (bbo, depth)[change][0]
+        changed_clock = replace(prior, known_at=prior.known_at+timedelta(microseconds=1))
+        assert prior.material_hash == changed_clock.material_hash
+        if change == 0:
+            return (changed_clock,), depth
+        return bbo, (changed_clock, *depth[1:])
+
+    # A changed canonical availability must fail before publication even when
+    # the typed values match. Reordering the same depth candidates is benign.
+    with monkeypatch.context() as patch:
+        patch.setattr(market_structure_service, "retained_book_features", altered)
+        for change in (0, 1):
+            with pytest.raises(RuntimeError, match="claim_changed"):
+                submit(None)
+        change = None
+        a, twin = race(None, [None, None])
     assert a == twin and a["inserted"] == len(a["versions"]) == 4
     series = [f.claim.config[k] for k in ("bbo_series_id", "depth_series_id")]
     requests = [DatasetSeriesRequest(s, BASE, BASE+timedelta(seconds=4)) for s in series]
@@ -184,6 +204,16 @@ def test_quote_timer_correction_retry(storage, quotes, tmp_path, monkeypatch):
                 keys = [(rows[k]["fact_type"], rows[k]["series_id"], rows[k]["observation_time"],
                          rows[k]["observation_key"]) for k in group["versions"]]
                 assert keys == sorted(keys)
+                ordinal = 2 if group == a else 4
+                commitment = tx.scalar(text("""
+                    SELECT evidence->>'candidates' FROM market.book_quote_decisions
+                    WHERE session_id=:sid AND ordinal=:ordinal AND NOT completed
+                """), {"sid": f.claim.session_id, "ordinal": ordinal})
+                assert commitment == market_structure._stable_hash({"rows": [
+                    [rows[k]["fact_type"], rows[k]["series_id"], rows[k]["observation_time"].astimezone(UTC).isoformat(),
+                     rows[k]["observation_key"], rows[k]["row_hash"]]
+                    for k in group["versions"]
+                ]})
             assert tx.scalar(text("SELECT count(*) FROM market.book_quote_decisions")) == 8
         return {k: {name: value for name, value in r.items() if name != "storage_day"}
                 for k, r in rows.items()}
