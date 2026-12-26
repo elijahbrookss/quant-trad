@@ -46,7 +46,12 @@ def bind_session(session, *, claim, contract, predecessor=None, legacy_completio
     A legacy production conversion requires its own approved, reconciled fence.
     This entry point cannot convert an existing deployment implicitly.
     """
+    from market_data.stream_enrollment import BookDeliveryRelease
+
     event_id(claim.session_id, 0, 1, 0)
+    declaration = claim.config.get("book_delivery_release")
+    delivery = (BookDeliveryRelease.active_for(claim.config).delivery
+                if "book_delivery_release" in claim.config else "source_only")
     require_directory_placement(session)
     session.execute(text("SELECT pg_advisory_xact_lock(:series)"), {"series": claim.series_id})
     current = session.execute(text("""
@@ -57,7 +62,8 @@ def bind_session(session, *, claim, contract, predecessor=None, legacy_completio
     """), {"d": claim.definition_id}).mappings().one_or_none()
     if (not contract or contract.get("definition_id") != claim.definition_id
             or contract.get("series_id") != claim.series_id
-            or contract.get("delivery") != "source_only"):
+            or contract.get("delivery") != delivery
+            or contract.get("config", {}).get("book_delivery_release") != declaration):
         raise ValueError("book_binding_contract_mismatch")
     if legacy_completion_id is not None and (current or predecessor):
         raise RuntimeError("book_legacy_boundary_not_first")

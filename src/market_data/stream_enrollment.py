@@ -116,10 +116,10 @@ def book_output_series(series_id, bbo_series_id, depth_series_id, response_featu
 
 @dataclass(frozen=True)
 class BookDeliveryRelease:
-    """Explicitly reviewed exception to one enrollment's three live outputs.
+    """A reviewed delivery decision for one exact predecessor.
 
-    An operator supplies an existing review reference. No inference from the
-    absence of recent deliveries, research queries or configured consumers.
+    Existing source-only releases keep their original serialized form. Retained
+    delivery is an explicit declaration and never releases a live commitment.
     """
     review_id: str
     manifest_hash: str
@@ -132,35 +132,54 @@ class BookDeliveryRelease:
     bbo_series_id: int
     depth_series_id: int
     response_feature_series_id: int
+    delivery: str = "source_only"
 
     def __post_init__(self):
         ids = (self.series_id, self.bbo_series_id, self.depth_series_id, self.response_feature_series_id)
-        if (any(type(v) is not int or v <= 0 for v in (*ids, self.definition_generation, self.lease_generation))
+        if (self.delivery not in ("source_only", "retained")
+                or any(type(v) is not int or v <= 0 for v in (*ids, self.definition_generation, self.lease_generation))
                 or len(set(ids)) != 4 or type(self.control_generation) is not int or self.control_generation < 0
                 or not re.fullmatch("[0-9a-f]{64}", self.manifest_hash)
                 or not re.fullmatch("mss_[0-9a-f]{32}", self.session_id)
                 or not self.definition_id or not re.fullmatch("[a-zA-Z0-9_.:/-]{1,128}", self.review_id)):
             raise ValueError("book_delivery_release_invalid")
 
+    def require_producer(self):
+        """Unsupported delivery must fail before interrupting the predecessor."""
+        if self.delivery != "source_only":
+            raise ValueError("book_retained_delivery_unavailable")
+
+    @classmethod
+    def active_for(cls, config):
+        release = cls(**config["book_delivery_release"])
+        release.successor_config(config, installed=True)
+        release.require_producer()
+        return release
+
     def releases(self, claim) -> bool:
-        return (not claim.segmented_book and claim.definition_id == self.definition_id
+        return (self.delivery == "source_only" and not claim.segmented_book and claim.definition_id == self.definition_id
                 and claim.session_id == self.session_id and claim.lease_generation == self.lease_generation
                 and claim.definition_generation == self.definition_generation and claim.series_id == self.series_id)
 
     def successor_config(self, config, *, installed=False):
-        """Release only the named outputs. Preserve trade inputs, safety and transport."""
+        """Describe the exact successor without enabling a producer or changing enrollment."""
         expected = book_output_series(self.series_id, self.bbo_series_id,
                                       self.depth_series_id, self.response_feature_series_id)
         keys = ("bbo_series_id", "depth_series_id", "response_feature_series_id")
+        declaration = asdict(self)
+        if self.delivery == "source_only":
+            declaration.pop("delivery")
+        outputs = expected[:1] if self.delivery == "source_only" else expected
         if (config.get("schema_version") != "market_structure_l2_stream_config.v1"
                 or config.get("manifest_hash") != self.manifest_hash
-                or config.get("output_series") != (expected[:1] if installed else expected)
+                or config.get("output_series") != (outputs if installed else expected)
                 or ("book_delivery_release" in config) != installed
+                or (installed and config["book_delivery_release"] != declaration)
                 or any(type(config.get(key)) is not int or config[key] != getattr(self, key) for key in keys)):
             raise ValueError("book_delivery_commitments_unresolved")
         # Legacy tape replay still needs all three historical series keys.
         # output_series alone advertises the prospective delivery contract.
-        return {**config, "output_series": expected[:1], "book_delivery_release": asdict(self)}
+        return {**config, "output_series": outputs, "book_delivery_release": declaration}
 
 
 @dataclass(frozen=True)

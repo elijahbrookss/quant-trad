@@ -1,6 +1,6 @@
 """An isolated clean first handoff retains both formats in one logical series."""
 from datetime import timedelta
-from dataclasses import replace
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 
 import pytest
@@ -78,6 +78,69 @@ def _review(claim, generation):
         depth_series_id=claim.config["depth_series_id"],
         response_feature_series_id=claim.config["response_feature_series_id"],
     )
+
+
+def test_retained_delivery_preserves_outputs_but_cannot_activate(storage, tmp_path, monkeypatch):
+    import asyncio
+    from market_data.book_certification import book_contract, unpack_book_contract
+    from portal.backend.service.market.collector_supervisor import CoinbaseLevel2CollectorAdapter
+
+    f = _enroll(storage, monkeypatch)
+    claim = f.repo.claim_stream(definition_id=f.definition["id"], owner_id="book-fixture",
+                                lease_seconds=600, bounded=False)
+    old = _review(claim, f.definition["control_generation"])
+    legacy = old.successor_config(claim.config)
+    # Preserve the exact declaration frozen into existing source-only segments.
+    assert legacy["book_delivery_release"] == {k: v for k, v in asdict(old).items() if k != "delivery"}
+    assert BookDeliveryRelease.active_for(legacy) == old
+    with pytest.raises(ValueError, match="book_delivery_release_invalid"):
+        replace(old, delivery="automatic")
+    review = replace(old, delivery="retained")
+    assert not review.releases(claim)
+    candidate = review.successor_config(claim.config)
+    assert candidate == {**claim.config, "book_delivery_release": asdict(review)}
+    assert len(candidate["output_series"]) == 4
+    assert review.successor_config(candidate, installed=True) == candidate
+    with pytest.raises(ValueError, match="commitments_unresolved"):
+        review.successor_config(legacy, installed=True)
+    with pytest.raises(ValueError, match="commitments_unresolved"):
+        old.successor_config(candidate, installed=True)
+    with pytest.raises(ValueError, match="commitments_unresolved"):
+        review.successor_config(dict(candidate, output_series=candidate["output_series"][:1]), installed=True)
+
+    successor = replace(claim, segmented_book=True, session_id="mss_" + "a" * 32,
+                        definition_generation=claim.definition_generation + 1, config=candidate)
+    contract = book_contract(successor)
+    assert contract["delivery"] == "retained"
+    assert contract["config"]["book_delivery_release"] == asdict(review)
+    assert contract["config"]["trade_series_id"] == claim.config["trade_series_id"]
+    assert contract["config"]["flow_feature_series_ids"] == {"1": claim.config["flow_feature_series_ids"]["1"]}
+    assert unpack_book_contract(contract) == unpack_book_contract(book_contract(replace(successor, config=legacy)))
+    for changed in (dict(contract, delivery="source_only"), dict(contract, series_id=999999),
+                    dict(contract, definition_generation=old.definition_generation)):
+        with pytest.raises(ValueError, match="delivery_mismatch"):
+            unpack_book_contract(changed)
+    with pytest.raises(ValueError, match="response_inputs_missing"):
+        book_contract(replace(successor, config=dict(candidate, flow_feature_series_ids={})))
+
+    with pytest.raises(ValueError, match="predecessor_required"):
+        f.repo.handoff_closed_book(claim, completion_id="none", release=review,
+                                   spool_root=tmp_path, lease_seconds=600)
+    with storage.database.session() as session:
+        with pytest.raises(ValueError, match="book_retained_delivery_unavailable"):
+            book_segments.bind_session(session, claim=successor, contract=contract)
+        assert not session.scalar(text("SELECT count(*) FROM market.book_segment_sessions"))
+    current, = f.repo.list_stream_definitions(definition_id=claim.definition_id)
+    assert current["config"] == claim.config and current["generation"] == claim.definition_generation
+    assert current["lease_current"] and current["lease_generation"] == claim.lease_generation
+
+    unsupported = dict(current, config=candidate)
+    adapter = CoinbaseLevel2CollectorAdapter(f.runtime)
+    assert "config_invalid:book_delivery_release" in adapter.registration_errors(unsupported)
+    monkeypatch.setattr(f.repo, "list_stream_definitions", lambda **kwargs: [unsupported])
+    with pytest.raises(ValueError, match="book_retained_delivery_unavailable"):
+        asyncio.run(adapter.run(definition_id=claim.definition_id, owner_id=claim.owner_id,
+                                bounded_validation=False, stop_requested=lambda: False))
 
 
 def test_closed_legacy_source_fenced_once(storage, tmp_path, monkeypatch):
@@ -362,6 +425,8 @@ def test_live_supervisor_handoff_resync_and_restart(storage, tmp_path, monkeypat
                 approval = _review(claims[0], f.definition["control_generation"])
                 with pytest.raises(ValueError, match="commitments_unresolved"):
                     supervisor.request_book_handoff(replace(approval, bbo_series_id=999999))
+                with pytest.raises(ValueError, match="book_retained_delivery_unavailable"):
+                    supervisor.request_book_handoff(replace(approval, delivery="retained"))
                 supervisor.request_book_handoff(approval)
                 released.set()
             await finished.wait()

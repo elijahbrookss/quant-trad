@@ -1546,6 +1546,21 @@ certify the book against raw evidence, exact ordering, decisions and checkpoint
 continuation. A missing optional feature is neither a source gap nor a recorded
 delivery. Existing tapes and stored versions keep their original commitments.
 
+The existing supervised handoff can describe a retained delivery decision for
+one reviewed predecessor. It keeps all four declared outputs and freezes the
+trade and one-second flow inputs needed for response. Earlier source-only
+reviews keep their original serialized form. A retained decision cannot queue
+a handoff, start a collector or bind a session while delivery is unsupported.
+
+Before enabling it, the producer must consume accepted states in order, preserve
+delivered BBO and depth revisions when buckets span capture boundaries, and
+compute response from the exact trade, flow and book inputs available at its
+decision time. Preserve measured availability, late corrections and missing
+delivery intervals. Recover pending delivery after interruption without
+delaying source acknowledgement or claiming that a later reconstruction was
+delivered live. Verify output versions, replay and consumer coverage separately
+from the source certificate.
+
 When a feature names an input book state, resolve ownership from its recorded
 session. For managed sessions the canonical reader checks accepted positions
 in the original hot or retired segment, batching shared inputs. The source

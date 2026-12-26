@@ -58,6 +58,7 @@ from market_data.order_book import (
     Level2BookReconstructor,
     translate_coinbase_l2_event,
 )
+from market_data.stream_enrollment import BookDeliveryRelease
 from market_data.structure import (
     ArchiveStatus,
     CoverageStatus,
@@ -645,6 +646,7 @@ class ContinuousStreamRuntime:
             )
         primary = active_projection.primary_channel
         if "book_delivery_release" in (definition.get("config") or {}):
+            BookDeliveryRelease.active_for(definition["config"])
             # The repository still requires the durable managed predecessor.
             segment_source_only = True
         if segment_source_only and primary != "level2":
