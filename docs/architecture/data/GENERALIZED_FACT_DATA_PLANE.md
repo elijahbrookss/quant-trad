@@ -762,8 +762,13 @@ later connection cannot be satisfied by an earlier connection's archive.
 A canonical page no longer has to publish its two largest PostgreSQL catalogs in
 the same transaction that acknowledges the manifest. The writer first creates a
 hidden `fact_archive_preparations` generation. Exact raw/checkpoint holds are
-attached before any catalog batch can become useful. Alias and canonical-source
-rows commit in bounded batches with immutable count, key-range and content-hash
+attached in groups of at most 128 rows within that same transaction.
+Only the creating transaction can see the new generation. It checks its
+budget between groups and starts the first usable lease after all holds
+are present, immediately before commit. A cancelled claim rolls back the
+generation and every hold together. Once visible, an expired lease requires
+a new fence even for the same owner. An expired batch cannot renew its lease.
+Alias and canonical-source rows commit in bounded batches with immutable count, key-range and content-hash
 receipts. A retry claims the same compatible generation after its lease expires,
 increments the fence, and skips batches whose stored receipt matches exactly.
 Stale owners cannot append, mark ready, activate or clean the generation.
