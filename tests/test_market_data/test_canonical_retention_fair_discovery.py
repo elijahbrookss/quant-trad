@@ -455,22 +455,28 @@ def test_publication_hint_never_overrides_another_outcome(tmp_path, monkeypatch,
     assert retry["next_eligible_in_seconds"] == 600
 
 
-@pytest.mark.parametrize("other_reason", ["lifecycle_busy", "RuntimeError:57014", "whole_day_ready", "cold_page_admitted"])
+@pytest.mark.parametrize("other_reason", [
+    "lifecycle_busy", "RuntimeError:57014", "whole_day_ready", "cold_page_admitted", "book_segments_published",
+])
 def test_due_retries_stay_ahead_of_publication_locality(tmp_path, monkeypatch, other_reason):
     clock, served, cleanup = [0.0], [], []
     publishing = date(2026, 11, 10)
     earlier = publishing - timedelta(days=1)
 
     def plan(*, after_storage_day, **kwargs):
+        resume_book = other_reason == "book_segments_published" and earlier.isoformat() not in served
         return _plan([
             {**_item(action, day=day), "archived_rows": 1, "expected_rows": 1000}
-            for day, action in ((earlier, "reclaim_partition"), (publishing, "stage_page"))
+            for day, action in ((earlier, "verify_partition" if resume_book else "reclaim_partition"),
+                                (publishing, "stage_page"))
             if after_storage_day is None or day > after_storage_day
         ]) | {"cold_layout": True}
 
     def step(*, item, **kwargs):
         served.append(item["storage_day"])
         clock[0] += 100
+        if item["action"] == "verify_partition":
+            return {"status": "partition_verified"}
         return ({"status": "page_acknowledged", "row_count": 1} if item["action"] == "stage_page"
                 else {"status": "partition_reclaimed"})
 

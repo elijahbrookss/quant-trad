@@ -269,3 +269,99 @@ def test_session_replay_crosses_retirement_without_changing_inputs(storage, mana
     monkeypatch.setattr(book_segments, "_manifest_row", substitute)
     with storage.database.session() as session, pytest.raises(RuntimeError, match="book_replay_manifest_changed"):
         next(stream(session))
+
+
+@pytest.mark.parametrize("segments", [63, 64, 65])
+def test_worker_resumes_mixed_day_across_certificate_boundary(
+        storage, managed, tmp_path, monkeypatch, segments):
+    """A committed prefix is neither a verified day nor permission to drop a body."""
+    from dataclasses import replace
+
+    from core.market_storage_lifecycle import CanonicalFactRetentionPolicy
+    from portal.backend.service.market.canonical_retention import (
+        CanonicalFactRetentionExecutor, CanonicalRetentionStopRequested,
+    )
+    from portal.backend.service.storage.repos import book_segment_retention
+    from portal.backend.service.storage.repos.fact_retention import PostgresCanonicalFactRetentionRepository
+    from scripts.db.canonical_cold_payload_reference import inspect_references, transition
+
+    def capture(f, root):
+        _capture(f, root, [SNAPSHOT])
+        for i in range(1, segments):
+            update = (i + 1, "l2_data", i, "update", [("bid", "99", str(11 + i))])
+            _capture(f, root, [update], ordinal=i, terminal=i == segments - 1)
+
+    day, reader, keys, before, replay, scope = _prepare_day(
+        storage, managed, tmp_path, monkeypatch, True, capture=capture)
+    older = day - timedelta(days=1)
+    with monkeypatch.context() as placement:
+        _placement(placement, older)
+        assert _ingest(storage, replace(storage.fact, observation_key="older")).inserted_count == 1
+    engine = storage.database._engine
+    pin = inspect_references(engine)
+    for child in pin.children:
+        pin = transition(engine, pin, action="add", day=child.day)
+        pin = transition(engine, pin, action="validate", day=child.day, validation_ms=1000)
+    adopted = transition(engine, pin, action="switch")
+    assert adopted.source == "fact_hot_payloads_id_storage_day_fkey"
+    archive = PostgresCanonicalFactArchiveRepository(
+        database=storage.database, object_store=managed.store, temporary_directory=tmp_path / "staging")
+    _archive_day(archive, older)
+    reclaimer = PostgresCanonicalFactReclamationRepository(archive_repository=archive, enabled=True)
+    for status in ("cold_page_admitted", "partition_reclaimed"):
+        assert reclaimer.reclaim_partition(older, eligible_before=day, execute=True)["status"] == status
+    archive.seal_partition(day)
+    assert archive.stage_next_page(day)["status"] == "page_acknowledged"
+
+    # One action per visit exposes the exact durable resume point.
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, hot_days=14, max_steps_per_run=1,
+                                          max_run_seconds=600, max_handoff_seconds=60)
+    planner = PostgresCanonicalFactRetentionRepository(database=storage.database)
+    worker = CanonicalFactRetentionExecutor(repository=planner)
+
+    def visit():
+        run = worker.run(policy=policy, storage_root=tmp_path, execute=True)
+        assert not run["failure_count"], run["outcomes"]
+        outcome, = run["outcomes"]
+        return outcome
+
+    def hot_prefix():
+        with storage.database.session() as session:
+            assert session.scalar(text("SELECT state FROM market.fact_retention_partitions WHERE storage_day=:day"),
+                                  {"day": day}) == "sealed"
+            assert session.scalar(text("SELECT count(*) FROM market.book_segment_certificates")) == 64
+            assert reader.read_rows_by_ids(session, keys) == before
+
+    cleanup = visit()
+    assert cleanup["storage_day"] == str(older) and cleanup["day_complete"] and cleanup["rows_removed"] == 1
+    assert visit()["status"] == "page_verified"
+    if segments >= 64:
+        result = visit()
+        assert result["status"] == "book_segments_published" and result["segments"] == 64
+        hot_prefix()
+    if segments == 65:
+        publish = book_segment_retention.publish_next
+
+        def interrupt(*args, **kwargs):
+            assert publish(*args, **kwargs)
+            raise CanonicalRetentionStopRequested("before final certificate commit")
+
+        with monkeypatch.context() as stop:
+            stop.setattr(book_segment_retention, "publish_next", interrupt)
+            outcome = visit()
+            assert outcome["status"] == "deferred" and outcome["reason"] == "before final certificate commit"
+        hot_prefix()
+        worker = CanonicalFactRetentionExecutor(repository=planner)
+    assert visit()["status"] == "partition_verified"
+    assert visit()["status"] == "cold_page_admitted"
+    assert visit()["status"] == "partition_reclaimed"
+    cleanup = visit()
+    assert cleanup["storage_day"] == str(day) and cleanup["day_complete"] and cleanup["rows_removed"] == 1
+    assert inspect_references(engine).source_oid == adopted.source_oid
+    with storage.database.session() as session:
+        assert set(session.scalars(text("SELECT storage_day FROM market.cold_fact_pruned_days"))) == {older, day}
+        assert session.scalar(text("SELECT count(*) FROM market.book_segment_certificates")) == segments
+        after = reader.read_rows_by_ids(session, keys)
+        for key in keys:
+            assert record_from_storage_row(before[key]) == record_from_storage_row(after[key])
+    assert managed.service.replay_book_session(**scope) == replay
