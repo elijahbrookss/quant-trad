@@ -2400,8 +2400,15 @@ read-only savepoint releases just that query's new locks before the reader
 decodes the bytes or replays the book. A handoff can then proceed during
 CPU work. The reader still verifies the captured digest, directory and
 contract. Each later lookup resolves the current owner again. Earlier
-caller locks, stronger snapshots, streaming scans, writes and maintenance
-certification retain their transaction boundaries.
+caller locks, stronger snapshots, general time-range scans, writes and
+maintenance certification retain their transaction boundaries.
+
+A full session replay at `READ COMMITTED` fixes the ordered manifest IDs,
+digests, storage days and starting positions in one directory cursor.
+Each manifest uses the same buffered read. The cursor excludes later
+appends. A handoff between two reads may change where the bytes come from,
+while a missing or changed manifest fails the replay. This also covers
+depth calculations whose requested prefix lacks a certificate.
 
 The day plan reports book counts and bytes separately from generic pages.
 It can reject an oversized minimum. Only the distinct current-object pass

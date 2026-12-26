@@ -133,35 +133,51 @@ _SELECT = """
 """
 
 
-def _manifest_row(session, manifest_id, *, reader):
+def _can_release_body_lock(session):
+    # Probe once per read scope. Stronger snapshots retain their locks.
+    return session.connection().get_isolation_level() == "READ COMMITTED"
+
+
+def _manifest_row(session, manifest_id, *, buffered):
     statement = text(_SELECT + " WHERE s.manifest_id=:id")
     params = {"id": manifest_id}
-    if reader:
-        conn = session.connection()
-        if conn.get_isolation_level() == "READ COMMITTED":
-            # Buffer one immutable row (ownership, digest and bytes together).
-            # Release only locks acquired by this SELECT before decoding or
-            # replay. Use Core so no pending ORM write can flush inside it.
-            # Stronger snapshots, admission and maintenance keep their locks.
-            conn.exec_driver_sql("SAVEPOINT qt_book_body_read")
-            row = conn.execute(statement, params).mappings().one_or_none()
-            conn.exec_driver_sql("ROLLBACK TO SAVEPOINT qt_book_body_read")
-            conn.exec_driver_sql("RELEASE SAVEPOINT qt_book_body_read")
-            return row
-    return session.execute(statement, params).mappings().one_or_none()
+    if not buffered:
+        return session.execute(statement, params).mappings().one_or_none()
+
+    # Buffer one immutable row (ownership, digest and bytes together).
+    # Release only locks acquired by this SELECT before decoding or
+    # replay. Use Core so no pending ORM write can flush inside it.
+    conn = session.connection()
+    conn.exec_driver_sql("SAVEPOINT qt_book_body_read")
+    row = conn.execute(statement, params).mappings().one_or_none()
+    conn.exec_driver_sql("ROLLBACK TO SAVEPOINT qt_book_body_read")
+    conn.exec_driver_sql("RELEASE SAVEPOINT qt_book_body_read")
+    return row
 
 
 def committed_segment(session, *, manifest_id, store=None, reader=False):
-    row = _manifest_row(session, manifest_id, reader=reader)
+    row = _manifest_row(session, manifest_id, buffered=reader and _can_release_body_lock(session))
     return _read(row, store) if row else None
 
 
 def session_segments(session, *, session_id, store=None):
-    rows = session.execute(text(_SELECT + """
+    # Keep one ordered input set while replaying. Later appends are outside
+    # the cursor, but a captured manifest can move to cold during replay.
+    buffered = _can_release_body_lock(session)
+    select = ("""
+        SELECT s.manifest_id,s.digest,s.storage_day,s.connection_epoch,s.first_receive_ordinal
+        FROM market.book_segments s
+    """ if buffered else _SELECT)
+    rows = session.execute(text(select + """
         WHERE s.session_id=:sid ORDER BY s.connection_epoch,s.first_receive_ordinal
-    """).execution_options(yield_per=2), {"sid": session_id}).mappings()
+    """).execution_options(yield_per=128 if buffered else 2), {"sid": session_id}).mappings()
     try:
-        for row in rows:
+        for selected in rows:
+            row = selected
+            if buffered:
+                row = _manifest_row(session, selected["manifest_id"], buffered=True)
+                if row is None or row["session_id"] != session_id or any(row[k] != v for k, v in selected.items()):
+                    raise RuntimeError("book_replay_manifest_changed")
             yield _read(row, store)
     finally:
         rows.close()
@@ -319,8 +335,9 @@ def rows_by_id(session, ids, store_factory):
                 raise RuntimeError("book_identity_missing")
             groups[row.manifest_id].add(batch[row.idx-1])
     found = {}
+    buffered = _can_release_body_lock(session)
     for manifest, selected in groups.items():
-        row = _manifest_row(session, manifest, reader=True)
+        row = _manifest_row(session, manifest, buffered=buffered)
         if row is None:
             raise RuntimeError("book_identity_missing")
         seg = _read(row, store_factory() if row["retired"] else None)

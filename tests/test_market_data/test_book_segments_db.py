@@ -133,3 +133,17 @@ def test_buffered_reads_preserve_prior_locks_stronger_snapshots_and_admission(st
     with storage.database.session() as session:
         assert not segments.admit_segment(session, **f.items[0])[0]
         assert session.scalar(held)
+
+
+def test_session_cursor_excludes_a_later_append(storage, tmp_path, monkeypatch):
+    f = _fixture(storage, tmp_path, monkeypatch)
+    with storage.database.session() as writer:
+        for item in f.items[:2]:
+            assert segments.admit_segment(writer, **item)[0]
+    with storage.database.session() as session:
+        rows = segments.session_segments(session, session_id=f.claim.session_id)
+        assert next(rows).manifest_id == f.manifests[0]
+        with storage.database.session() as writer:
+            assert segments.admit_segment(writer, **f.items[2])[0]
+        assert [s.manifest_id for s in rows] == f.manifests[1:2]
+        assert [s.manifest_id for s in segments.session_segments(session, session_id=f.claim.session_id)] == f.manifests

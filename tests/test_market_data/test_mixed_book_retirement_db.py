@@ -234,3 +234,34 @@ def test_checkpoint_at_segment_end_requires_persisted_opening(storage, managed, 
         assert session.scalar(text("SELECT count(*) FROM market.book_segment_certificates")) == 1
         assert reader.read_rows_by_ids(session, keys) == before
     assert archive.verify_partition(day)["status"] == "partition_verified"
+
+
+def test_session_replay_crosses_retirement_without_changing_inputs(storage, managed, tmp_path, monkeypatch):
+    day, _, _, _, original, scope = _prepare_day(storage, managed, tmp_path, monkeypatch, True, split=True)
+    archive = PostgresCanonicalFactArchiveRepository(
+        database=storage.database, object_store=managed.store, temporary_directory=tmp_path / "staging")
+    assert _archive_day(archive, day)["status"] == "partition_verified"
+    reclaim = PostgresCanonicalFactReclamationRepository(archive_repository=archive, enabled=True)
+    assert reclaim.reclaim_partition(day, eligible_before=storage.today, execute=True)["status"] == "cold_page_admitted"
+
+    def stream(session):
+        return book_segments.session_segments(session, session_id=managed.claim.session_id, store=managed.store)
+
+    with storage.database.session() as session:
+        expected = list(stream(session))
+        assert len(expected) == 3 and expected[-1].evidence["terminal"]
+    with storage.database.session() as session:
+        rows = stream(session)
+        assert next(rows) == expected[0]
+        assert reclaim.reclaim_partition(day, eligible_before=storage.today, execute=True)["status"] == "partition_reclaimed"
+        assert list(rows) == expected[1:]
+    assert managed.service.replay_book_session(**scope) == original
+
+    load = book_segments._manifest_row
+
+    def substitute(*args, **kwargs):
+        return dict(load(*args, **kwargs), digest="0" * 64)
+
+    monkeypatch.setattr(book_segments, "_manifest_row", substitute)
+    with storage.database.session() as session, pytest.raises(RuntimeError, match="book_replay_manifest_changed"):
+        next(stream(session))
