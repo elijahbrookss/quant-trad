@@ -9,10 +9,13 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
+from core.market_storage_lifecycle import CanonicalFactRetentionPolicy
 from market_data.archive import FilesystemRawArchiveObjectStore
 from market_data.cold_history import ColdHistoryReader
 from portal.backend.db.cold_history_models import COLD_HISTORY_LAYOUT_VERSION
 from portal.backend.db.cold_retirement_schema import prepare_cold_dependency_bindings
+from portal.backend.service.market.canonical_retention import CanonicalFactRetentionExecutor
+from portal.backend.service.storage.repos.fact_retention import PostgresCanonicalFactRetentionRepository
 from portal.backend.service.storage.repos.cold_history import PostgresColdHistory
 from portal.backend.service.storage.repos.cold_retirement import prune_oldest_retired_identities
 from portal.backend.service.storage.repos.fact_archival import PostgresCanonicalFactArchiveRepository
@@ -52,7 +55,13 @@ def test_native_prune_timeout_and_held_writer(storage, tmp_path, monkeypatch):
         session.execute(text("CREATE INDEX idx_identity_prune_fixture_day ON market.fact_identities(storage_day,id)"))
         session.execute(text("UPDATE market.fact_storage_state SET layout_version=:layout"),
                         {"layout": COLD_HISTORY_LAYOUT_VERSION})
-    assert reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True)["status"] == "cold_page_admitted"
+    with db.session() as session:
+        pages = session.scalar(text("SELECT count(*) FROM market.fact_archive_manifests WHERE storage_day=:d"),
+                               {"d": day})
+    assert pages > 0
+    for _ in range(pages):
+        result = reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True)
+        assert result["status"] == "cold_page_admitted"
     assert reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True)["status"] == "partition_reclaimed"
 
     def state():
@@ -75,16 +84,33 @@ def test_native_prune_timeout_and_held_writer(storage, tmp_path, monkeypatch):
         assert detail.value.orig.pgcode == "55P03"
         assert state() == (rows, rows, False)
 
-    def measure():
-        started = perf_counter_ns()
-        result = prune_oldest_retired_identities(db, deadline=lambda: None)
-        return perf_counter_ns() - started, result
+    started = perf_counter_ns()
+    first = prune_oldest_retired_identities(db, deadline=lambda: None, max_rows=250)
+    first_ns = perf_counter_ns() - started
+    assert first["rows_removed"] == 250 and not first["day_complete"]
+    assert state() == (rows - 250, rows, False)
 
-    first_ns, first = measure()
-    assert first["rows_removed"] == 10_000 and not first["day_complete"]
-    assert state() == (1, rows, False)
-    tail_ns, tail = measure()
-    assert tail["rows_removed"] == 1 and tail["day_complete"]
+    from portal.backend.service.storage.repos import cold_retirement
+    original = cold_retirement._prune_cold_identities
+
+    def interrupted(*args):
+        assert original(*args) == 250
+        raise InterruptedError("test_cold_identity_prune_cancelled")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cold_retirement, "_prune_cold_identities", interrupted)
+        with pytest.raises(InterruptedError, match="test_cold_identity_prune_cancelled"):
+            prune_oldest_retired_identities(db, deadline=lambda: None, max_rows=250)
+    assert state() == (rows - 250, rows, False)
+
+    executor = CanonicalFactRetentionExecutor(repository=PostgresCanonicalFactRetentionRepository(database=db))
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_steps_per_run=16)
+    started = perf_counter_ns()
+    run = executor.run(policy=policy, storage_root=store.root, execute=True)
+    tail_ns = perf_counter_ns() - started
+    tail = [row for row in run["outcomes"] if row["action"] == "prune_cold_identities"]
+    assert sum(row["rows_removed"] for row in tail) == rows - 250
+    assert tail[-1]["day_complete"]
     assert state() == (0, rows, True)
     assert prune_oldest_retired_identities(db, deadline=lambda: None) is None
     repo = PostgresColdHistory(ColdHistoryReader(store))
