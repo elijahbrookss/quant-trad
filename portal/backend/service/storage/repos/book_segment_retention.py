@@ -73,7 +73,7 @@ def verify_day(archive, session, day, generic_hash, *, objects, limits, check_bu
     rows = session.execute(text("""
         SELECT s.manifest_id,s.digest,s.byte_count,s.series_id,s.session_id,s.connection_epoch,
             s.first_receive_ordinal,s.last_receive_ordinal,s.max_commit_seq,s.terminal,
-            s.first_observation_at,s.last_observation_at,
+            s.first_observation_at,s.last_observation_at,s.first_accepted_at,s.last_accepted_at,
             encode(sha256(array_send(s.members)), 'hex') AS member_hash,
             a.object_key,a.object_sha256,a.byte_count AS raw_size,a.content_fingerprint,
             c.digest AS certified,c.receipt->>'digest' AS receipt_digest,

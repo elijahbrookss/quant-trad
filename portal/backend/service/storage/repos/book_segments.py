@@ -102,6 +102,15 @@ def object_key(digest):
     return f"canonical/l2/{digest[:2]}/{digest}.parquet"
 
 
+def _bounds(records):
+    observations = [r.fact.observation_time for r in records]
+    acceptances = [r.fact.accepted_at for r in records]
+    return dict(first_observation_at=min(observations, default=None),
+                last_observation_at=max(observations, default=None),
+                first_accepted_at=min(acceptances, default=None),
+                last_accepted_at=max(acceptances, default=None))
+
+
 def _read(row, store=None):
     if row["retired"]:
         if store is None:
@@ -114,9 +123,7 @@ def _read(row, store=None):
     else:
         raise RuntimeError("book_hot_body_missing")
     segment = BookSegment.decode(data, row["digest"])
-    times = [r.fact.observation_time for r in segment.records]
-    if (row["first_observation_at"] != min(times, default=None)
-            or row["last_observation_at"] != max(times, default=None)
+    if (any(row[k] != v for k, v in _bounds(segment.records).items())
             or len(data) != row["byte_count"] or _members(segment) != row["members"]
             or segment.evidence["terminal"] != row["terminal"]
             or segment.evidence["contract"] != row["contract"]
@@ -158,8 +165,10 @@ def _manifest_row(session, manifest_id, *, buffered):
     return row
 
 
-def committed_segment(session, *, manifest_id, store=None, reader=False):
+def committed_segment(session, *, manifest_id, store=None, reader=False, store_factory=None):
     row = _manifest_row(session, manifest_id, buffered=reader and _can_release_body_lock(session))
+    if row and row["retired"] and store_factory is not None:
+        store = store_factory()
     return _read(row, store) if row else None
 
 
@@ -303,11 +312,10 @@ def admit_segment(session, *, claim, manifest_id, facts, evidence):
         claim.series_id, claim.source_id, raw["dimensions"], evidence, records, "",
     )
     data = segment.encode()
-    times = [fact.observation_time for fact in facts]
     session.execute(insert(BookSegmentRecord.__table__).values(
         manifest_id=manifest_id, storage_day=day, session_id=claim.session_id, series_id=claim.series_id,
         connection_epoch=epoch, first_receive_ordinal=first, last_receive_ordinal=raw["last_receive_ordinal"],
-        first_observation_at=min(times, default=None), last_observation_at=max(times, default=None),
+        **_bounds(records),
         max_commit_seq=segment.max_commit_seq, members=_members(segment), digest=sha256(data).hexdigest(),
         byte_count=len(data), terminal=evidence["terminal"]))
     session.execute(insert(BookSegmentBodyRecord.__table__).values(
