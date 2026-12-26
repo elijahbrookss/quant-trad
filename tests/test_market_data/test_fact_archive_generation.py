@@ -54,7 +54,7 @@ def test_generation_projections_exclude_legacy_rows_only_when_pointer_exists():
         material_alias_projection("aliases;DROP TABLE x")
 
 
-def _unfinished_generation(storage, tmp_path, monkeypatch):
+def _unfinished_generation(storage, tmp_path, monkeypatch, *, dependencies=None):
     day = storage.today - timedelta(days=2)
     _placement(monkeypatch, day)
     _ingest(storage)
@@ -66,6 +66,8 @@ def _unfinished_generation(storage, tmp_path, monkeypatch):
     archive.seal_partition(day)
     prepared = archive._prepare_next_page_plan(day)
     plan = prepared["_generation_plan"]
+    if dependencies is not None:
+        plan["dependencies"] = dependencies
     if not plan["aliases"]:
         with storage.database.session() as session:
             fact_version_id = session.execute(text(
@@ -471,3 +473,51 @@ def test_interrupted_catalog_batch_is_resumed_then_activated_without_legacy_copy
             ), {"id": preparation["id"], "fact": fact_version_id,
                  "series": storage.series_id, "hash": "f" * 64})
         assert "prepared archive insert refused" in str(refused.value.orig)
+
+
+@pytest.mark.db
+def test_activation_restarts_atomic_copy_across_dependency_kind_and_batch_boundaries(
+        storage, tmp_path, monkeypatch):
+    # Overlap the two kinds' target IDs. The second batch crosses the kind
+    # boundary and the third is partial. No earlier batch may leak on failure.
+    dependencies = [
+        {"target_kind": kind, "target_id": f"target-{i:04d}",
+         "object_key": f"{kind}/{i}", "object_sha256": f"{i:064x}"}
+        for kind in ("raw_manifest", "book_checkpoint") for i in reversed(range(131))
+    ]
+    archive, day, _, claim = _unfinished_generation(
+        storage, tmp_path, monkeypatch, dependencies=dependencies,
+    )
+    writer = archive._generation
+    writer.stage(day=day, claim=claim, alias_batch_rows=128, dependency_batch_rows=128)
+    prep = claim["preparation"]
+    writer.mark_ready(day=day, preparation=prep)
+    kwargs = dict(day=day, preparation_id=prep["id"], fence=prep["fence"])
+    calls = 0
+
+    def interrupt():
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise TimeoutError("interrupted activation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(writer, "_budget", interrupt)
+        with pytest.raises(TimeoutError, match="interrupted activation"):
+            writer.activate(**kwargs)
+    with storage.database.session() as session:
+        assert session.execute(text(
+            "SELECT state FROM market.fact_archive_preparations WHERE id=:id"
+        ), {"id": prep["id"]}).scalar_one() == "ready"
+        assert session.execute(text(
+            "SELECT count(*) FROM market.fact_archive_manifests WHERE id=:id"
+        ), {"id": prep["manifest_id"]}).scalar_one() == 0
+    result = writer.activate(**kwargs)
+    assert writer.activate(**kwargs) == result
+    with storage.database.session() as session:
+        copied = session.execute(text("""
+            SELECT target_kind,target_id,object_key,object_sha256
+            FROM market.fact_archive_dependencies WHERE manifest_id=:id
+            ORDER BY target_kind,target_id
+        """), {"id": prep["manifest_id"]}).mappings().all()
+    assert copied == sorted(dependencies, key=lambda d: (d["target_kind"], d["target_id"]))
