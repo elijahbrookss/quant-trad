@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from market_data.book_certification import CertifiedBookSpan, book_contract, unpack_book_contract
+from market_data.book_certification import BookDeliveryRange, CertifiedBookSpan, book_contract, unpack_book_contract
 from market_data.canonical_adapters import canonicalize_bbo_feature, canonicalize_depth_feature
 from market_data.market_state import derive_book_features
 from market_data.order_book import BookSide, L2EventType, Level2BookReconstructor
@@ -73,7 +73,7 @@ def spans():
         assert applied.accepted == (n != 4)
         chain = prefix_hash(chain, event.material_hash)
         result.append(CertifiedBookSpan(
-            series_id=10, session_id=SESSION, connection_epoch=0,
+            manifest_id=f"m{n}", series_id=10, session_id=SESSION, connection_epoch=0,
             first_receive_ordinal=n, last_receive_ordinal=n,
             first_received_at=event.received_at, last_received_at=event.received_at,
             known_at=_at(received + 2), states=(applied.state,) if applied.state else (),
@@ -85,12 +85,20 @@ def spans():
     return result
 
 
-def _decision(spans, **changes):
+def _range(spans, **changes):
     args = dict(
-        contract=_contract(), session_id=SESSION, previous_prefix_hash=None,
+        previous_prefix_hash=None, previous_manifest_id=None, through_manifest_id=spans[-1].manifest_id,
         through_prefix_hash=spans[-1].prefix_hash, as_of_commit_seq=6, computed_at=_at(3300),
+        interruption_hash=None, source_cutoff=changes.get("computed_at", _at(3300)),
     )
-    return retained_book_features(iter(spans), **(args | changes))
+    return BookDeliveryRange(**(args | changes))
+
+
+def _decision(spans, *, contract=None, session_id=SESSION, carry=None, **changes):
+    return retained_book_features(
+        iter(spans), contract=contract or _contract(), session_id=session_id,
+        decision=_range(spans, **changes), carry=carry,
+    )
 
 
 def _legacy(spans, cutoff):
@@ -120,7 +128,8 @@ def test_one_decision_ties_gaps_and_incomplete_bucket(spans):
         (canonicalize_bbo_feature, canonicalize_depth_feature), (quotes, depth), expected, strict=True,
     ):
         assert [adapter(row, source=SOURCE) for row in actual] == [adapter(row, source=SOURCE) for row in legacy]
-    assert _decision(chunks[3:4], previous_prefix_hash=chunks[2].prefix_hash) == ((), ())
+    assert _decision(chunks[3:4], previous_prefix_hash=chunks[2].prefix_hash,
+                     previous_manifest_id="m3") == ((), ())
 
 
 def test_physical_chunking_does_not_change_the_decision(spans):
@@ -140,7 +149,7 @@ def test_physical_chunking_does_not_change_the_decision(spans):
 
 def test_separate_correction_does_not_synthesize_intermediate_delivery(spans):
     initial = _decision(spans[:6])
-    later = _decision(spans[6:], previous_prefix_hash=spans[5].prefix_hash,
+    later = _decision(spans[6:], previous_prefix_hash=spans[5].prefix_hash, previous_manifest_id="m6",
                       as_of_commit_seq=7, computed_at=_at(5000))
     assert later == _legacy(spans[6:], _at(5000))
     (correction,), bands = later
@@ -191,6 +200,66 @@ def test_bad_state_and_late_reader_errors_fail_entire_decision(spans):
 
     with pytest.raises(RuntimeError, match="unaccounted raw"):
         retained_book_features(
-            failing_reader(), contract=_contract(), session_id=SESSION, previous_prefix_hash=None,
-            through_prefix_hash=one.prefix_hash, as_of_commit_seq=1, computed_at=_at(1000),
+            failing_reader(), contract=_contract(), session_id=SESSION,
+            decision=_range([one], as_of_commit_seq=1, computed_at=_at(1000)),
         )
+
+
+def test_timer_only_retry_and_late_correction_preserve_open_seconds(spans):
+    prior = _range(spans[:6])
+    with pytest.raises(ValueError, match="carry_invalid"):
+        _decision(spans[:6], carry=prior)
+    assert _decision(spans[:6], carry=prior, computed_at=_at(3999)) == ((), ())
+    with pytest.raises(ValueError, match="scope_mismatch"):
+        _decision(spans[:6], computed_at=_at(5000), source_cutoff=_at(3201))
+    at_end = _decision(spans[:6], carry=prior, computed_at=_at(4000), source_cutoff=prior.source_cutoff)
+    assert [q.source_position.receive_ordinal for q in at_end[0]] == [6]
+    assert at_end[0][0].known_at == _at(4000)
+    # The earlier position still owns an unfinished second even though a
+    # later input has an earlier effective time and corrects a closed second.
+    combined = _decision(spans, carry=prior, computed_at=_at(5000), as_of_commit_seq=7)
+    assert [q.source_position.receive_ordinal for q in combined[0]] == [7, 6]
+    assert _decision(spans, carry=prior, computed_at=_at(5000), as_of_commit_seq=7) == combined
+    timer = _range(spans[:6], computed_at=_at(4000))
+    amended = _decision(spans, carry=timer, computed_at=_at(5000), as_of_commit_seq=7)
+    assert [q.source_position.receive_ordinal for q in amended[0]] == [7]
+    for changed in (dict(previous_manifest_id="m1", previous_prefix_hash=spans[0].prefix_hash),
+                    dict(through_prefix_hash="a" * 64), dict(source_cutoff=_at(3201))):
+        with pytest.raises(ValueError, match="carry_invalid"):
+            _decision(spans, carry=replace(prior, **changed), computed_at=_at(5000), as_of_commit_seq=7)
+
+
+def test_missing_or_future_interruption_is_not_a_delivery(spans):
+    interrupted = replace(spans[0], interrupted_at=_at(450), interruption_hash="a" * 64)
+    with pytest.raises(ValueError, match="interruption_changed"):
+        _decision([interrupted])
+    with pytest.raises(ValueError, match="interruption_changed"):
+        _decision([spans[0]], interruption_hash=interrupted.interruption_hash)
+    with pytest.raises(ValueError, match="interruption_changed"):
+        _decision([interrupted], computed_at=_at(449), interruption_hash=interrupted.interruption_hash)
+    # A later boundary does not erase an accepted earlier live quote.
+    assert _decision([interrupted], interruption_hash=interrupted.interruption_hash) == _decision([spans[0]])
+
+
+def test_timer_carries_earlier_position_even_when_tail_has_older_effective_time(spans):
+    # Position 7 arrives before this decision but its effective second has
+    # already closed. Position 6 is still open. Anchor the overlap before 6.
+    seven = replace(spans[6], first_received_at=_at(3290), last_received_at=_at(3290),
+                    known_at=_at(3292), states=(replace(spans[6].states[0], known_at=_at(3291)),))
+    original = [*spans[:6], seven]
+    assert [q.source_position.receive_ordinal for q in _decision(original, as_of_commit_seq=7)[0]] == [2, 7]
+    overlap = original[5:]
+    pin = dict(previous_manifest_id="m5", previous_prefix_hash=spans[4].prefix_hash, as_of_commit_seq=7)
+    carry = _range(overlap, **pin)
+    timer = _decision(overlap, **pin, carry=carry, computed_at=_at(4000), source_cutoff=carry.source_cutoff)
+    assert [q.source_position.receive_ordinal for q in timer[0]] == [6]
+
+
+@pytest.mark.parametrize("changes", [
+    dict(previous_manifest_id="m2"), dict(previous_prefix_hash="a" * 64),
+    dict(through_manifest_id=""), dict(through_prefix_hash="bad"), dict(as_of_commit_seq=-1),
+    dict(computed_at=_at(3300).replace(tzinfo=None)), dict(source_cutoff=_at(3301)),
+])
+def test_incomplete_delivery_bounds_are_not_an_empty_decision(spans, changes):
+    with pytest.raises(ValueError, match="bounds_invalid"):
+        _range(spans[:1], **changes)

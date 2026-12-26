@@ -41,7 +41,7 @@ from market_data.archive import (
     publish_spool_archive,
     read_raw_archive_parquet,
 )
-from market_data.book_certification import CertifiedBookSpan, unpack_book_contract
+from market_data.book_certification import BookDeliveryRange, CertifiedBookSpan, unpack_book_contract
 from market_data.book_archive import (
     publish_book_checkpoint,
     read_book_checkpoint_parquet,
@@ -268,8 +268,7 @@ def _stable_hash(payload: Mapping[str, Any]) -> str:
 
 def retained_book_features(
     spans: Iterable[CertifiedBookSpan], *, contract: dict, session_id: str,
-    previous_prefix_hash: str | None, through_prefix_hash: str,
-    as_of_commit_seq: int, computed_at: datetime,
+    decision: BookDeliveryRange, carry: BookDeliveryRange | None = None,
 ) -> tuple[tuple[BboFeatureFact, ...], tuple[DepthFeatureFact, ...]]:
     """Project one bounded delivery decision from the certified reader.
 
@@ -286,14 +285,23 @@ def retained_book_features(
     if not session_id or session_id == review.session_id:
         raise ValueError("market_book_successor_session_required")
     binding = _stable_hash(contract)
-    cutoff = _utc_time(computed_at, field_name="computed_at")
+    cutoff = decision.computed_at
     valuation_hash = valuation.material_hash
+    if carry is not None and (
+        carry.previous_manifest_id != decision.previous_manifest_id
+        or carry.previous_prefix_hash != decision.previous_prefix_hash
+        or carry.as_of_commit_seq > decision.as_of_commit_seq
+        or carry.source_cutoff > decision.source_cutoff or carry.computed_at > cutoff
+        or (carry.through_manifest_id == decision.through_manifest_id and carry.computed_at == cutoff)
+    ):
+        raise ValueError("market_book_delivery_carry_invalid")
 
     def accepted_states() -> Iterator[BookStateView]:
-        chain = previous_prefix_hash
+        chain = decision.previous_prefix_hash
         previous = None
+        pending = carry
         for span in spans:
-            if chain == through_prefix_hash or (chain is None and span.first_receive_ordinal != 1):
+            if chain == decision.through_prefix_hash or (chain is None and span.first_receive_ordinal != 1):
                 raise ValueError("market_book_delivery_scope_mismatch")
             chain = prefix_hash(chain, span.source_hash)
             if (span.prefix_hash != chain or span.contract_hash != binding
@@ -301,9 +309,18 @@ def retained_book_features(
                     or span.valuation_hash != valuation_hash or span.session_id != session_id
                     or span.trade_series_id != contract["config"]["trade_series_id"]
                     or not 1 <= span.first_receive_ordinal <= span.last_receive_ordinal
-                    or not span.first_received_at <= span.last_received_at <= span.known_at <= cutoff
-                    or not 0 <= span.max_commit_seq <= as_of_commit_seq):
+                    or not span.first_received_at <= span.last_received_at <= span.known_at <= decision.source_cutoff
+                    or not 0 <= span.max_commit_seq <= decision.as_of_commit_seq):
                 raise ValueError("market_book_delivery_scope_mismatch")
+            if pending and (span.known_at > pending.source_cutoff or span.max_commit_seq > pending.as_of_commit_seq):
+                raise ValueError("market_book_delivery_carry_invalid")
+            if (span.interrupted_at is None) != (span.interruption_hash is None) or (
+                span.interrupted_at is not None and (
+                    not span.known_at <= span.interrupted_at <= decision.source_cutoff
+                    or chain != decision.through_prefix_hash
+                )
+            ):
+                raise ValueError("market_book_delivery_interruption_changed")
             if previous is not None and (
                 span.known_at < previous.known_at or span.max_commit_seq < previous.max_commit_seq
                 or span.connection_epoch < previous.connection_epoch
@@ -324,10 +341,23 @@ def retained_book_features(
                         or not state.validity_interval_id or state.known_at > span.known_at):
                     raise ValueError("market_book_delivery_state_mismatch")
                 last = position
+                # Replay the prior prefix in source order. Only its unfinished
+                # seconds can still win. Later inputs may correct any second.
+                if pending and state.effective_at < pending.computed_at.replace(microsecond=0):
+                    continue
                 yield state
+            if pending and span.manifest_id == pending.through_manifest_id:
+                visible = span.interrupted_at and span.interrupted_at <= pending.source_cutoff
+                if (chain != pending.through_prefix_hash
+                        or (span.interruption_hash if visible else None) != pending.interruption_hash):
+                    raise ValueError("market_book_delivery_carry_invalid")
+                pending = None
             previous = span
-        if previous is None or chain != through_prefix_hash:
+        if (previous is None or pending or chain != decision.through_prefix_hash
+                or previous.manifest_id != decision.through_manifest_id):
             raise ValueError("market_book_delivery_incomplete")
+        if previous.interruption_hash != decision.interruption_hash:
+            raise ValueError("market_book_delivery_interruption_changed")
 
     return derive_book_features(
         accepted_states(), contract=valuation, bbo_series_id=review.bbo_series_id,
@@ -2592,15 +2622,15 @@ class MarketStructureService:
 
     def certified_book_spans(
         self, *, definition_id: str, session_id: str, storage_root: Path = DEFAULT_STORAGE_ROOT,
-        window: dict | None = None,
+        window: dict | None = None, delivery: BookDeliveryRange | None = None,
     ) -> Iterator[CertifiedBookSpan]:
         """Stream a verified prefix of one managed book without generating research outputs."""
         from .book_projection import VERIFIER_VERSION, certified_projections, certified_window, prefix_hash
 
         store = FilesystemRawArchiveObjectStore(Path(storage_root).expanduser().resolve() / "objects")
         scope = dict(definition_id=definition_id, session_id=session_id, store=store)
-        projections = (certified_projections(self.repository, **scope) if window is None else
-                       certified_window(self.repository, **scope, window=window))
+        projections = (certified_projections(self.repository, **scope) if window is None and delivery is None else
+                       certified_window(self.repository, **scope, window=window, delivery=delivery))
         chain = None
         for segment, project, records, _, high_water, at in projections:
             chain = project.prefix_hash or prefix_hash(chain, segment.digest)
@@ -2608,7 +2638,7 @@ class MarketStructureService:
             contract = evidence["contract"]
             _, valuation = unpack_book_contract(contract)
             yield CertifiedBookSpan(
-                series_id=segment.series_id, session_id=session_id,
+                manifest_id=segment.manifest_id, series_id=segment.series_id, session_id=session_id,
                 connection_epoch=segment.connection_epoch,
                 first_receive_ordinal=segment.first_receive_ordinal,
                 last_receive_ordinal=segment.last_receive_ordinal,

@@ -884,12 +884,51 @@ def _window_manifests(rows, *, start, end, cutoff, commit, marker):
     return selected[:last_hit] if last_hit else ([latest] if latest else [])
 
 
-def certified_window(repository, *, definition_id, session_id, store, window):
-    """Use a proven checkpoint for a bounded window, without writing evidence."""
+def _delivery_manifests(rows, delivery, marker):
+    """Read all receipts in the recorded slice, including control-only edges."""
+    selected = []
+    chain = delivery.previous_prefix_hash
+    previous = None
+    if delivery.previous_manifest_id is not None:
+        manifest, previous, receipt = next(rows, (None, None, None))
+        if (manifest != delivery.previous_manifest_id or not receipt
+                or receipt["prefix_hash"] != chain or receipt["digest"] != previous):
+            raise RuntimeError("market_book_delivery_anchor_changed")
+    for manifest, digest, receipt in rows:
+        chain = prefix_hash(chain, digest)
+        if (not receipt or receipt["digest"] != digest or receipt["prefix_hash"] != chain
+                or receipt["predecessor_digest"] != previous
+                or receipt["max_commit_seq"] > delivery.as_of_commit_seq
+                or datetime.fromisoformat(receipt["known_at"]) > delivery.source_cutoff):
+            raise RuntimeError("market_book_delivery_receipt_changed")
+        previous = digest
+        selected.append((manifest, receipt))
+        if len(selected) > 256:
+            raise ValueError("book_calculation_limit: reduce selected range")
+    if (not selected or selected[-1][0] != delivery.through_manifest_id
+            or chain != delivery.through_prefix_hash):
+        raise RuntimeError("market_book_delivery_end_changed")
+    if ((marker["evidence_hash"] if marker else None) != delivery.interruption_hash
+            or marker and marker["evidence"]["digest"] != previous):
+        raise RuntimeError("market_book_delivery_interruption_changed")
+    return selected
+
+
+def certified_window(repository, *, definition_id, session_id, store, window, delivery=None):
+    """Use the same verifier for a research window or an exact decision slice."""
     marker = repository.book_interruption(session_id=session_id)
     scope_args = dict(version=VERIFIER_VERSION, store=store)
     with repository.book_replay_scope(**scope_args) as scope:
-        selected = _window_manifests(scope.ordered_receipts(session_id=session_id), marker=marker, **window)
+        if delivery is None:
+            selected = _window_manifests(scope.ordered_receipts(session_id=session_id), marker=marker, **window)
+        else:
+            if window is not None:
+                raise ValueError("market_book_delivery_window_conflict")
+            if marker and marker["known_at"] > delivery.source_cutoff:
+                marker = None
+            selected = _delivery_manifests(
+                scope.ordered_receipts(session_id=session_id, delivery=delivery), delivery, marker,
+            )
     if selected is None:
         yield from certified_projections(
             repository, definition_id=definition_id, session_id=session_id, store=store,

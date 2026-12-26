@@ -1552,12 +1552,24 @@ trade and one-second flow inputs needed for response. Earlier source-only
 reviews keep their original serialized form. A retained decision cannot queue
 a handoff, start a collector or bind a session while delivery is unsupported.
 
-For one bounded delivery decision, `retained_book_features` consumes the exact
-certified source span sequence between two prefix boundaries at the recorded
-clock and commit cutoff. The existing selector runs once for that decision.
-A storage chunk cannot create a revision. A later decision can produce a
-correction. Candidates preserve the existing input watermark and do not prove
-delivery or establish when a consumer observed them.
+For a bounded delivery decision, `certified_book_spans(delivery=...)` uses
+the session order and exact manifest and prefix boundaries in
+`BookDeliveryRange`. Read after the saved predecessor through the inclusive
+end, including zero-event controls, with the recorded source cutoff, commit
+ceiling and visible interruption hash. A missing certificate stops the
+decision. Never substitute a time-window search or an unbounded session
+replay. Newer arrivals cannot extend the recorded decision.
+
+Pass that same range and the entire reader to `retained_book_features`.
+The existing selector runs once at the recorded computation time. A chunk
+cannot create a revision. A later decision can produce a correction.
+Carry forward the slice beginning immediately before the earliest source
+position with an unfinished second, even if later events have earlier
+effective times. A timer can revisit that slice at a later decision time
+without new arrivals. Only unfinished seconds of that earlier slice remain
+eligible. New input can still correct a closed second. Candidates preserve
+the existing input watermark and do not prove delivery or establish when a
+consumer observed them.
 
 Before enabling delivery, the producer must retain the actual decision
 boundaries and delivered BBO and depth revisions, and compute response from

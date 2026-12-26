@@ -731,15 +731,28 @@ class BookCertificationScope:
         finally:
             rows.close()
 
-    def ordered_receipts(self, *, session_id):
-        """Read only compact evidence. Close this cursor before opening any archive."""
-        rows = self.session.execute(text("""
+    def ordered_receipts(self, *, session_id, delivery=None):
+        """Close the cursor before opening archives. Include a pinned predecessor as an anchor."""
+        params = {"sid": session_id, "v": self.version}
+        bounds = ""
+        if delivery is not None:
+            for comparison, key, manifest_id in (
+                (">=", "anchor", delivery.previous_manifest_id), ("<=", "end_id", delivery.through_manifest_id),
+            ):
+                if manifest_id is not None:
+                    params[key] = manifest_id
+                    bounds += f"""
+                        AND (s.connection_epoch,s.first_receive_ordinal) {comparison} (
+                            SELECT connection_epoch,first_receive_ordinal FROM market.book_segments
+                            WHERE session_id=:sid AND manifest_id=:{key})
+                    """
+        rows = self.session.execute(text(f"""
             SELECT s.manifest_id,s.digest,c.receipt
             FROM market.book_segments s
             LEFT JOIN market.book_segment_certificates c ON s.manifest_id=c.manifest_id
                 AND s.digest=c.digest AND c.verifier_version=:v
-            WHERE s.session_id=:sid ORDER BY s.connection_epoch,s.first_receive_ordinal
-        """).execution_options(yield_per=128), {"sid": session_id, "v": self.version})
+            WHERE s.session_id=:sid {bounds} ORDER BY s.connection_epoch,s.first_receive_ordinal
+        """).execution_options(yield_per=128), params)
         try:
             yield from rows
         finally:

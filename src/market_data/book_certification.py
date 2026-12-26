@@ -1,4 +1,5 @@
 """Immutable replay outputs and the exact historical book delivery contract."""
+import re
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -34,6 +35,32 @@ class CertifiedBookSpan:
     interruption: BookValidityIntervalVersion | None = None
     interrupted_at: datetime | None = None
     interruption_hash: str | None = None
+    manifest_id: str | None = None
+
+
+@dataclass(frozen=True)
+class BookDeliveryRange:
+    """Recorded decision input (exclusive predecessor, inclusive end), independent of delivery time."""
+    previous_manifest_id: str | None
+    previous_prefix_hash: str | None
+    through_manifest_id: str
+    through_prefix_hash: str
+    as_of_commit_seq: int
+    source_cutoff: datetime
+    computed_at: datetime
+    interruption_hash: str | None
+
+    def __post_init__(self):
+        hashes = (self.previous_prefix_hash, self.through_prefix_hash, self.interruption_hash)
+        clocks = (self.source_cutoff, self.computed_at)
+        if (not self.through_manifest_id or self.through_manifest_id == self.previous_manifest_id
+                or (self.previous_manifest_id is None) != (self.previous_prefix_hash is None)
+                or self.previous_manifest_id == "" or not self.through_prefix_hash
+                or type(self.as_of_commit_seq) is not int or self.as_of_commit_seq < 0
+                or any(not isinstance(t, datetime) or t.tzinfo is None for t in clocks)
+                or self.source_cutoff > self.computed_at
+                or any(not re.fullmatch("[0-9a-f]{64}", h) for h in hashes if h is not None)):
+            raise ValueError("market_book_delivery_bounds_invalid")
 
 
 def book_contract(claim) -> dict:
