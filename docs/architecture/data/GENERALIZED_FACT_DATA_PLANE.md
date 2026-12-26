@@ -642,8 +642,9 @@ cursors retain their prior resume behavior.
 
 A cold day whose first counted refusal occurs at final handoff can retry
 on the next ordinary automatic visit. This applies only to the exclusive
-lifecycle fence or a PostgreSQL `55P03` on an explicit `LOCK TABLE … NOWAIT`
-during reclaim. The worker rolls back, moves on, and schedules the day
+lifecycle fence or a PostgreSQL `55P03` on the handoff's explicit `SHARE` or
+`ACCESS EXCLUSIVE` table locks with `NOWAIT` in the market schema. Placement
+guards keep the full cooldown. The worker rolls back and schedules the day
 behind retries already due. The next visit repeats fresh admission and
 verification. A second refusal, even on a different lock, waits the full
 `max_run_seconds`. Manual cursors, pressure, statement timeouts, earlier
