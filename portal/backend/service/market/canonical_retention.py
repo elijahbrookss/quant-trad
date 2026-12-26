@@ -26,7 +26,8 @@ from ..storage.repos.fact_reclamation import (
     FactReclamationLimits, PostgresCanonicalFactReclamationRepository, ReclamationHandoffBusy,
 )
 from ..storage.repos.fact_retention import (
-    COLD_RETIREMENT_ORDER_BLOCKER, archive_admission_blockers, canonical_fact_retention_repository,
+    COLD_RETIREMENT_ORDER_BLOCKER, VERIFICATION_BYTE_BLOCKER, VERIFICATION_OBJECT_BLOCKER,
+    VERIFICATION_PAGE_BLOCKER, archive_admission_blockers, canonical_fact_retention_repository,
     require_hot_window_elapsed,
 )
 from ..storage.repos.market_lifecycle import MarketStorageLifecycleBusyError
@@ -509,7 +510,7 @@ class CanonicalFactRetentionExecutor:
 
     @staticmethod
     def _selected_plan_item(*, plan, storage_day, expected_action, verification_pages=None,
-                            manifest_set_hash=None):
+                            manifest_set_hash=None, report_limit_failure=False):
         matches = [
             item for item in plan["actions"]
             if date.fromisoformat(item["storage_day"]) == storage_day
@@ -521,7 +522,15 @@ class CanonicalFactRetentionExecutor:
                 f"matching_actions={len(matches)}"
             )
         item = matches[0]
-        if item["action"] != expected_action or not item["eligible"]:
+        # Selected executions report known whole-day limit failures in their
+        # outcome. Dry runs, changed pins and other blockers still refuse here.
+        blockers = set(item.get("blockers", []))
+        limit_only = (
+            report_limit_failure and expected_action in {"verify_partition", "reclaim_partition"}
+            and blockers and blockers <= {VERIFICATION_PAGE_BLOCKER, VERIFICATION_OBJECT_BLOCKER,
+                                          VERIFICATION_BYTE_BLOCKER}
+        )
+        if item["action"] != expected_action or (not item["eligible"] and not limit_only):
             raise RuntimeError(
                 "canonical_retention_selected_action_changed: "
                 f"storage_day={storage_day} expected_action={expected_action} "
@@ -586,6 +595,7 @@ class CanonicalFactRetentionExecutor:
         item = self._selected_plan_item(
             plan=plan, storage_day=storage_day, expected_action=expected_action,
             verification_pages=verification_pages, manifest_set_hash=manifest_set_hash,
+            report_limit_failure=True,
         ) if pending else None
         outcomes, status, failure_count = [], "completed", 0
         for page in pending:
@@ -657,6 +667,14 @@ class CanonicalFactRetentionExecutor:
         scope = {"action": expected_action, "storage_day": storage_day.isoformat()}
         try:
             check_budget()
+            if not item["eligible"]:
+                # Preserve the selected verifier's page-scope diagnostic without
+                # starting publication, checkpoint work or retirement.
+                blockers = item["blockers"]
+                error = ", ".join(blockers)
+                if expected_action == "verify_partition" and VERIFICATION_PAGE_BLOCKER in blockers:
+                    error = f"canonical_archive_verify_page_scope_invalid: {error}"
+                return {**scope, "status": "failed", "error": error}
             with_pins = {}
             if verification_page is not None:
                 with_pins["selected_verification_page"] = verification_page

@@ -85,6 +85,9 @@ RETENTION_PARTITION_TREE_QUERY = text("""
     LIMIT :limit
 """)
 COLD_RETIREMENT_ORDER_BLOCKER = "cold_fact_retirement_requires_oldest_day"
+VERIFICATION_PAGE_BLOCKER = "canonical_archive_partition_page_budget_exceeded"
+VERIFICATION_OBJECT_BLOCKER = "archive_verification_object_budget_exceeded"
+VERIFICATION_BYTE_BLOCKER = "archive_verification_byte_budget_exceeded"
 _COLD_RETIREMENT_ORDER_QUERY = text("""
     SELECT (SELECT storage_day FROM market.fact_header_partitions ORDER BY storage_day LIMIT 1)
                AS oldest_header_day,
@@ -293,11 +296,11 @@ class PostgresCanonicalFactRetentionRepository:
             page_bytes = int(row.get("canonical_page_bytes", 0))
             if action in {"verify_partition", "reclaim_partition"}:
                 if row["page_count"] > policy.max_verification_pages:
-                    blockers.append("canonical_archive_partition_page_budget_exceeded")
+                    blockers.append(VERIFICATION_PAGE_BLOCKER)
                 if row["page_count"] + row.get("spans", 0) > policy.max_verification_objects:
-                    blockers.append("archive_verification_object_budget_exceeded")
+                    blockers.append(VERIFICATION_OBJECT_BLOCKER)
                 if page_bytes + row.get("span_bytes", 0) > policy.max_verification_bytes:
-                    blockers.append("archive_verification_byte_budget_exceeded")
+                    blockers.append(VERIFICATION_BYTE_BLOCKER)
             if action == "reclaim_partition" and (
                     legacy_header_present or (oldest_header_day is not None and day > oldest_header_day)):
                 blockers.append(COLD_RETIREMENT_ORDER_BLOCKER)

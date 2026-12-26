@@ -211,6 +211,33 @@ def test_selected_verification_uses_one_exact_page_scope_without_updating_policy
     ), 2)
 
 
+@pytest.mark.parametrize("action", ["verify_partition", "reclaim_partition"])
+def test_selected_budget_refusal_stops_before_book_publication_or_retirement(tmp_path, monkeypatch, action):
+    reclaim = action == "reclaim_partition"
+    blockers = ["archive_verification_object_budget_exceeded", "archive_verification_byte_budget_exceeded"]
+    item = dict(_item(action, eligible=False), page_count=int(reclaim), manifest_set_hash="a" * 64,
+                book_segments=2, book_verified=2 if reclaim else 0, blockers=blockers)
+    executor, _ = _executor([_plan([item])])
+    monkeypatch.setattr(executor, "_execute_step", lambda **_: pytest.fail("blocked before any archive work"))
+    request = dict(policy=CanonicalFactRetentionPolicy(execution_enabled=True, max_verification_objects=1,
+                                                       max_verification_bytes=1),
+                   storage_root=tmp_path, storage_day=DAY, expected_action=action)
+    if reclaim:
+        request.update(verification_pages=1, manifest_set_hash="a" * 64)
+        with pytest.raises(RuntimeError, match="selected_manifest_set_changed"):
+            executor.run_selected(**(request | {"manifest_set_hash": "b" * 64}), execute=True)
+    with pytest.raises(RuntimeError, match="selected_action_changed"):
+        executor.run_selected(**request)
+    result = executor.run_selected(**request, execute=True)
+    assert result["status"] == "failed" and result["failure_count"] == 1
+    assert result["prerequisite_commit_count"] == 0 and not item["eligible"]
+    outcome, = result["outcomes"]
+    assert all(reason in outcome["error"] for reason in blockers)
+    blockers.append("cold_fact_retirement_requires_oldest_day" if reclaim else "archive_free_reserve_reached")
+    with pytest.raises(RuntimeError, match="selected_action_changed"):
+        executor.run_selected(**request, execute=True)
+
+
 def test_selected_action_never_uses_retry_schedule_or_runs_a_second_step(tmp_path, monkeypatch):
     executor, calls = _executor([_plan([_item("stage_page")]), _plan([_item("reclaim_partition")])])
     executor._retry_states[DAY] = module._RetryState(DAY, 0, 0, 0, 7, "old failure")
