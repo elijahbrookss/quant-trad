@@ -745,7 +745,7 @@ class CanonicalFactRetentionExecutor:
             self._prefer_cold_prune = False
             began = monotonic()
             total, commits = 0, 0
-            last = None
+            summary = None
             while commits < 32 and total < 10_000:
                 rows = min(self._prune_rows, 10_000 - total)
                 batch_start = monotonic()
@@ -780,9 +780,15 @@ class CanonicalFactRetentionExecutor:
                     break
                 if cleanup is None:
                     break
-                last = cleanup
                 total += cleanup["rows_removed"]
                 commits += 1
+                # A later batch can hit the deadline or a stop request.
+                # Report each commit immediately within the same cleanup step.
+                if summary is None:
+                    summary = {**cleanup, "action": "prune_cold_identities"}
+                    outcomes.append(summary)
+                summary.update(rows_removed=total, committed_batches=commits,
+                               day_complete=cleanup["day_complete"])
                 now = monotonic()
                 logger.info(
                     "canonical_cold_identity_cleanup_committed | storage_day=%s removed=%s complete=%s seconds=%.6f",
@@ -794,11 +800,7 @@ class CanonicalFactRetentionExecutor:
                 # the one-second statement cap. Never grow on a lock refusal.
                 if now - batch_start < 0.1 and rows == cleanup["rows_removed"] == self._prune_rows:
                     self._prune_rows = min(1024, rows * 2)
-            if last is None:
-                return False
-            outcomes.append({**last, "action": "prune_cold_identities", "rows_removed": total,
-                             "committed_batches": commits})
-            return True
+            return summary is not None
 
         remaining_steps = policy.max_steps_per_run
         rewound_for_retirement = False

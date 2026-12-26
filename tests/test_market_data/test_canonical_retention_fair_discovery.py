@@ -263,3 +263,33 @@ def test_cleanup_releases_fence_between_commits_and_yields(tmp_path, monkeypatch
     assert run["outcomes"][0]["committed_batches"] == commits
     assert run["outcomes"][0]["rows_removed"] == total
     assert run["outcomes"][1]["status"] == "page_verified"
+
+
+@pytest.mark.parametrize("stop,reason", [
+    (module.CanonicalRetentionBudgetExceeded, "time_budget"),
+    (module.CanonicalRetentionStopRequested, "stop_requested"),
+])
+def test_cleanup_reports_commits_before_interruption(tmp_path, monkeypatch, stop, reason):
+    plan = _plan([_item("verify_page")]) | {"cold_layout": True}
+    executor = module.CanonicalFactRetentionExecutor(
+        repository=SimpleNamespace(plan=lambda **_: plan, database=object())
+    )
+    attempts = []
+
+    def prune(database, *, deadline, max_rows):
+        attempts.append(max_rows)
+        if len(attempts) == 3:
+            raise stop()
+        return {"storage_day": "2026-09-20", "status": "cold_identity_pruned",
+                "rows_removed": max_rows, "day_complete": False}
+
+    monkeypatch.setattr(module, "monotonic", lambda: 1.)
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", prune)
+    run = executor.run(policy=CanonicalFactRetentionPolicy(execution_enabled=True),
+                       storage_root=tmp_path, execute=True)
+    assert attempts == [1, 2, 4]
+    assert run["stop_reason"] == reason
+    assert len(run["outcomes"]) == 1
+    assert run["outcomes"][0]["committed_batches"] == 2
+    assert run["outcomes"][0]["rows_removed"] == 3
+    assert not run["outcomes"][0]["day_complete"]
