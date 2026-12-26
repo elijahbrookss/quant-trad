@@ -110,6 +110,8 @@ def test_actual_reclamation_keeps_pinned_history_and_returns_space(storage, tmp_
 
 
 def test_cold_daily_retirement_publishes_and_prunes_exactly(storage, tmp_path, monkeypatch):
+    from market_data.archive_verification import ArchiveVerificationBatch, ArchiveVerificationLimits
+    from portal.backend.service.storage.repos.fact_dependencies import read_checkpoint_dependency_rows
     from portal.backend.db.cold_history_models import (
         Base, COLD_HISTORY_LAYOUT_VERSION, COLD_TABLE_NAMES,
     )
@@ -146,6 +148,10 @@ def test_cold_daily_retirement_publishes_and_prunes_exactly(storage, tmp_path, m
     assert reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True)["status"] == "cold_page_admitted"
     with storage.database.session() as session:
         assert not cold_storage.cold_history(session).read_by_ids(session, identities, require_all=False)
+        with pytest.raises(RuntimeError, match="cold_fact_exact_identity_missing"):
+            cold_storage.cold_history(session).placement_claims(
+                session, identities, expected_staged_days=dict.fromkeys(identities, day),
+            )
     original_drop = fact_reclamation.drop_verified_header
 
     def interrupt_after_drop(executor, **scope):
@@ -178,8 +184,34 @@ def test_cold_daily_retirement_publishes_and_prunes_exactly(storage, tmp_path, m
     assert result["status"] == "partition_reclaimed" and result["reclaimed_header_bytes"] > 0
     assert _physical(storage, day)["header_rows"] == 0
     assert _physical(storage, day)["hot_rows"] == 0
+
+    def checkpoint_sources(session, store):
+        return read_checkpoint_dependency_rows(
+            session, identities, reader=cold_storage, max_logical_bytes=64 * 1024**2, max_objects=10,
+            byte_verifier=ArchiveVerificationBatch(store, limits=ArchiveVerificationLimits()),
+        )
+
+    # The worker must still read retired dependencies between the header
+    # drop and independent cleanup. No SQL header exists for these IDs.
     with storage.database.session() as session:
-        assert cold_storage.cold_history(session).read_by_ids(session, identities).keys() == set(identities)
+        assert set(session.scalars(text(
+            "SELECT id FROM market.fact_identities WHERE storage_day=:day"
+        ), {"day": day})) == set(identities)
+        expected = cold_storage.read_rows_by_ids(session, identities)
+        assert set(expected) == set(identities)
+        assert checkpoint_sources(session, archive.object_store) == expected
+        # Even a previously read source must pass a fresh byte check.
+        unavailable = FilesystemRawArchiveObjectStore(tmp_path / "unavailable")
+        with pytest.raises(FileNotFoundError):
+            checkpoint_sources(session, unavailable)
+        key = session.scalar(text(
+            "SELECT object_key FROM market.cold_fact_pages WHERE staged_storage_day=:day"
+        ), {"day": day})
+        damaged = unavailable.local_path(key)
+        damaged.parent.mkdir(parents=True, exist_ok=True)
+        damaged.write_bytes(bytes(archive.object_store.local_path(key).stat().st_size))
+        with pytest.raises(RuntimeError, match="archive_verification_checksum_mismatch"):
+            checkpoint_sources(session, unavailable)
     repeated = reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True)
     assert repeated["status"] == "already_reclaimed"
     assert repeated["protected_dataset_ranges"] == result["protected_dataset_ranges"] == 1
@@ -190,6 +222,8 @@ def test_cold_daily_retirement_publishes_and_prunes_exactly(storage, tmp_path, m
                              payload={**same.payload, "rate": "0.3", "raw_rate": "0.3"}))
     cleanup = prune_oldest_retired_identities(storage.database, deadline=lambda: None)
     assert cleanup["day_complete"] and cleanup["rows_removed"] == len(identities)
+    with storage.database.session() as session:
+        assert checkpoint_sources(session, archive.object_store) == expected
     assert prune_oldest_retired_identities(storage.database, deadline=lambda: None) is None
     assert any(record.revision == 3 for record in _read(storage))
     assert storage.repo.read_dataset_fact_revisions(dataset_id=frozen.dataset_id, series_id=storage.series_id) == before

@@ -396,12 +396,21 @@ class PostgresColdHistory:
                 raise RuntimeError("cold_fact_exact_identity_missing")
             yield from found
 
-    def placement_claims(self, session, ids: Sequence[str], *, require_all=True):
+    def placement_claims(self, session, ids: Sequence[str], *, require_all=True, expected_staged_days=None):
         """Resolve manifest, ordinal and certified row hash without loading payloads."""
-        return {
-            row["requested_id"]: (ColdFactLocation(_manifest(row), row["ordinal"]), bytes(row["row_hash"]).hex())
-            for row in self._location_rows(session, ids, require_all=require_all)
-        }
+        claims = {}
+        for row in self._location_rows(session, ids, require_all=require_all):
+            identity = row["requested_id"]
+            if identity in claims:
+                raise RuntimeError("cold_fact_exact_identity_ambiguous")
+            # Visibility already requires retirement for staged pages. A
+            # residual registry entry must match that exact retired day,
+            # never a direct-cold page or a different retirement.
+            if (expected_staged_days is not None and identity in expected_staged_days
+                    and row["staged_storage_day"] != expected_staged_days[identity]):
+                raise RuntimeError("cold_fact_locator_storage_day_mismatch")
+            claims[identity] = (ColdFactLocation(_manifest(row), row["ordinal"]), bytes(row["row_hash"]).hex())
+        return claims
 
     def locations_by_ids(self, session, ids: Sequence[str], *, require_all=True):
         return {identity: location for identity, (location, _) in self.placement_claims(
