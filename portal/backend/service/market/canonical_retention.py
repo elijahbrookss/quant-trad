@@ -694,6 +694,8 @@ class CanonicalFactRetentionExecutor:
         budget_followthrough = {}
         staged_day = None
         fresh_day = None
+        publication_day = None
+        publication_at = None
         if not explicit_cursor and self._retry_states:
             due = [state for state in self._retry_states.values()
                    if state.next_eligible_at <= started]
@@ -937,6 +939,15 @@ class CanonicalFactRetentionExecutor:
                         status=result.get("status"))
                 if result["status"] == "cold_page_admitted":
                     staged_day = day
+                if cold_cleanup and result["status"] == "page_acknowledged":
+                    # One extra turn can reuse the same raw/checkpoint working
+                    # set. Queue it at the first commit so already due retries
+                    # stay ahead. The extra turn cannot renew itself.
+                    retry = self._retry_states.get(day)
+                    if item["archived_rows"] + result["row_count"] >= item["expected_rows"]:
+                        publication_day = None
+                    elif day != publication_day and (retry is None or retry.reason != "page_acknowledged"):
+                        publication_day, publication_at = day, monotonic()
                 if result["status"] in {"partition_reclaimed", "already_reclaimed"}:
                     cursor = day
                     self._clear_retry(day)
@@ -1066,11 +1077,21 @@ class CanonicalFactRetentionExecutor:
                 # Durable state still owns the actual resume point. This hint
                 # lets fresh discovery advance while unfinished work cools.
                 cursor = max(cursor, max(queued)) if cursor is not None else max(queued)
+            # A refusal can become due before the next worker tick. Do
+            # not put a publication turn ahead of it, even for another day.
+            if publication_day and any(
+                    hint.reason not in {"partition_followthrough", "time_budget", "page_acknowledged"}
+                    for hint in self._retry_states.values()):
+                publication_day = None
             # Committed progress can resume at the next natural worker tick.
-            state = self._retry_states.get(fresh_day or staged_day)
+            state = self._retry_states.get(fresh_day or staged_day or publication_day)
             if state is not None and state.reason in {"partition_followthrough", "time_budget"}:
-                state.reason = "whole_day_ready" if fresh_day else "cold_page_admitted"
-                state.next_eligible_at = monotonic()
+                if fresh_day or staged_day:
+                    state.reason = "whole_day_ready" if fresh_day else "cold_page_admitted"
+                    state.next_eligible_at = monotonic()
+                else:
+                    state.reason = "page_acknowledged"
+                    state.next_eligible_at = publication_at
                 logger.info("canonical_retention_staging_continue | storage_day=%s reason=%s",
                             state.storage_day, state.reason)
         self._cursor = cursor

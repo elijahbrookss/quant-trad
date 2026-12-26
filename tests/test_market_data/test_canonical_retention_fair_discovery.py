@@ -352,3 +352,139 @@ def test_reserved_whole_day_visit_honors_a_new_blocker_and_releases_cleanup(tmp_
     assert result["outcomes"] == [] and cleanup == [600]
     assert result["retry_schedule"][0]["reason"] == "fresh_plan_not_eligible"
     assert result["retry_schedule"][0]["next_eligible_in_seconds"] == 600
+
+
+@pytest.mark.parametrize("stop", ["time_budget", "step_budget"])
+@pytest.mark.parametrize("queue", ["fresh", "alternating", "overdue"])
+def test_cold_publication_earns_one_followthrough_then_yields(tmp_path, monkeypatch, stop, queue):
+    days = (date(2026, 11, 9), date(2026, 11, 10))
+    clock, served, cleanup = [0.0], [], []
+    rows = dict.fromkeys(days, 0)
+
+    def plan(*, after_storage_day, **kwargs):
+        return _plan([
+            {**_item("stage_page", day=day), "archived_rows": rows[day], "expected_rows": 4_000_000}
+            for day in days if after_storage_day is None or day > after_storage_day
+        ]) | {"cold_layout": True}
+
+    def stage(*, item, remaining_seconds, check_budget, **kwargs):
+        day = date.fromisoformat(item["storage_day"])
+        clock[0] += min(90, remaining_seconds())
+        check_budget()
+        served.append(day)
+        rows[day] += 2_000
+        return {"status": "page_acknowledged", "row_count": 2_000}
+
+    executor = module.CanonicalFactRetentionExecutor(repository=SimpleNamespace(plan=plan, database=None))
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(executor, "_execute_step", stage)
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", lambda *a, **k: cleanup.append(clock[0]))
+    policy = CanonicalFactRetentionPolicy(
+        execution_enabled=True, max_run_seconds=600, max_steps_per_run=16 if stop == "time_budget" else 6,
+    )
+    if queue != "fresh":
+        # A previous 600s run and 60s pause leave its day cooling for
+        # 540s. Also cover a late tick when both hints are overdue.
+        executor._retry_states = {
+            days[0]: module._RetryState(days[0], -720, -720, -120, 0, "time_budget"),
+            days[1]: module._RetryState(days[1], -660, -660, -60 if queue == "overdue" else 540,
+                                        0, "partition_followthrough"),
+        }
+    visits = []
+    for _ in range(12):
+        before, prunes = len(served), len(cleanup)
+        result = executor.run(policy=policy, storage_root=tmp_path, execute=True)
+        assert result["stop_reason"] == stop and not result["failure_count"]
+        assert len(cleanup) > prunes
+        assert len(served) == before + 6 and len(set(served[before:])) == 1
+        visits.append(served[-1])
+        state = executor._retry_states[served[-1]]
+        assert state.attempt_count == 0
+        if visits.count(served[-1]) % 2 == 0:
+            assert state.next_eligible_at == clock[0] + 600
+        else:
+            assert state.reason == "page_acknowledged" and state.next_eligible_at <= clock[0]
+        clock[0] += 60
+    pairs = [days[0], days[0], days[1], days[1]]
+    assert visits == (list(days) * 2 if queue == "overdue" else pairs) + pairs * 2
+
+
+@pytest.mark.parametrize("failure", ["busy", "failure", "blocked", "last_page", "manual"])
+def test_publication_hint_never_overrides_another_outcome(tmp_path, monkeypatch, failure):
+    day = date(2026, 11, 9)
+    clock = [0.0]
+    events = []
+    item = {**_item(day=day), "archived_rows": 0, "expected_rows": 2_000 if failure == "last_page" else 6_000}
+
+    def plan(**kwargs):
+        return _plan([item.copy()]) | {"cold_layout": True}
+
+    def stage(**kwargs):
+        events.append(True)
+        if len(events) == 1:
+            item["archived_rows"] += 2_000
+            return {"status": "page_acknowledged", "row_count": 2_000}
+        if failure == "busy":
+            raise module.MarketStorageLifecycleBusyError("busy")
+        if failure == "failure":
+            raise RuntimeError("invalid binding")
+        pytest.fail("unexpected publication")
+
+    executor = module.CanonicalFactRetentionExecutor(repository=SimpleNamespace(plan=plan, database=None))
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(executor, "_execute_step", stage)
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", lambda *a, **k: None)
+    policy = CanonicalFactRetentionPolicy(
+        execution_enabled=True, max_run_seconds=600, max_steps_per_run=2 if failure in {"busy", "failure"} else 1,
+    )
+    result = executor.run(policy=policy, storage_root=tmp_path, execute=True,
+                          after_storage_day=day - timedelta(days=1) if failure == "manual" else None)
+    if failure == "manual":
+        assert result["retry_schedule"] == []
+        return
+    if failure == "blocked":
+        assert result["retry_schedule"][0]["reason"] == "page_acknowledged"
+        item.update(eligible=False, blockers=["archive_mount_unavailable"])
+        clock[0] += 60
+        result = executor.run(policy=policy, storage_root=tmp_path, execute=True)
+        assert not result["outcomes"]
+    retry = result["retry_schedule"][0]
+    assert retry["reason"] == {"busy": "lifecycle_busy", "failure": "RuntimeError:none",
+                                "blocked": "fresh_plan_not_eligible", "last_page": "partition_followthrough"}[failure]
+    assert retry["attempt_count"] == int(failure in {"busy", "failure"})
+    assert retry["next_eligible_in_seconds"] == 600
+
+
+@pytest.mark.parametrize("other_reason", ["lifecycle_busy", "RuntimeError:57014", "whole_day_ready", "cold_page_admitted"])
+def test_due_retries_stay_ahead_of_publication_locality(tmp_path, monkeypatch, other_reason):
+    clock, served, cleanup = [0.0], [], []
+    publishing = date(2026, 11, 10)
+    earlier = publishing - timedelta(days=1)
+
+    def plan(*, after_storage_day, **kwargs):
+        return _plan([
+            {**_item(action, day=day), "archived_rows": 1, "expected_rows": 1000}
+            for day, action in ((earlier, "reclaim_partition"), (publishing, "stage_page"))
+            if after_storage_day is None or day > after_storage_day
+        ]) | {"cold_layout": True}
+
+    def step(*, item, **kwargs):
+        served.append(item["storage_day"])
+        clock[0] += 100
+        return ({"status": "page_acknowledged", "row_count": 1} if item["action"] == "stage_page"
+                else {"status": "partition_reclaimed"})
+
+    executor = module.CanonicalFactRetentionExecutor(repository=SimpleNamespace(plan=plan, database=None))
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(executor, "_execute_step", step)
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", lambda *a, **k: cleanup.append(clock[0]))
+    executor._retry_states[earlier] = module._RetryState(earlier, -800, -75, 525, 2, other_reason)
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_run_seconds=600, max_steps_per_run=6)
+    first = executor.run(policy=policy, storage_root=tmp_path, execute=True)
+    retry = first["retry_schedule"][0]
+    assert retry["reason"] == other_reason and retry["attempt_count"] == 2 and retry["age_seconds"] == 1400
+    assert served == [publishing.isoformat()] * 6
+    clock[0] += 60
+    executor.run(policy=policy, storage_root=tmp_path, execute=True)
+    assert served[6] == earlier.isoformat()
+    assert (660 not in cleanup) == (other_reason == "whole_day_ready")
