@@ -248,3 +248,57 @@ def test_no_retained_scope_preserves_ordinary_visit_and_sleep(monkeypatch):
 
     _walk(monkeypatch, worker, normal=normal, advance=lambda *_: pytest.fail("unexpected delivery"))
     assert visits == [0, 660]
+
+
+def test_nested_and_idle_turns_share_failures_rotation_and_live_phase(monkeypatch):
+    worker = _owner(("A", "B", "C"))
+    events, phases, visits = [], [], []
+    run = worker.run_once
+
+    def ordinary(**kwargs):
+        result = _run()
+        plan = result["canonical_retention"]["plan"]
+        witness = result["canonical_retention"]["storage_policy"]
+        kwargs["progress"]({"stage": "step_finished", "completed_steps": 1})
+        phase = worker.snapshot()["current_phase"]
+        # A blocked plan neither consumes a slot nor admits a turn.
+        kwargs["_between_pages"](dict(plan, pressure={"archive_write_blockers": ["reserve"]}), witness)
+        for _ in range(4):
+            kwargs["_between_pages"](plan, witness)
+            phases.append(worker.snapshot()["current_phase"] == phase)
+        events.append("end")
+        return result
+
+    def visit():
+        result = run()
+        visits.append(result)
+        return result
+
+    def deliver(self, **kw):
+        name = kw["definition_id"]
+        events.append(name)
+        assert current_thread() is worker._thread
+        assert worker.snapshot()["current_phase"]["definition_id"] == name
+        if name == "A":
+            raise StorageConflict("history_policy_changed")
+        if name == "B" and "end" not in events:
+            raise StorageConflict("storage_journal_busy")
+        if "end" in events:
+            worker._stop.set()
+        return {"versions": []}
+
+    monkeypatch.setattr(worker.service, "run", ordinary)
+    monkeypatch.setattr(worker, "run_once", visit)
+    monkeypatch.setattr(worker, "_admit_retained_turn", lambda witness: None)
+    monkeypatch.setattr(MarketStructureService, "advance_book_quotes", deliver)
+    worker.start()
+    try:
+        worker._thread.join(timeout=3)
+        assert not worker._thread.is_alive()
+    finally:
+        worker.stop(timeout_seconds=2)
+    assert events == ["A", "B", "C", "end", "B"] and phases == [True] * 4
+    assert visits[0]["status"] == "degraded" and visits[0]["failure_count"] == 1
+    assert visits[0]["canonical_retention"]["failure_count"] == 0
+    assert worker.snapshot()["last_canonical_run"]["failure_count"] == 0
+    assert worker.snapshot()["last_error"] == "StorageConflict: retained_delivery A"

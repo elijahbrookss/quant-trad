@@ -1,7 +1,9 @@
 """Real supervisor and receipts in disposable PostgreSQL. No collector enrollment."""
 from dataclasses import replace
+from datetime import timedelta
 from threading import Event
 from time import monotonic, sleep
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import event, text
@@ -16,7 +18,7 @@ from portal.backend.service.storage.repos.fact_retention import PostgresCanonica
 from portal.backend.service.storage.repos import market_lifecycle
 from portal.backend.service.storage_management import StorageConflict
 from tests.test_market_data.test_book_quote_decision_db import _cut, _successor, quotes
-from tests.test_market_data.test_fact_storage_tiers_db import storage
+from tests.test_market_data.test_fact_storage_tiers_db import _placement, storage
 from tests.test_market_data.test_retained_response_db import _response_source
 from tests.test_market_data.test_retained_step_db import _counts, _policy
 
@@ -221,3 +223,62 @@ def test_changed_policy_revision_fences_source_even_after_turn_admission(storage
     finally:
         worker.stop(timeout_seconds=4)
     assert _counts(storage) == (1, 0, 0, 0)
+
+
+def test_committed_pages_and_delivery_alternate_inside_one_visit(storage, tmp_path, monkeypatch):
+    f, *_ = _response_source(storage, tmp_path, monkeypatch, ends=(1, 4), source_day=storage.today)
+    day = storage.today - timedelta(days=45)
+    with monkeypatch.context() as patch:
+        _placement(patch, day)
+        facts = [replace(storage.fact, observation_key=f"ordinary-{i}",
+                         observation_time=storage.fact.observation_time - timedelta(seconds=i)) for i in range(3)]
+        assert storage.repo.ingest_facts(series_id=storage.series_id, source_id=storage.source_id,
+                                         facts=facts).inserted_count == 3
+    settings, _ = _policy(storage, tmp_path, monkeypatch)
+    settings.storage = SimpleNamespace(history_cache_bytes=0)
+    policy = settings.market_data_lifecycle
+    settings.market_data_lifecycle = replace(
+        policy, canonical_retention=replace(policy.canonical_retention, max_page_rows=1, max_steps_per_run=4))
+    worker = _supervisor(storage, tmp_path, settings, f)
+    advance, run = MarketStructureService.advance_book_quotes, worker.run_once
+    pages, receipts, visits = [], [], []
+
+    def probe(self, **kwargs):
+        assert worker.snapshot()["current_phase"]["name"] == "retained_delivery"
+        # Independent transactions can acquire the raw and storage fences and
+        # see this page. Release both before actual certification and delivery.
+        with market_lifecycle.market_storage_lifecycle_repository.lifecycle_lock(owner_id="probe"):
+            with storage.database.session() as tx:
+                lock_header_storage(tx)
+                pages.append(tx.scalar(text(
+                    "SELECT sum(row_count) FROM market.fact_archive_manifests WHERE storage_day=:day"
+                ), {"day": day}))
+        receipt = advance(self, **kwargs)
+        receipts.append(receipt)
+        return receipt
+
+    def visit():
+        try:
+            result = run()
+            visits.append(result)
+            return result
+        finally:
+            worker._stop.set()  # Exclude the ordinary idle interval.
+
+    monkeypatch.setattr(worker, "run_once", visit)
+    monkeypatch.setattr(MarketStructureService, "advance_book_quotes", probe)
+    worker.start()
+    try:
+        worker._thread.join(timeout=15)
+        assert not worker._thread.is_alive(), worker.snapshot()
+    finally:
+        worker.stop(timeout_seconds=5)
+    assert len(visits) == 1, worker.snapshot()
+    assert not visits[0]["failure_count"], (visits[0]["canonical_retention"]["outcomes"], worker.snapshot()["last_error"])
+    assert [row["status"] for row in visits[0]["canonical_retention"]["outcomes"]] == [
+        "partition_sealed", "page_acknowledged", "page_acknowledged", "page_acknowledged"]
+    assert pages == [1, 2]
+    # Two immutable input pins, each paired with its completion receipt.
+    assert _counts(storage) == (2, 2, 2, 2)
+    assert receipts == [f.service.retain_book_quotes(
+        session_id=f.claim.session_id, storage_root=tmp_path, ordinal=i) for i in (1, 2)]

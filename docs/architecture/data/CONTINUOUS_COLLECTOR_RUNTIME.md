@@ -578,9 +578,18 @@ does not change raw-object expiry rules or add a timer.
 ### Retained delivery in isolation
 
 The same supervisor can take a fixed tuple of retained stream definitions
-for isolated qualification. No deployed entry point supplies it. The
-ordinary visit runs first, including configured follow-ups. With a retained
-scope, only that supervisor thread can enter `run_once`, even at startup.
+for isolated qualification. No deployed entry point supplies it. With a
+retained scope, only that supervisor thread can enter `run_once`, even
+at startup. Maintenance begins the visit.
+
+After a committed page acknowledgement, verification or hidden staging
+step, one retained decision may run before the next fresh canonical plan.
+The raw phase must have released its lock after successful admission.
+No archive transaction stays open. Require another ordinary step available
+and enough remaining visit time for the turn, a full plan and one full
+statement. Each turn uses one statement budget. The visit clock keeps
+running. A deferred or failed step, stop request or handoff to a fresh
+whole-day visit skips the opportunity. The retry order stays intact.
 
 Failed raw or canonical work, an unavailable or disabled cold plan and
 archive-write blockers preclude delivery during that interval. A clean
@@ -593,12 +602,12 @@ hash, enabled movement, writable target, reserve and current publication
 headroom. Release that admission transaction before taking source locks.
 
 The same thread handles one decision per definition in rotation, outside
-the maintenance transactions. The rotation continues across visits.
-After a full round without progress, wait at most one second before
-checking again. When the next visit falls due, finish the in-flight turn
-and return to maintenance before taking another. A turn uses the existing
-statement time budget for its entire controlled execution. Shutdown
-interrupts owned SQL and requests cancellation at checkpoints.
+the maintenance transactions. The rotation continues across visits and
+into the wait after configured follow-ups. Only during this wait, a full
+round without progress pauses polling for up to one second. When the
+next visit falls due, finish the in-flight turn and return to maintenance
+before taking another. Shutdown interrupts owned SQL and requests
+cancellation at checkpoints.
 
 A busy archive day or storage journal leaves the owner eligible for its
 next turn. Other errors degrade the worker and defer that definition to
@@ -606,8 +615,8 @@ the next visit. Discovery always reopens the committed binding and receipt.
 The cursor affects fairness only. A restart needs no queue recovery.
 The heartbeat identifies an active `retained_delivery` turn separately
 from ordinary retention. Acquisition leases and spool acknowledgement
-remain independent. Long visits can delay every delivery, so aggregate
-throughput and lag must still be qualified before activation.
+remain independent. A long indivisible action or follow-up can still
+delay delivery. Qualify aggregate throughput and lag before activation.
 
 ### Live working files and finished archives
 

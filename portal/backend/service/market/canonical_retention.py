@@ -342,7 +342,7 @@ class CanonicalFactRetentionExecutor:
 
     def run(self, *, policy: CanonicalFactRetentionPolicy, storage_root: Path,
             execute: bool = False, after_storage_day: date | None = None, cancelled=None,
-            progress=None):
+            progress=None, _between_pages=None):
         if type(execute) is not bool or (after_storage_day is not None and type(after_storage_day) is not date):
             raise ValueError("canonical_retention_request_invalid")
         witness = None
@@ -361,7 +361,7 @@ class CanonicalFactRetentionExecutor:
             result = self._run(
                 policy=policy, storage_root=storage_root,
                 after_storage_day=after_storage_day, cancelled=cancelled,
-                storage_policy_witness=witness, progress=progress,
+                storage_policy_witness=witness, progress=progress, _between_pages=_between_pages,
             )
             return result
         finally:
@@ -716,7 +716,7 @@ class CanonicalFactRetentionExecutor:
             return {**scope, "status": "failed", "error": str(exc)}
 
     def _run(self, *, policy, storage_root, after_storage_day, cancelled, storage_policy_witness=None,
-             progress=None):
+             progress=None, _between_pages=None):
         started = monotonic()
         deadline = started + policy.max_run_seconds
         cursor = after_storage_day if after_storage_day is not None else self._cursor
@@ -1113,6 +1113,18 @@ class CanonicalFactRetentionExecutor:
                         retry_followthrough = False
                     logger.exception("canonical_retention_step_failed | storage_day=%s action=%s", day, item["action"])
                 cursor = day
+            else:
+                # Only between successful page transactions. The final page
+                # breaks above for a fresh whole-day visit. Fund one bounded
+                # turn, the next plan and a full statement on the same clock.
+                if (_between_pages and remaining_steps and cold_cleanup and storage_policy_witness
+                        and result["status"] in {"page_acknowledged", "page_verified", "cold_page_admitted"}
+                        and not cleanup_timed_out and (retry_day is None or retry_attempted)
+                        and not any(row["status"] in {"failed", "deferred"} for row in outcomes)
+                        and not (cancelled and cancelled())
+                        and deadline - monotonic() >= policy.max_plan_seconds
+                        + 2 * policy.execution_statement_timeout_ms / 1000):
+                    _between_pages(plan, storage_policy_witness)
         if retry_followthrough and retry_day in self._retry_states:
             self._schedule_retry(
                 day=retry_day, reason="partition_followthrough", policy=policy,

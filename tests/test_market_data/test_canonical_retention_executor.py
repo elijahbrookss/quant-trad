@@ -1549,3 +1549,99 @@ def test_selected_book_progress_does_not_claim_whole_day_success(tmp_path, monke
     assert result["status"] == "deferred"
     assert result["failure_count"] == 0
     assert result["prerequisite_commit_count"] == 64
+
+
+def _scoped_pages(monkeypatch, item):
+    plans = [dict(_plan([item]), cold_layout=True)]
+    worker, plans_seen = _executor(plans)
+    worker.use_saved_history_policy = True
+    worker.repository.database = object()
+    monkeypatch.setattr(module, "saved_canonical_policy", lambda db, **kw: (kw["policy"], {"revision": 1}))
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", lambda db, **kw: None)
+    return worker, plans_seen
+
+
+def test_between_pages_charges_turn_to_original_wall_and_leaves_next_statement(tmp_path, monkeypatch):
+    item = dict(_item(), archived_rows=0, expected_rows=12)
+    worker, plans_seen = _scoped_pages(monkeypatch, item)
+    clock = [0]
+    remaining = []
+    turns = []
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+
+    def commit(**kw):
+        remaining.append(kw["remaining_seconds"]())
+        clock[0] += [465, 60, 10, 4][len(remaining) - 1]
+        return {"status": "page_acknowledged", "row_count": 1}
+
+    def turn(plan, witness):
+        assert plan["cold_layout"] and witness == {"revision": 1}
+        turns.append((len(plans_seen), clock[0]))
+        # At exactly 135 seconds left there is capacity for one 60s turn,
+        # a fresh 15s plan and one full 60s statement.
+        clock[0] += 60
+
+    monkeypatch.setattr(worker, "_execute_step", commit)
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_run_seconds=600,
+        max_plan_seconds=15, execution_statement_timeout_ms=60_000, max_steps_per_run=4)
+    result = worker.run(policy=policy, storage_root=tmp_path, execute=True, _between_pages=turn)
+    assert turns == [(1, 465)] and remaining == [600, 75, 15, 5]
+    assert result["elapsed_seconds"] == 599 and result["stop_reason"] == "step_budget"
+    assert len(plans_seen) == len(result["outcomes"]) == 4
+
+
+@pytest.mark.parametrize("status,final", [
+    ("page_verified", False), ("cold_page_admitted", False),
+    ("page_verified", True), ("cold_page_admitted", True),
+    ("book_segments_published", True), ("partition_sealed", True),
+])
+def test_only_partial_verification_and_staging_share_the_visit(tmp_path, monkeypatch, status, final):
+    action = {"page_verified": "verify_page", "partition_sealed": "seal_partition"}.get(status, "verify_partition")
+    item = dict(_item(action), page_count=2, verified_page_count=int(final))
+    worker, plans_seen = _scoped_pages(monkeypatch, item)
+    turns = []
+    monkeypatch.setattr(worker, "_execute_step", lambda **kw: dict(status=status, last_hidden_page=final))
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_run_seconds=600, max_steps_per_run=2)
+    result = worker.run(policy=policy, storage_root=tmp_path, execute=True,
+        _between_pages=lambda *a: turns.append(len(plans_seen)))
+    assert turns == ([] if final else [1])
+    if final and status in {"cold_page_admitted", "page_verified"}:
+        assert len(plans_seen) == 1 and result["retry_schedule"][0]["reason"] == "whole_day_ready"
+
+
+def test_stop_between_pages_keeps_committed_authority(tmp_path, monkeypatch):
+    worker, plans_seen = _scoped_pages(monkeypatch, dict(_item(), archived_rows=0, expected_rows=4))
+    monkeypatch.setattr(worker, "_execute_step", lambda **kw: dict(status="page_acknowledged", row_count=1))
+    turns = []
+    result = worker.run(policy=CanonicalFactRetentionPolicy(execution_enabled=True, max_run_seconds=600),
+        storage_root=tmp_path, execute=True, cancelled=lambda: bool(turns),
+        _between_pages=lambda *a: turns.append(len(plans_seen)))
+    assert len(plans_seen) == 1 and turns == [1]
+    assert len(result["outcomes"]) == 1 and result["outcomes"][0]["status"] == "page_acknowledged"
+    assert result["failure_count"] == 0 and result["stop_reason"] == "stop_requested"
+
+
+@pytest.mark.parametrize("error,status", [
+    (RuntimeError("fault"), "failed"),
+    (module.MarketStorageLifecycleBusyError("busy"), "deferred"),
+])
+def test_prior_failure_or_deferral_preserves_retry_and_precludes_delivery(tmp_path, monkeypatch, error, status):
+    worker, _ = _scoped_pages(monkeypatch, dict(_item(), archived_rows=0, expected_rows=4))
+    next_day = DAY + timedelta(days=1)
+
+    def plan(**kw):
+        day = DAY if kw["after_storage_day"] is None else next_day
+        return dict(_plan([dict(_item(day=day), archived_rows=0, expected_rows=4)]), cold_layout=True)
+
+    def step(**kw):
+        if kw["item"]["storage_day"] == DAY.isoformat():
+            raise error
+        return dict(status="page_acknowledged", row_count=1)
+
+    monkeypatch.setattr(worker.repository, "plan", plan)
+    monkeypatch.setattr(worker, "_execute_step", step)
+    result = worker.run(policy=CanonicalFactRetentionPolicy(execution_enabled=True, max_run_seconds=600,
+        max_steps_per_run=3), storage_root=tmp_path, execute=True,
+        _between_pages=lambda *a: pytest.fail("service after a failed or deferred page"))
+    assert [item["status"] for item in result["outcomes"]] == [status, "page_acknowledged", "page_acknowledged"]
+    assert any(item["storage_day"] == DAY.isoformat() for item in result["retry_schedule"])
