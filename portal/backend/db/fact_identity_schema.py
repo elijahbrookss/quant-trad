@@ -238,18 +238,50 @@ def assert_fact_identity_contract(conn) -> None:
         raise RuntimeError("fact_header_partition_catalog_mismatch: explicit cutover or repair required")
 
 
+def _assert_payload_identity_reference(conn) -> None:
+    # During the operator cutover each child may also be validating its
+    # next reference. Only the currently attached parent can admit startup.
+    roots = conn.execute(text("""
+        SELECT root.convalidated AND NOT root.condeferrable
+          AND root.confrelid='market.fact_identities'::regclass
+          AND pg_get_constraintdef(root.oid) IN (
+            'FOREIGN KEY (id) REFERENCES market.fact_identities(id) ON DELETE RESTRICT',
+            'FOREIGN KEY (id, storage_day) REFERENCES market.fact_identities(id, storage_day) ON DELETE RESTRICT'
+          )
+          AND (SELECT count(*) FROM pg_trigger WHERE tgconstraint=root.oid
+               AND tgisinternal AND tgenabled='O')=4
+          AND NOT EXISTS (
+            SELECT FROM pg_inherits part
+            LEFT JOIN pg_constraint child ON child.conparentid=root.oid AND child.conrelid=part.inhrelid
+            WHERE part.inhparent=root.conrelid AND (
+                part.inhdetachpending OR child.oid IS NULL OR NOT child.convalidated OR child.condeferrable
+                OR pg_get_constraintdef(child.oid)<>pg_get_constraintdef(root.oid)
+                OR (SELECT count(*) FROM pg_trigger WHERE tgconstraint=child.oid
+                    AND tgisinternal AND tgenabled='O')<>2
+            )
+          )
+        FROM pg_constraint root
+        WHERE root.conrelid=to_regclass('market.fact_hot_payloads') AND root.contype='f'
+    """)).scalars().all()
+    if roots != [True]:
+        raise RuntimeError(
+            "canonical_identity_reference_invalid: relation=market.fact_hot_payloads "
+            "expected one validated restrictive identity reference on every partition"
+        )
+
+
 def assert_fact_identity_references(
     conn, *, allow_missing_canonical_dependencies=False, authoritative_cold=False,
 ) -> None:
     """Check the reference enforcement appropriate for the authorized layout."""
     from .cold_retirement_schema import ARCHIVE_FACT_REFERENCE_TABLES, assert_cold_dependency_bindings
 
-    references = [("fact_hot_payloads", "id")]
+    _assert_payload_identity_reference(conn)
     if authoritative_cold:
         assert_cold_dependency_bindings(conn)
-    else:
-        references.extend((table, "fact_version_id") for table in ARCHIVE_FACT_REFERENCE_TABLES)
-    for table, column in references:
+        return
+    for table in ARCHIVE_FACT_REFERENCE_TABLES:
+        column = "fact_version_id"
         relation = "market." + table
         if allow_missing_canonical_dependencies and table == "fact_archive_canonical_dependencies":
             if conn.execute(text("SELECT to_regclass(:relation)"),
