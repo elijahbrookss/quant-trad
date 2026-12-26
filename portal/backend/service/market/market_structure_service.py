@@ -2633,6 +2633,7 @@ class MarketStructureService:
     def retain_book_quotes(self, *, session_id: str, ordinal: int | None, storage_root: Path,
                            decision: BookDeliveryRange | None = None) -> dict:
         """Publish or resume an exact retained range. This is not a consumer acknowledgement."""
+        from market_data.book_calculation import RESPONSE_MAX_LEVELS
         from market_data.book_segments import MAX_EVENTS
         from .book_projection import VERIFIER_VERSION
 
@@ -2680,16 +2681,27 @@ class MarketStructureService:
                 raise ValueError("market_book_quote_source_skipped")
 
         unfinished = None
+        response_states = []
 
         def read():
             nonlocal unfinished
-            count = 0
+            count = levels = 0
+            replay = carry is not None
             after, prefix = decision.previous_manifest_id, decision.previous_prefix_hash
             for span in self.certified_book_spans(definition_id=contract["definition_id"], session_id=session_id,
                                                   storage_root=storage_root, delivery=decision):
                 count += len(span.states)
                 if count > MAX_EVENTS:
                     raise ValueError("market_book_quote_limit: reduce selected range")
+                # Only new accepted states belong to this response decision.
+                # Earlier states are replayed solely to finish open quotes.
+                if replay:
+                    replay = span.manifest_id != carry.through_manifest_id
+                else:
+                    levels += sum(len(s.bids) + len(s.asks) for s in span.states)
+                    if levels > RESPONSE_MAX_LEVELS:
+                        raise ValueError("book_response_limit: reduce selected range")
+                    response_states.extend(span.states)
                 for state in span.states:
                     due = state.effective_at.astimezone(UTC).replace(microsecond=0) + timedelta(seconds=1)
                     if due > decision.computed_at:
@@ -2706,7 +2718,13 @@ class MarketStructureService:
                    contract=_stable_hash(contract), verifier=VERIFIER_VERSION,
                    prior=_stable_hash(rows[ordinal - 1, True]) if prior else None,
                    decision=_quote_bounds(decision), unfinished=unfinished)
-        return self.repository._commit_book_quote(pin=pin, bbo=bbo, depth=depth)
+        responses = ()
+        if response_states:
+            pin["response"], responses = self.repository._retained_book_responses(
+                response_states, contract=contract, saved=saved.get("response") if saved else None)
+            if datetime.fromisoformat(pin["response"]["computed_at"]) < decision.computed_at:
+                raise RuntimeError("market_book_quote_uncertified_or_future")
+        return self.repository._commit_book_quote(pin=pin, bbo=bbo, depth=depth, responses=responses)
 
     def certified_book_spans(
         self, *, definition_id: str, session_id: str, storage_root: Path = DEFAULT_STORAGE_ROOT,

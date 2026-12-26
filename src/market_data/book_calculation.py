@@ -23,6 +23,9 @@ if TYPE_CHECKING:
 
 BOOK_CALCULATION = "research.book_quote_depth.v1"
 _SECOND = timedelta(seconds=1)
+RESPONSE_MAX_LEVELS = 250_000
+RESPONSE_MAX_ROWS = 50_000
+RESPONSE_MAX_WINDOW = timedelta(minutes=1)
 
 
 @dataclass(frozen=True)
@@ -45,6 +48,26 @@ def book_input_range(start, end, response):
     return utc(start), utc(end)
 
 
+def check_response_inputs(states, trades, flows, *, contract, require_complete):
+    """Live decisions may lack a published bucket. Every selected bucket must still reconcile."""
+    if require_complete and (not trades or not flows or not states):
+        raise ValueError("book_response_unavailable: book, trades and one-second flow are required")
+    by_time = defaultdict(list)
+    for trade in trades:
+        if (trade.provider_product_id != states[0].source_position.provider_product_id
+                or trade.product_definition_version_id != contract.product_definition_version_id
+                or trade.provider_size_unit != contract.provider_size_unit):
+            raise ValueError("book_response_invalid: trade product mismatch")
+        by_time[trade.provider_event_time.replace(microsecond=0)].append(trade)
+    for flow in flows:
+        bucket = by_time.pop(flow.bucket_start, ())
+        if (flow.interval_seconds != 1 or len(bucket) != flow.trade_count
+                or trade_flow_input_fingerprint(flow.aggregate_material_hash, bucket) != flow.input_fingerprint):
+            raise ValueError("book_response_invalid: flow and exact directed trades disagree")
+    if require_complete and by_time:
+        raise ValueError("book_response_unavailable: missing flow for recorded trades")
+
+
 def _market_response(request, store, states, *, start, end, cutoff, contract):
     """Reconcile exact directed trades with the stored flow feature before reuse."""
     inputs = []
@@ -52,7 +75,7 @@ def _market_response(request, store, states, *, start, end, cutoff, contract):
     def read(series_id, ceiling, decode):
         rows = store.read_facts(series_id=series_id, start=start, end=end,
                                 known_at_lte=cutoff, as_of_commit_seq=ceiling)
-        if len(rows) > 50_000:
+        if len(rows) > RESPONSE_MAX_ROWS:
             raise ValueError("book_response_limit: reduce selected range")
         for row in rows:
             if (row.series_id != series_id or row.market_commit_seq > ceiling
@@ -68,22 +91,7 @@ def _market_response(request, store, states, *, start, end, cutoff, contract):
     trades = tuple(read(request.trade_series_id, request.trade_commit, decode_market_trade_record))
     flows = tuple(read(request.flow_feature_series_id, request.flow_feature_commit,
                        decode_trade_flow_feature_record))
-    if not trades or not flows or not states:
-        raise ValueError("book_response_unavailable: book, trades and one-second flow are required")
-    by_time = defaultdict(list)
-    for trade in trades:
-        if (trade.provider_product_id != states[0].source_position.provider_product_id
-                or trade.product_definition_version_id != contract.product_definition_version_id
-                or trade.provider_size_unit != contract.provider_size_unit):
-            raise ValueError("book_response_invalid: trade product mismatch")
-        by_time[trade.provider_event_time.replace(microsecond=0)].append(trade)
-    for flow in flows:
-        bucket = by_time.pop(flow.bucket_start, ())
-        if (flow.interval_seconds != 1 or len(bucket) != flow.trade_count
-                or trade_flow_input_fingerprint(flow.aggregate_material_hash, bucket) != flow.input_fingerprint):
-            raise ValueError("book_response_invalid: flow and exact directed trades disagree")
-    if by_time:
-        raise ValueError("book_response_unavailable: missing flow for recorded trades")
+    check_response_inputs(states, trades, flows, contract=contract, require_complete=True)
     response = derive_response_features(
         states, trades, flows, contract=contract, series_id=request.response_series_id, computed_at=cutoff,
     )
@@ -145,7 +153,7 @@ def calculate_book_window(
             or tuple(sorted(set(bands_bps))) != bands_bps):
         raise ValueError("book_calculation_invalid: up to eight strictly increasing integer bands")
 
-    if response and (store is None or end - start > timedelta(minutes=1)):
+    if response and (store is None or end - start > RESPONSE_MAX_WINDOW):
         raise ValueError("book_response_limit: require a pinned store and at most one minute")
     response_states = []
     level_count = 0
@@ -244,7 +252,7 @@ def calculate_book_window(
             last_position = position
             if response and input_start <= state.effective_at < input_end:
                 level_count += len(state.bids) + len(state.asks)
-                if level_count > 250_000:
+                if level_count > RESPONSE_MAX_LEVELS:
                     raise ValueError("book_response_limit: reduce selected range")
                 response_states.append(state)
 
