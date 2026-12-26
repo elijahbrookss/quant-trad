@@ -281,3 +281,24 @@ def test_close_causality_and_overlap_equality_apply_across_tiers():
         select_fact_rows([earlier], [earlier, earlier], **scope)
     with pytest.raises(RuntimeError, match="canonical_cold_revision_conflict"):
         select_fact_rows([dict(earlier, id="different-id")], [earlier], **scope)
+
+
+def test_candidate_budget_counts_matching_versions_before_ranking_once_per_identity():
+    first, revised, removed = _row(), _row(2), _row(3, state="invalidated")
+    scope = dict(series_id=1, start=BASE, end=BASE + timedelta(seconds=1), max_revisions=2)
+    assert select_fact_rows([revised], [first, revised], **scope) == [revised]
+    assert select_fact_rows([revised, removed], [first], **scope, as_of_commit_seq=2) == [revised]
+    assert select_fact_rows([first], [revised, removed], **scope, known_at_lte=revised["known_at"]) == [revised]
+    with pytest.raises(RuntimeError, match="overlap_mismatch"):
+        select_fact_rows([first, revised], [dict(first, quality={})], **scope)
+    with pytest.raises(RuntimeError, match="duplicate_fact"):
+        select_fact_rows([first], [revised, revised], **scope)
+
+    def cold():
+        yield first
+        yield removed
+        pytest.fail("read past the first overflow")
+
+    with pytest.raises(ValueError, match="canonical_revision_limit"):
+        select_fact_rows([revised], cold(), **scope)
+    assert select_fact_rows([first], [revised, removed], **dict(scope, max_revisions=3)) == []

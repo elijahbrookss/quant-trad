@@ -333,3 +333,29 @@ def test_retained_flow_admission_does_not_extend_research_response_window():
             cutoff=end, as_of_commit_seq=1, contract=contract, bands_bps=(10,),
             response=BookResponseRequest(30, 1, 31, 1, 22), store=object(),
         )
+
+
+def test_response_work_counts_actual_eligible_flow_ends_including_aligned_last():
+    from portal.backend.service.storage.repos.market_structure import _retained_response_flows
+
+    base = BASE_TIME.replace(microsecond=0)
+    flows = [SimpleNamespace(bucket_start=base + timedelta(seconds=i),
+                             bucket_end=base + timedelta(seconds=i + 1)) for i in range(-1, 65)]
+    # Original maximum of 62 complete ends. Padded edge rows cannot contribute.
+    first = base + timedelta(microseconds=1)
+    assert _retained_response_flows(flows, first, base + timedelta(seconds=62), extended=True) == flows[1:63]
+    assert _retained_response_flows(flows[::2], first, base + timedelta(days=1), extended=True) == flows[2::2]
+    with pytest.raises(ValueError, match="book_response_limit"):
+        _retained_response_flows(flows, first, base + timedelta(seconds=63), extended=True)
+
+
+def test_response_refuses_excess_fresh_winners_before_opening_snapshot(monkeypatch):
+    from portal.backend.service.storage.repos import market_structure
+
+    def unexpected(**kwargs):
+        pytest.fail("opened a response snapshot before checking fresh output work")
+
+    monkeypatch.setattr(market_structure.market_storage_lifecycle_repository, "dataset_snapshot_session", unexpected)
+    states = [SimpleNamespace(effective_at=BASE_TIME + timedelta(seconds=2 * i)) for i in range(64)]
+    with pytest.raises(ValueError, match="too many fresh quote seconds"):
+        market_structure.market_structure_repository._retained_book_responses(states, contract=_contract(), saved=None)

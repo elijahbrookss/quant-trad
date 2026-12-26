@@ -3153,6 +3153,7 @@ class PostgresMarketDataRepository:
         causal_at_interval_close: bool = False,
         batch_rows: int = 512,
         storage_repository: PostgresCanonicalFactStorageRepository | None = None,
+        max_revisions: int | None = None,
     ) -> Iterable[Mapping[str, Any]]:
         if type(batch_rows) is not int or not 1 <= batch_rows <= 4096:
             raise ValueError("canonical_read_batch_rows_invalid: expected 1..4096")
@@ -3163,6 +3164,9 @@ class PostgresMarketDataRepository:
         managed = installed(session) and session.scalar(text(
             "SELECT EXISTS (SELECT FROM market.book_segment_sessions WHERE series_id=:series)"
         ), {"series": series_id})
+        # Only the unified hot/cold revision reader counts the complete cut.
+        if max_revisions is not None and (not cold_active or managed):
+            raise ValueError("canonical_revision_limit_requires_cold_fact_reader")
         selection_sql, params = PostgresMarketDataRepository._canonical_selection_sql(
             series_id=series_id, start=start, end=end,
             as_of_commit_seq=as_of_commit_seq, known_at_lte=known_at_lte,
@@ -3187,6 +3191,9 @@ class PostgresMarketDataRepository:
                 if rows is None:
                     break
                 execution_checkpoint()
+                # Hot identities are unique and SQL has applied the selection clocks.
+                if max_revisions is not None and len(eligible) + len(rows) > max_revisions:
+                    raise ValueError("canonical_revision_limit_exceeded")
                 hydrated = storage_repository.hydrate_rows(session, list(rows))
                 if not causal_at_interval_close and not cold_active and not managed:
                     yield from hydrated
@@ -3212,7 +3219,7 @@ class PostgresMarketDataRepository:
                 session, **page_scope, known_at_lte=known_at_lte, source_identity_keys=source_identity_keys,
             )
             yield from select_fact_rows(
-                eligible, cold_rows, **page_scope, known_at_lte=known_at_lte,
+                eligible, cold_rows, **page_scope, known_at_lte=known_at_lte, max_revisions=max_revisions,
                 source_identity_keys=source_identity_keys, latest_only=latest_only,
                 include_invalidated=include_invalidated, causal_at_interval_close=causal_at_interval_close,
             )

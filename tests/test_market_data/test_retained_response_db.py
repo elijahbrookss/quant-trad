@@ -100,10 +100,10 @@ def _response_source(storage, tmp_path, monkeypatch, *, ends, late=False, termin
     return f, flow, feature, day, scope, archive
 
 
-@pytest.mark.parametrize("late", [False, True])
-def test_response_pin_replays_original_trade_and_flow_cut(storage, tmp_path, monkeypatch, late):
+@pytest.mark.parametrize("late,tail_us", [(False, None), (True, None), (False, 62_000_001), (True, 62_000_001)])
+def test_response_pin_replays_original_trade_and_flow_cut(storage, tmp_path, monkeypatch, late, tail_us):
     f, flow, feature, day, scope, archive = _response_source(
-        storage, tmp_path, monkeypatch, ends=(1, 2, 3, 4), late=late)
+        storage, tmp_path, monkeypatch, ends=(5,) if tail_us else (1, 2, 3, 4), late=late, tail_us=tail_us)
     config = f.claim.config
     series = config["response_feature_series_id"]
     feature_id = feature.series_id
@@ -170,7 +170,35 @@ def test_response_pin_replays_original_trade_and_flow_cut(storage, tmp_path, mon
                     break
             assert result["status"] == "partition_reclaimed"
 
-    receipt = submit()
+        if tail_us:
+            # Exhaust a cold attempt after reserving hot inputs. A retry
+            # under a fresh deadline must retain the original clocks and cut.
+            from core import execution_control
+            from market_data.cold_history import ColdHistoryReader
+            read = ColdHistoryReader.iter_range
+
+            with monkeypatch.context() as patch:
+                def expire(*args, **kwargs):
+                    assert execution_control.current_execution_control().remaining_seconds() > 0
+                    now = execution_control.monotonic()
+                    patch.setattr(execution_control, "monotonic", lambda: now + 3601)
+                    yield from read(*args, **kwargs)
+
+                patch.setattr(ColdHistoryReader, "iter_range", expire)
+                with pytest.raises(execution_control.ExecutionBudgetExceededError):
+                    submit()
+            assert f.repo.book_quote_context(session_id=f.claim.session_id, ordinal=1)[2] == rows
+
+    if tail_us is None:
+        # A pending narrow pin still resumes under a caller with no deadline.
+        from core.execution_control import ExecutionControl, controlled_execution
+
+        outer = ExecutionControl()
+        with controlled_execution(outer):
+            receipt = submit()
+            assert outer.remaining_seconds() is None
+    else:
+        receipt = submit()
     assert submit() == receipt
     assert receipt["response_count"] == int(not late)
     assert receipt["inserted"] == len(receipt["versions"])
@@ -322,10 +350,10 @@ def test_response_deep_spool_matches_all_full_book_outputs(storage, tmp_path, mo
     assert len(ids) == 233 and ids == set(receipt["versions"])
 
 
-@pytest.mark.parametrize("tail_us", [61_541_116, 62_000_000, 62_000_001])
-def test_retained_response_admits_exact_padded_scope_before_input_reads(storage, tmp_path, monkeypatch, tail_us):
-    # The first case reproduces the fractional timing of a 61.415697s spool.
-    # The next two are one microsecond apart, on opposite sides of the 65-start bound.
+@pytest.mark.parametrize("tail_us", [61_541_116, 62_000_000, 62_000_001, 126_000_001])
+def test_retained_response_reads_exact_interval_with_sparse_flows(storage, tmp_path, monkeypatch, tail_us):
+    # The first case reproduces a 61.415697s spool. The others straddle
+    # the original 65-start threshold or span 130 possible starts.
     f, flow, feature, day, scope, archive = _response_source(
         storage, tmp_path, monkeypatch, ends=(5,), tail_us=tail_us)
     assert _archive_day(archive, day)["status"] == "partition_verified"
@@ -335,21 +363,16 @@ def test_retained_response_admits_exact_padded_scope_before_input_reads(storage,
     last = flow.start + timedelta(microseconds=tail_us)
     assert (span.states[0].effective_at, span.states[-1].effective_at) == (first, last)
     owner = dict(session_id=f.claim.session_id, storage_root=tmp_path)
-    if tail_us > 62_000_000:
-        def unexpected(**kwargs):
-            pytest.fail("opened a response input snapshot before scope admission")
-
-        monkeypatch.setattr(market_structure.market_storage_lifecycle_repository, "dataset_snapshot_session", unexpected)
-        with pytest.raises(ValueError, match="book_response_limit"):
-            f.service.advance_book_quotes(**owner)
-        with storage.database.session() as session:
-            assert session.scalar(text("SELECT count(*) FROM market.book_quote_decisions")) == 0
-        return
-
     reads = []
     read = storage.repo._iter_canonical_rows_with_session
 
     def observe(session, **kwargs):
+        from core.execution_control import current_execution_control
+        if tail_us > 62_000_000:
+            assert kwargs["max_revisions"] == 50_000
+            assert current_execution_control().remaining_seconds() > 0
+        else:
+            assert kwargs.get("max_revisions") is None
         reads.append((kwargs["series_id"], kwargs["start"], kwargs["end"]))
         yield from read(session, **kwargs)
 
@@ -368,3 +391,65 @@ def test_retained_response_admits_exact_padded_scope_before_input_reads(storage,
     actual, = storage.repo.read_facts(series_id=pin["response_series_id"], start=start, end=end)
     assert actual.fact.row_hash == canonicalize_response_feature(expected).row_hash
     assert receipt["versions"][-1] == actual.fact_version_id
+
+
+def test_response_candidate_cap_precedes_hot_hydration(storage, tmp_path, monkeypatch):
+    from tests.test_market_data.test_fact_storage_tiers_db import _ingest, BASE
+
+    _response_source(storage, tmp_path, monkeypatch, ends=(5,), tail_us=62_000_001)
+    _placement(monkeypatch, storage.today - timedelta(days=1))
+    first = _ingest(storage)
+    corrected = replace(storage.fact, payload={**storage.fact.payload, "rate": "0.2", "raw_rate": "0.2"},
+                        accepted_at=BASE + timedelta(seconds=1), known_at=BASE + timedelta(seconds=1))
+    assert _ingest(storage, corrected).corrected_count == 1
+    reader = market_structure.canonical_fact_storage_repository
+
+    def read(limit, ceiling=None):
+        with storage.database.session() as session:
+            return list(storage.repo._iter_canonical_rows_with_session(
+                session, series_id=storage.series_id, start=BASE, end=BASE + timedelta(seconds=1),
+                known_at_lte=None, as_of_commit_seq=ceiling, storage_repository=reader, max_revisions=limit))
+
+    assert read(None) == read(2)
+    assert read(1, first.max_commit_seq)[0]["revision"] == 1
+    monkeypatch.setattr(reader, "hydrate_rows", lambda *args: pytest.fail("hydrated over-budget hot candidates"))
+    with pytest.raises(ValueError, match="canonical_revision_limit_exceeded"):
+        read(1)
+
+
+def test_wide_empty_input_deadline_and_ambient_control(storage, tmp_path, monkeypatch):
+    from core import execution_control as control
+
+    f, _, feature, day, _, archive = _response_source(
+        storage, tmp_path, monkeypatch, ends=(5,), tail_us=62_000_001, late=True)
+    assert _archive_day(archive, day)["status"] == "partition_verified"
+    _placement(monkeypatch, storage.today - timedelta(days=1))
+    owner = dict(session_id=f.claim.session_id, storage_root=tmp_path)
+    read = storage.repo._iter_canonical_rows_with_session
+
+    with monkeypatch.context() as patch:
+        def finish(session, **kwargs):
+            yield from read(session, **kwargs)
+            if kwargs["series_id"] == feature.series_id:
+                assert kwargs["as_of_commit_seq"] == 0
+                now = control.monotonic()
+                patch.setattr(control, "monotonic", lambda: now + 3601)
+
+        patch.setattr(storage.repo, "_iter_canonical_rows_with_session", finish)
+        with pytest.raises(control.ExecutionBudgetExceededError):
+            f.service.advance_book_quotes(**owner)
+
+    outer = control.ExecutionControl()
+    with control.controlled_execution(outer):
+        with pytest.raises(RuntimeError, match="attempt_deadline_required"):
+            f.service.advance_book_quotes(**owner)
+        assert outer.remaining_seconds() is None
+        with storage.database.session() as session:
+            assert session.scalar(text("SELECT count(*) FROM market.book_quote_decisions")) == 0
+
+        outer.limit(seconds=600)
+        now = control.monotonic()
+        monkeypatch.setattr(control, "monotonic", lambda: now + 120)
+        receipt = f.service.advance_book_quotes(**owner)
+        assert receipt["response_count"] == 0
+        assert outer.remaining_seconds() > 400

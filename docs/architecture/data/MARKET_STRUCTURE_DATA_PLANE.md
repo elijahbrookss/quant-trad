@@ -1599,16 +1599,31 @@ levels visited.
 
 For retained responses the finalized spool can straddle its nominal minute.
 Keep the exact interval from two seconds before the earliest fresh state
-through two seconds after the latest, excluding the upper endpoint. Before
-opening the flow and trade snapshot, count every possible UTC whole-second
-flow start in that interval, including missing rows. Subtract the start
-rounded up to the next whole second from the end rounded up the same way,
-leaving aligned timestamps unchanged. Allow at most 65 starts for the
-nominal minute, four seconds of lookaround and one boundary spill. Keep
-the 50,000-row limit per input series. If a limit is exceeded, refuse before
-reservation. Never truncate the interval or split a decision. Ordinary
-research keeps its one-minute response limit. The same canonical transaction
-writes quotes and responses.
+through two seconds after the latest, excluding the upper endpoint. The
+provider clock can span more than the local rotation period. Never split
+a decision or truncate its input interval. Ordinary research keeps its
+one-minute response limit.
+
+Keep the original reader for intervals with at most 65 possible UTC
+whole-second starts, counted as the difference between the two endpoints
+rounded up to whole seconds. This preserves pending decisions that bounded
+only selected rows. In wider intervals keep the same snapshot and ordered
+selection. Charge at most 50,000 distinct matching revisions per input
+series before ranking, including superseded and invalidated versions.
+Identical hot and cold copies count once. Reject conflicting copies.
+Use the caller’s finite deadline when running inside a controlled job.
+Require that deadline without replacing the caller’s budget. Otherwise
+the combined read attempt gets one canonical statement time allowance.
+A timeout leaves any existing pin unchanged. Physical page sizes, placement
+and elapsed time never become part of that pin.
+
+Preserve the earlier maximum work. After removing four seconds of margins,
+the previous interval could include 62 completed bucket ends and touch 63
+fresh quote seconds. Refuse excess actual eligible flows or distinct fresh
+quote seconds before reservation. Missing seconds consume neither allowance.
+This permits at most 124 directional responses. Keep the 50,000 selected
+rows per series and existing carry and ladder budgets. The same canonical
+transaction writes quotes and responses.
 The last `response_count` IDs in a completed response decision are its
 exact committed response versions, including unchanged versions. The
 receipt does not establish delivery to a consumer.
