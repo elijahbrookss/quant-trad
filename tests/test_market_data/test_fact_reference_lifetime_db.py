@@ -154,6 +154,24 @@ def test_late_book_prefix_admission_and_control_frame_expiry_exclude_each_other(
                                {"id": fixture.series_id}).scalar_one() == 0
 
 
+def test_hot_book_hold_restores_jit_and_blocks_reclamation_until_commit(storage, tmp_path, monkeypatch):
+    fixture = _raw_book_fixture(storage, tmp_path, monkeypatch)
+    _publish_book_result(fixture, 0)
+    for prior in ("on", "off"):
+        with storage.database.session() as writer:
+            writer.execute(text("SELECT set_config('jit',:prior,true)"), {"prior": prior})
+            # A complete three-frame prefix cannot fit. The existing hot
+            # first frame must protect the same definition and session.
+            lock_canonical_raw_references(writer, [fixture.facts[-1]], max_mapping_rows=2)
+            assert writer.scalar(text("SHOW jit")) == prior
+            with pytest.raises(DBAPIError) as busy:
+                with storage.database.session() as reclaimer:
+                    reclaimer.execute(text("LOCK TABLE ONLY market.fact_hot_payloads IN ACCESS EXCLUSIVE MODE NOWAIT"))
+            assert busy.value.orig.pgcode == "55P03"
+    with storage.database.session() as reclaimer:
+        reclaimer.execute(text("LOCK TABLE ONLY market.fact_hot_payloads IN ACCESS EXCLUSIVE MODE NOWAIT"))
+
+
 def test_hot_flow_reference_admission_reuses_hold_without_losing_expiry_or_reclamation_fences(
     storage, tmp_path, monkeypatch,
 ):
@@ -169,7 +187,9 @@ def test_hot_flow_reference_admission_reuses_hold_without_losing_expiry_or_recla
     with storage.database.session() as writer:
         # Four archived frames exceed this two-mapping allowance. The hot
         # interval holder permits checking just the opening and last frames.
+        writer.execute(text("SET LOCAL jit=on"))
         lock_canonical_raw_references(writer, [fact], max_mapping_rows=2)
+        assert writer.scalar(text("SHOW jit")) == "on"
         outcome = service._execute_archive_expiration(item=middle, store=fixture.store)
         assert outcome["status"] == "skipped" and outcome["reason"] == "pinned"
         assert fixture.store.local_path(middle["object_key"]).exists()

@@ -1037,6 +1037,13 @@ endpoints. A first or late import without a hot holder retains the full bounded
 reference check, and an unknown coverage revision still fails. No new hold,
 schema, archive format, evidence hash or semantic coverage rule is introduced.
 
+The hot trade-flow and book hold lookups disable PostgreSQL JIT only while
+executing their existence queries. Compiling the expressions for attached
+payload partitions dominated these short indexed lookups. Restore the
+caller's transaction-local setting before any prefix or mapping query.
+A database error still requires rollback. The same relation locks protect
+the holder through commit.
+
 For a book reference, an existing immutable hot L2/BBO/depth row in the same
 definition/session already protects the session's raw objects. The writer's
 backlog lookup retains PostgreSQL relation locks until commit, preventing that

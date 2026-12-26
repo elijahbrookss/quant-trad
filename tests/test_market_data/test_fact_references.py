@@ -28,10 +28,16 @@ class _Session:
         self.pending = list(pending)
         self.isolation = isolation
         self.statements = []
+        self.jit = "on"
 
     def execute(self, statement, params=None):
         sql = str(statement)
         self.statements.append((sql, params))
+        if sql == "SELECT current_setting('jit')":
+            return _Result([self.jit])
+        if sql.startswith("SELECT set_config('jit',"):
+            self.jit = params["value"] if params else "off"
+            return _Result([self.jit])
         if sql == "SHOW transaction_isolation":
             return _Result([self.isolation])
         if "FOR KEY SHARE" in sql:
@@ -271,3 +277,28 @@ def test_unprotected_flow_still_requires_the_bounded_full_reference_check():
 def test_coverage_endpoint_expansion_obeys_the_existing_request_budget():
     with pytest.raises(RuntimeError, match="reference_budget_exceeded"):
         lock_canonical_raw_references(_CoverageSession(), [_flow()], max_mapping_rows=1)
+
+
+
+@pytest.mark.parametrize("prior", ["on", "off"])
+@pytest.mark.parametrize("kind", ["book", "flow"])
+def test_jit_override_only_covers_the_hot_hold_query(kind, prior, monkeypatch):
+    session = _BookSession(_book_mappings(), protected=True) if kind == "book" else _CoverageSession()
+    session.jit = prior
+    execute = session.execute
+    seen = []
+
+    def checked(statement, params=None):
+        sql = str(statement)
+        if "market.fact_hot_payloads" in sql:
+            seen.append(session.jit)
+        elif "jit" not in sql:
+            assert session.jit == prior
+        return execute(statement, params)
+
+    monkeypatch.setattr(session, "execute", checked)
+    lock_canonical_raw_references(session, [_book() if kind == "book" else _flow()])
+    assert seen == ["off"]
+    assert session.jit == prior
+    settings = [sql for sql, _ in session.statements if "set_config('jit'" in sql]
+    assert len(settings) == (2 if prior == "on" else 0)

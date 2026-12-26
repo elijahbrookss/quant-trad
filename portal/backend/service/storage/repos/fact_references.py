@@ -14,6 +14,8 @@ from sqlalchemy import text
 
 from market_data.canonical_storage import LEGACY_MATERIAL_EVIDENCE_KEYS
 
+from .fact_derived_admission import _transaction_local_jit_disabled
+
 
 RAW_REFERENCE_MAPPING_LIMIT = 50_000
 
@@ -53,7 +55,9 @@ def _unverified_book_ranges(session, prefixes):
         return {}
     # Reading the hot parent retains relation locks through commit, so
     # reclamation cannot remove a hot holder between this check and publication.
-    protected = set(session.execute(text("""
+    # These two indexed existence probes can compile a large expression for
+    # every attached child. Restore JIT before prefix or mapping admission.
+    statement = text("""
         SELECT requested.request_key FROM jsonb_to_recordset(CAST(:prefixes AS jsonb))
             AS requested(request_key text,definition_id text,session_id text)
         WHERE EXISTS (SELECT 1 FROM market.fact_hot_payloads AS hot
@@ -63,7 +67,9 @@ def _unverified_book_ranges(session, prefixes):
                 jsonb_build_object('definition_id',requested.definition_id,'session_id',requested.session_id)))
                OR hot.provenance @> jsonb_build_object('_qt_depth_evidence',jsonb_build_object('source_position',
                 jsonb_build_object('definition_id',requested.definition_id,'session_id',requested.session_id))))
-    """), {"prefixes": json.dumps(list(prefixes.values()))}).scalars())
+    """)
+    with _transaction_local_jit_disabled(session):
+        protected = set(session.execute(statement, {"prefixes": json.dumps(list(prefixes.values()))}).scalars())
     ranges = {key: value for key, value in prefixes.items() if key not in protected}
     exact = [value for value in ranges.values() if value["provider_product_id"]]
     if exact:
@@ -90,7 +96,7 @@ def _held_trade_coverage_endpoints(session, coverages):
     """
     if not coverages:
         return []
-    return session.execute(text("""
+    statement = text("""
         SELECT requested.request_key,coverage.opening_raw_record_id,coverage.last_raw_record_id
         FROM jsonb_to_recordset(CAST(:coverages AS jsonb))
             AS requested(request_key text,interval_id text,revision bigint)
@@ -99,7 +105,9 @@ def _held_trade_coverage_endpoints(session, coverages):
         WHERE EXISTS (SELECT 1 FROM market.fact_hot_payloads AS coverage_holds
             WHERE coverage_holds.provenance @> jsonb_build_object('_qt_trade_flow_evidence',
                 jsonb_build_object('coverage_interval_id',coverage.interval_id)))
-    """), {"coverages": json.dumps(list(coverages.values()))}).mappings().all()
+    """)
+    with _transaction_local_jit_disabled(session):
+        return session.execute(statement, {"coverages": json.dumps(list(coverages.values()))}).mappings().all()
 
 
 def lock_canonical_raw_references(session, facts, *, max_mapping_rows=RAW_REFERENCE_MAPPING_LIMIT):
