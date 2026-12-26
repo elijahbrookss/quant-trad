@@ -94,6 +94,24 @@ logger = logging.getLogger(__name__)
 
 _BOOK_PREFIX_CHUNKS_PER_ATTEMPT = 4
 _BOOK_PREFIX_ATTEMPT_SECONDS = 20
+# Keep automatic snapshot requests below the six-disconnect / 15 minute
+# storm threshold, including during a prolonged exchange maintenance window.
+_PROJECTION_RESYNC_INTERVAL_SECONDS = 300.0
+
+
+@dataclass
+class _ProjectionResync:
+    """Event-loop handoff from the last acknowledged segment of this stream."""
+
+    requested_epoch: int | None = None
+    retry_at: float = 0.0
+
+    def take(self, epoch: int, now: float) -> bool:
+        if self.requested_epoch != epoch or now < self.retry_at:
+            return False
+        self.requested_epoch = None
+        self.retry_at = now + _PROJECTION_RESYNC_INTERVAL_SECONDS
+        return True
 
 
 @dataclass(frozen=True)
@@ -288,7 +306,9 @@ class ContinuousProjectionAdapter(Protocol):
         self,
         runtime: "ContinuousStreamRuntime",
         **kwargs: Any,
-    ) -> None:
+    ) -> bool | None:
+        """Return True to request resynchronization after segment acknowledgement."""
+
         ...
 
     def begin_recovery(
@@ -419,8 +439,8 @@ class CoinbaseLevel2BookProjectionAdapter:
         self,
         runtime: "ContinuousStreamRuntime",
         **kwargs: Any,
-    ) -> None:
-        runtime._finalize_level2_segment(**kwargs)
+    ) -> bool:
+        return runtime._finalize_level2_segment(**kwargs)
 
     def begin_recovery(
         self,
@@ -676,8 +696,10 @@ class ContinuousStreamRuntime:
             "quality_events": 0,
             **active_projection.counters(),
         }
+        resync = _ProjectionResync()
         finalizer = asyncio.create_task(
             self._finalizer_loop(
+                resync=resync,
                 claim=claim,
                 queue=queue,
                 object_store=object_store,
@@ -869,6 +891,26 @@ class ContinuousStreamRuntime:
                         ):
                             disconnect_reason = "invalid_stream_evidence"
                             invalid_stream_state = True
+                            break
+                        # Act only after spooling this frame. A pending receive
+                        # is never cancelled to satisfy projection feedback.
+                        if (
+                            policy.reconnect.enabled
+                            and resync.take(connection_epoch, now_monotonic)
+                            and not stop_requested()
+                        ):
+                            disconnect_reason = "projection_resync_required"
+                            invalid_stream_state = True
+                            logger.warning(
+                                "continuous_collector_projection_resync | "
+                                "definition_id=%s session_id=%s connection_epoch=%s "
+                                "projection=%s reason=%s",
+                                definition_id,
+                                claim.session_id,
+                                connection_epoch,
+                                active_projection.projection_id,
+                                disconnect_reason,
+                            )
                             break
                 except asyncio.CancelledError:
                     raise
@@ -1825,6 +1867,7 @@ class ContinuousStreamRuntime:
     async def _finalizer_loop(
         self,
         *,
+        resync: _ProjectionResync,
         claim: StreamClaim,
         queue: asyncio.Queue[_SegmentCheckpoint | None],
         object_store: FilesystemRawArchiveObjectStore,
@@ -1839,7 +1882,7 @@ class ContinuousStreamRuntime:
             try:
                 if checkpoint is None:
                     return
-                await asyncio.to_thread(
+                needs_resync = await asyncio.to_thread(
                     projection.finalize_segment,
                     self,
                     claim=claim,
@@ -1849,6 +1892,13 @@ class ContinuousStreamRuntime:
                     event_writer=event_writer,
                     states=states,
                     counters=counters,
+                )
+                # One FIFO finalizer per stream. A newer healthy segment
+                # supersedes an unconsumed request, even during cooldown.
+                resync.requested_epoch = (
+                    checkpoint.segment.connection_epoch
+                    if needs_resync and not checkpoint.terminal
+                    else None
                 )
             finally:
                 queue.task_done()
@@ -1864,7 +1914,7 @@ class ContinuousStreamRuntime:
         states: dict[int, _EpochProjectionState],
         counters: dict[str, int],
         preserve_existing_fact_clocks: bool = False,
-    ) -> None:
+    ) -> bool:
         """Archive and incrementally reduce one continuous Level 2 segment."""
 
         segment = checkpoint.segment
@@ -2224,6 +2274,12 @@ class ContinuousStreamRuntime:
                 connection_epoch=connection_epoch,
                 claim=claim,
             )
+        # Control-only startup segments can precede the first book event.
+        # Once updates arrive, a missing snapshot also needs resynchronization.
+        return (
+            state.book_last_position is not None
+            and reducer.lifecycle is not BookLifecycle.VALID
+        )
 
     def _finalize_trade_segment(
         self,

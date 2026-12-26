@@ -521,3 +521,142 @@ def test_activation_restarts_atomic_copy_across_dependency_kind_and_batch_bounda
             ORDER BY target_kind,target_id
         """), {"id": prep["manifest_id"]}).mappings().all()
     assert copied == sorted(dependencies, key=lambda d: (d["target_kind"], d["target_id"]))
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("lose_fence", [False, True])
+def test_new_claim_lease_starts_after_holds_without_reclaiming_a_lost_fence(
+        storage, tmp_path, monkeypatch, lose_fence):
+    # Advance only the private preparation past its original lease. This
+    # exercises an overlong hold write without sleeping or altering DB clocks.
+    from sqlalchemy import event
+
+    expired = []
+
+    def expire(conn, cursor, statement, *_):
+        if expired or not statement.strip().startswith(
+                "INSERT INTO market.fact_archive_preparation_dependencies"):
+            return
+        expired.append(conn.execute(text("""
+            UPDATE market.fact_archive_preparations
+            SET lease_expires_at=clock_timestamp()-interval '1 second'
+            WHERE state='building' RETURNING id
+        """)).scalar_one())
+        if lose_fence:
+            conn.execute(text("""
+                UPDATE market.fact_archive_preparations SET fence=fence+1 WHERE id=:id
+            """), {"id": expired[0]})
+
+    dependencies = [{"target_kind": "raw_manifest", "target_id": "hold",
+                     "object_key": "objects/hold", "object_sha256": "a" * 64}]
+    engine = storage.database._engine
+    event.listen(engine, "after_cursor_execute", expire)
+    try:
+        if lose_fence:
+            with pytest.raises(RuntimeError, match="preparation_fence_lost"):
+                _unfinished_generation(storage, tmp_path, monkeypatch, dependencies=dependencies)
+        else:
+            archive, day, _, claim = _unfinished_generation(
+                storage, tmp_path, monkeypatch, dependencies=dependencies)
+    finally:
+        event.remove(engine, "after_cursor_execute", expire)
+    assert len(expired) == 1
+    with storage.database.session() as session:
+        persisted = session.execute(text("""
+            SELECT fence, lease_expires_at, lease_expires_at > clock_timestamp() AS live
+            FROM market.fact_archive_preparations WHERE id=:id
+        """), {"id": expired[0]}).one_or_none()
+        count = session.scalar(text("""
+            SELECT count(*) FROM market.fact_archive_preparation_dependencies
+            WHERE preparation_id=:id
+        """), {"id": expired[0]})
+    if lose_fence:
+        assert persisted is None and count == 0
+        return
+    assert persisted.live and persisted.fence == 1 and count == 1
+    assert persisted.lease_expires_at == claim["preparation"]["lease_expires_at"]
+    ready = archive._generation.stage(
+        day=day, claim=claim, alias_batch_rows=128, dependency_batch_rows=128)
+    assert ready["state"] == "ready"
+
+
+@pytest.mark.db
+def test_same_owner_cannot_revive_expired_visible_fence(storage, tmp_path, monkeypatch):
+    archive, day, plan, original = _unfinished_generation(storage, tmp_path, monkeypatch)
+    writer = archive._generation
+    prep = original["preparation"]
+    assert writer.release(day=day, preparation_id=prep["id"], fence=prep["fence"])
+    claim = writer.claim(day=day, page_ordinal=plan["page_ordinal"], manifest=plan["manifest"],
+                         series_catalog=plan["series"], dependencies=plan["dependencies"],
+                         aliases=plan["aliases"], canonical_dependencies=plan["canonical_dependencies"])
+    assert claim["preparation"]["fence"] == prep["fence"] + 1
+    with pytest.raises(RuntimeError, match="preparation_fence_lost"):
+        writer._stage_batch(day=day, preparation=prep, catalog_kind="aliases",
+                            ordinal=0, rows=original["aliases"])
+    ready = writer.stage(day=day, claim=claim, alias_batch_rows=128, dependency_batch_rows=128)
+    assert writer.mark_ready(day=day, preparation=claim["preparation"]) == ready
+    with pytest.raises(RuntimeError, match="preparation_fence_lost"):
+        writer.mark_ready(day=day, preparation=prep)
+    with pytest.raises(RuntimeError, match="preparation_not_activatable"):
+        writer.activate(day=day, preparation_id=prep["id"], fence=prep["fence"])
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("cancel_at", [2, 5], ids=["before-second-hold-group", "before-commit"])
+def test_hold_budget_cancellation_rolls_back_then_retries_exactly(
+        storage, tmp_path, monkeypatch, cancel_at):
+    from portal.backend.service.storage.repos.fact_archive_generation import ArchiveGenerationCoordinator
+
+    # Three hold groups, then a check before and after issuing the lease.
+    checks = 0
+    claim = ArchiveGenerationCoordinator.claim
+
+    def interrupt():
+        nonlocal checks
+        checks += 1
+        if checks == cancel_at:
+            raise TimeoutError("claim budget exhausted")
+
+    def interrupt_then_retry(writer, **inputs):
+        with monkeypatch.context() as patch:
+            patch.setattr(writer, "check_budget", interrupt)
+            with pytest.raises(TimeoutError, match="claim budget exhausted"):
+                claim(writer, **inputs)
+        with storage.database.session() as session:
+            assert session.scalar(text("SELECT count(*) FROM market.fact_archive_preparations")) == 0
+            assert session.scalar(text("SELECT count(*) FROM market.fact_archive_preparation_dependencies")) == 0
+        return claim(writer, **inputs)
+
+    monkeypatch.setattr(ArchiveGenerationCoordinator, "claim", interrupt_then_retry)
+    dependencies = [{"target_kind": "raw_manifest", "target_id": f"hold-{i:04d}",
+                     "object_key": f"raw/{i}", "object_sha256": f"{i:064x}"} for i in range(257)]
+    _, _, _, result = _unfinished_generation(storage, tmp_path, monkeypatch, dependencies=dependencies)
+    assert checks == cancel_at and result["preparation"]["generation"] == 1
+    with storage.database.session() as session:
+        holds = session.execute(text("""
+            SELECT target_kind,target_id,object_key,object_sha256 FROM market.fact_archive_preparation_dependencies
+            WHERE preparation_id=:id ORDER BY target_id
+        """), {"id": result["preparation"]["id"]}).mappings().all()
+        assert holds == dependencies
+
+
+@pytest.mark.db
+def test_visible_lease_expiration_inside_receipt_batch_rolls_back(storage, tmp_path, monkeypatch):
+    archive, day, _, claim = _unfinished_generation(storage, tmp_path, monkeypatch)
+    writer = archive._generation
+    stage_batch = writer._stage_batch_in_session
+
+    def expire(**kwargs):
+        inserted = stage_batch(**kwargs)
+        kwargs["session"].execute(text("""
+            UPDATE market.fact_archive_preparations SET lease_expires_at=clock_timestamp()
+            WHERE id=:id
+        """), {"id": kwargs["row"]["id"]})
+        return inserted
+
+    monkeypatch.setattr(writer, "_stage_batch_in_session", expire)
+    with pytest.raises(RuntimeError, match="preparation_fence_lost"):
+        writer.stage(day=day, claim=claim, alias_batch_rows=128, dependency_batch_rows=128)
+    with storage.database.session() as session:
+        assert session.scalar(text("SELECT count(*) FROM market.fact_archive_catalog_batches")) == 0
+        assert session.scalar(text("SELECT count(*) FROM market.fact_archive_prepared_material_aliases")) == 0

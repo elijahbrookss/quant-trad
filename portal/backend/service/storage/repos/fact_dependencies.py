@@ -456,24 +456,13 @@ def _checkpoint_source_groups(session, identities, max_objects, check_budget, *,
         locations = session.execute(text(
             "SELECT id,storage_day FROM market.fact_identities WHERE id=ANY(:ids)"
         ), {"ids": batch}).mappings().all()
-        found = {row["id"] for row in locations}
-        missing = set(batch) - found
-        if len(locations) != len(found) or (missing and cold is None):
+        # Retired days drop their headers before asynchronous identity
+        # cleanup. An identity gives a routing day, not proof of a header.
+        days = {row["id"]: row["storage_day"] for row in locations}
+        if len(locations) != len(days) or not days.keys() <= set(batch):
             raise RuntimeError("canonical_checkpoint_source_identity_coverage_invalid")
-        if missing:
-            for identity, location in cold.locations_by_ids(session, sorted(missing)).items():
-                manifest = location.manifest
-                previous = manifests.setdefault(manifest.manifest_id, manifest)
-                if previous != manifest:
-                    raise RuntimeError("canonical_checkpoint_source_archive_catalog_conflict")
-                if len(manifests) > max_objects:
-                    raise RuntimeError("canonical_checkpoint_source_object_budget_exceeded")
-                groups[manifest.manifest_id].append(identity)
-                authoritative_manifests.add(manifest.manifest_id)
-        if not locations:
-            continue
         rows = session.execute(text("""
-            SELECT source.id AS requested_id, hot.id AS hot_id, manifests.*
+            SELECT source.id AS requested_id, source.storage_day AS requested_day, hot.id AS hot_id, manifests.*
             FROM market.fact_versions AS source
             LEFT JOIN market.fact_hot_payloads AS hot
               ON hot.storage_day=source.storage_day AND hot.id=source.id
@@ -483,10 +472,28 @@ def _checkpoint_source_groups(session, identities, max_objects, check_budget, *,
              AND (manifests.last_commit_seq,manifests.last_id)>=(source.market_commit_seq,source.id)
             WHERE source.id=ANY(:ids) AND source.storage_day=ANY(:days)
             ORDER BY source.id,manifests.page_ordinal LIMIT :limit
-        """), {"ids": sorted(found), "days": sorted({row["storage_day"] for row in locations}),
-               "limit": len(found) + 1}).mappings().all()
-        if len(rows) != len(found) or {row["requested_id"] for row in rows} != found:
+        """), {"ids": sorted(days), "days": sorted(set(days.values())),
+               "limit": len(days) + 1}).mappings().all() if days else []
+        found = {row["requested_id"] for row in rows}
+        if (len(rows) != len(found) or not found <= days.keys()
+                or any(row["requested_day"] != days[row["requested_id"]] for row in rows)):
             raise RuntimeError("canonical_checkpoint_source_archive_coverage_invalid")
+        missing = set(batch) - found
+        if missing:
+            if cold is None:
+                raise RuntimeError("canonical_checkpoint_source_identity_coverage_invalid")
+            claims = cold.placement_claims(session, sorted(missing), expected_staged_days=days)
+            if claims.keys() != missing:
+                raise RuntimeError("canonical_checkpoint_source_identity_coverage_invalid")
+            for identity, (location, _) in claims.items():
+                manifest = location.manifest
+                previous = manifests.setdefault(manifest.manifest_id, manifest)
+                if previous != manifest:
+                    raise RuntimeError("canonical_checkpoint_source_archive_catalog_conflict")
+                if len(manifests) > max_objects:
+                    raise RuntimeError("canonical_checkpoint_source_object_budget_exceeded")
+                groups[manifest.manifest_id].append(identity)
+                authoritative_manifests.add(manifest.manifest_id)
         for row in rows:
             if row["hot_id"] is not None:
                 groups[None].append(row["requested_id"])

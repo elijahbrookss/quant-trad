@@ -123,7 +123,8 @@ def test_every_revision_checks_validity_not_just_latest_position():
         admission.verify_book_metadata_and_checkpoints(session, rows=rows, object_store=None, byte_verifier=None, max_objects=10)
 
 
-@pytest.mark.parametrize("mode", ["valid", "state", "missing", "scope", "raw_mapping", "additional"])
+@pytest.mark.parametrize("mode", ["valid", "state", "missing", "scope", "raw_mapping", "additional",
+                                 "cold", "cold_future_known", "cold_future_commit"])
 def test_checkpoint_requires_exact_canonical_state_as_well_as_valid_bytes(monkeypatch, mode):
     row = {**_source(), "market_commit_seq": 12}
     opening = {"series_id": 1, "status": "open_valid", "reconstruction_version": admission.BOOK_RECONSTRUCTION_VERSION,
@@ -148,17 +149,28 @@ def test_checkpoint_requires_exact_canonical_state_as_well_as_valid_bytes(monkey
             return SimpleNamespace(scalar_one=lambda: 0 if mode == "raw_mapping" else 1)
         assert "market_commit_seq<=:seq AND known_at<=:known_at" in sql
         assert params["known_at"] == BASE and params["seq"] == 12
-        return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [] if mode == "missing" else [row["id"]]))
+        ids = [] if mode == "missing" or mode.startswith("cold") else [row["id"]]
+        return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: ids))
     restored = []
     verified = []
     monkeypatch.setattr(admission, "restore_book_checkpoint_parquet", lambda *args, **kwargs: restored.append(kwargs["expected"]["id"]))
     roots = [row]
     decoded = []
-    if mode == "additional":
+    if mode == "additional" or mode.startswith("cold"):
         root = deepcopy(row)
         root["id"] = "root"
         root["provenance"]["_qt_l2_evidence"]["receive_ordinal"] = 4
         roots = [root]
+        if mode.startswith("cold"):
+            catalog = SimpleNamespace(key_candidate_ids=lambda *a, **kw: [row["id"]])
+            monkeypatch.setattr(admission, "_cold_enabled", lambda _: True)
+            monkeypatch.setattr(admission.PostgresCanonicalFactStorageRepository, "cold_history",
+                                lambda *_: catalog)
+            if mode == "cold_future_known":
+                row["known_at"] += timedelta(microseconds=1)
+            if mode == "cold_future_commit":
+                row["market_commit_seq"] += 1
+
         def grouped(_session, identities, **kwargs):
             assert identities == [row["id"]]
             assert kwargs["max_logical_bytes"] == 64 * 1024**2
@@ -167,11 +179,11 @@ def test_checkpoint_requires_exact_canonical_state_as_well_as_valid_bytes(monkey
         monkeypatch.setattr(admission, "record_from_storage_row", lambda source: decoded.append(source["id"]))
     kwargs = dict(rows=roots, object_store=SimpleNamespace(local_path=lambda key: key), max_objects=10,
                   byte_verifier=SimpleNamespace(verify=lambda *args, **kwargs: verified.append(args)))
-    if mode in {"valid", "additional"}:
+    if mode in {"valid", "additional", "cold"}:
         objects, sources = admission.verify_book_metadata_and_checkpoints(SimpleNamespace(execute=execute), **kwargs)
         assert sources == [row] and objects[0]["target_id"] == "checkpoint"
         assert restored == ["checkpoint"] and len(verified) == 1
-        assert decoded == ([row["id"]] if mode == "additional" else [])
+        assert decoded == ([row["id"]] if mode != "valid" else [])
     else:
         with pytest.raises(RuntimeError, match="canonical_book_checkpoint_source_"):
             admission.verify_book_metadata_and_checkpoints(SimpleNamespace(execute=execute), **kwargs)
@@ -227,10 +239,13 @@ class _CheckpointSources:
             if self.coverage == "identity":
                 rows.pop()
         elif "AS requested_id" in sql:
-            rows = [{"requested_id": identity, "hot_id": identity if identity in self.hot else None,
+            rows = [{"requested_id": identity, "requested_day": BASE.date(),
+                     "hot_id": identity if identity in self.hot else None,
                      "id": None if identity in self.hot else self.page_for[identity]} for identity in ids]
             if self.coverage == "ambiguous":
                 rows.append(dict(rows[0]))
+            elif self.coverage == "wrong_day":
+                rows[0]["requested_day"] += timedelta(days=1)
             elif self.coverage == "missing":
                 rows[0]["id"] = None
         elif "coalesce(sum" in sql:
@@ -414,13 +429,32 @@ def test_checkpoint_sparse_cache_bounds_and_deterministic_disposal():
     assert cache.get(two, ["b"]) is None
 
 
-@pytest.mark.parametrize("coverage", ["identity", "ambiguous", "missing"])
+@pytest.mark.parametrize("coverage", ["identity", "ambiguous", "missing", "wrong_day"])
 def test_checkpoint_groups_refuse_missing_or_ambiguous_placement_before_read(monkeypatch, coverage):
     fixture = _CheckpointSources()
     fixture.coverage = coverage
     with pytest.raises(RuntimeError, match="canonical_checkpoint_source_.*coverage_invalid"):
         _checkpoint_reader(monkeypatch, fixture)
     assert fixture.calls == fixture.verified == []
+
+
+@pytest.mark.parametrize("mode", ["duplicate", "wrong_day", "direct"])
+def test_residual_identity_rejects_wrong_or_ambiguous_cold_placement(monkeypatch, mode):
+    from portal.backend.service.storage.repos import cold_history
+
+    day = BASE.date()
+    page = SimpleNamespace(manifest_id="page", row_count=1)
+    row = {"requested_id": "source", "ordinal": 0, "row_hash": bytes(32),
+           "staged_storage_day": None if mode == "direct" else day}
+    rows = [row, row] if mode == "duplicate" else [row]
+    if mode == "wrong_day":
+        row["staged_storage_day"] += timedelta(days=1)
+    catalog = cold_history.PostgresColdHistory(reader=None)
+    monkeypatch.setattr(catalog, "_location_rows", lambda *_args, **_kwargs: rows)
+    monkeypatch.setattr(cold_history, "_manifest", lambda _row: page)
+    error = "exact_identity_ambiguous" if mode == "duplicate" else "locator_storage_day_mismatch"
+    with pytest.raises(RuntimeError, match=error):
+        catalog.placement_claims(None, ["source"], expected_staged_days={"source": day})
 
 
 @pytest.mark.parametrize("mode", ["single_page", "retained_rows", "object_budget", "cancelled", "identity_changed"])

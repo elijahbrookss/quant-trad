@@ -247,28 +247,23 @@ class ArchiveGenerationCoordinator:
                         )
                     row = None
                 else:
-                    if row["owner_token_hash"] != self.owner_token_hash:
-                        claimed = session.execute(text("""
-                            UPDATE market.fact_archive_preparations
-                            SET owner_token_hash=:owner, fence=fence+1,
-                                lease_expires_at=clock_timestamp()+(:lease || ' seconds')::interval,
-                                updated_at=clock_timestamp()
-                            WHERE id=:id AND lease_expires_at <= clock_timestamp()
-                            RETURNING *
-                        """), {"id": row["id"], "owner": self.owner_token_hash,
-                               "lease": str(self.lease_seconds)}).mappings().one_or_none()
-                        if claimed is None:
-                            raise RuntimeError(
-                                f"canonical_archive_preparation_busy: preparation_id={row['id']}"
-                            )
-                        row = claimed
-                    else:
-                        row = session.execute(text("""
-                            UPDATE market.fact_archive_preparations
-                            SET lease_expires_at=clock_timestamp()+(:lease || ' seconds')::interval,
-                                updated_at=clock_timestamp()
-                            WHERE id=:id RETURNING *
-                        """), {"id": row["id"], "lease": str(self.lease_seconds)}).mappings().one()
+                    # A visible expired lease always gets a new fence, even
+                    # when this same repository object is claiming it again.
+                    existing_id = row["id"]
+                    row = session.execute(text("""
+                        UPDATE market.fact_archive_preparations
+                        SET owner_token_hash=:owner,
+                            fence=fence+CASE WHEN lease_expires_at <= clock_timestamp() THEN 1 ELSE 0 END,
+                            lease_expires_at=clock_timestamp()+(:lease || ' seconds')::interval,
+                            updated_at=clock_timestamp()
+                        WHERE id=:id AND (owner_token_hash=:owner OR lease_expires_at <= clock_timestamp())
+                        RETURNING *
+                    """), {"id": existing_id, "owner": self.owner_token_hash,
+                           "lease": str(self.lease_seconds)}).mappings().one_or_none()
+                    if row is None:
+                        raise RuntimeError(
+                            f"canonical_archive_preparation_busy: preparation_id={existing_id}"
+                        )
                     return {"preparation": dict(row), "aliases": aliases,
                             "canonical_dependencies": canonical_dependencies}
             generation = int(session.execute(text("""
@@ -276,33 +271,52 @@ class ArchiveGenerationCoordinator:
                 WHERE storage_day=:day AND page_ordinal=:page_ordinal
             """), {"day": day, "page_ordinal": page_ordinal}).scalar_one())
             preparation_id = archive_preparation_id(manifest.manifest_id, generation)
-            row = session.execute(text("""
+            session.execute(text("""
                 INSERT INTO market.fact_archive_preparations
                     (id,manifest_id,storage_day,page_ordinal,generation,state,fence,
                      owner_token_hash,lease_expires_at,verifier_version,source_binding_hash,
                      manifest_descriptor,series_catalog,alias_count,canonical_dependency_count,
                      alias_root,canonical_dependency_root)
                 VALUES (:id,:manifest_id,:day,:page_ordinal,:generation,'building',1,
-                        :owner,clock_timestamp()+(:lease || ' seconds')::interval,:verifier,
+                        :owner,clock_timestamp(),:verifier,
                         :binding,CAST(:descriptor AS jsonb),CAST(:series AS jsonb),
                         :alias_count,:dependency_count,:alias_root,:dependency_root)
-                RETURNING *
             """), {
                 "id": preparation_id, "manifest_id": manifest.manifest_id, "day": day,
                 "page_ordinal": page_ordinal, "generation": generation,
-                "owner": self.owner_token_hash, "lease": str(self.lease_seconds),
+                "owner": self.owner_token_hash,
                 "verifier": self.verifier_version, "binding": source_binding_hash,
                 "descriptor": canonical_json(descriptor), "series": canonical_json(series_catalog),
                 "alias_count": len(aliases), "dependency_count": len(canonical_dependencies),
                 "alias_root": alias_root, "dependency_root": dependency_root,
-            }).mappings().one()
+            })
             self._owner_settings(session, preparation_id, 1)
-            for dependency in dependencies:
-                session.execute(text("""
+            for start in range(0, len(dependencies), 128):
+                self._budget()
+                holds = dependencies[start:start + 128]
+                inserted = session.execute(text("""
                     INSERT INTO market.fact_archive_preparation_dependencies
                         (preparation_id,target_kind,target_id,object_key,object_sha256)
-                    VALUES (:preparation_id,:target_kind,:target_id,:object_key,:object_sha256)
-                """), {"preparation_id": preparation_id, **dependency})
+                    SELECT :id,hold.target_kind,hold.target_id,hold.object_key,hold.object_sha256
+                    FROM jsonb_to_recordset(CAST(:holds AS jsonb)) AS hold(
+                        target_kind text,target_id text,object_key text,object_sha256 text)
+                """), {"id": preparation_id, "holds": canonical_json(holds)})
+                if inserted.rowcount != len(holds):
+                    raise RuntimeError("canonical_archive_prepared_insert_count_mismatch")
+            self._budget()
+            # Only this transaction can see the new preparation. Start its
+            # first usable lease after every hold, just before publication.
+            row = session.execute(text("""
+                UPDATE market.fact_archive_preparations
+                SET lease_expires_at=clock_timestamp()+(:lease || ' seconds')::interval,
+                    updated_at=clock_timestamp()
+                WHERE id=:id AND state='building' AND fence=1 AND owner_token_hash=:owner
+                RETURNING *
+            """), {"id": preparation_id, "owner": self.owner_token_hash,
+                   "lease": str(self.lease_seconds)}).mappings().one_or_none()
+            if row is None:
+                raise RuntimeError("canonical_archive_preparation_fence_lost")
+            self._budget()
             return {"preparation": dict(row), "aliases": aliases,
                     "canonical_dependencies": canonical_dependencies}
 
@@ -404,9 +418,14 @@ class ArchiveGenerationCoordinator:
                     refreshed = session.execute(text("""
                         UPDATE market.fact_archive_preparations
                         SET lease_expires_at=clock_timestamp()+(:lease || ' seconds')::interval,
-                            updated_at=clock_timestamp() WHERE id=:id
+                            updated_at=clock_timestamp()
+                        WHERE id=:id AND owner_token_hash=:owner AND fence=:fence
+                          AND state='building' AND lease_expires_at > clock_timestamp()
                         RETURNING lease_expires_at
-                    """), {"id": row["id"], "lease": str(self.lease_seconds)}).scalar_one()
+                    """), {"id": row["id"], "lease": str(self.lease_seconds),
+                           "owner": self.owner_token_hash, "fence": row["fence"]}).scalar_one_or_none()
+                    if refreshed is None:
+                        raise RuntimeError("canonical_archive_preparation_fence_lost")
                     row = dict(row)
                     row["lease_expires_at"] = refreshed
                 outcomes.append((ordinal, len(rows), inserted, perf_counter() - started))
@@ -474,13 +493,13 @@ class ArchiveGenerationCoordinator:
                 "SELECT * FROM market.fact_archive_preparations WHERE id=:id FOR UPDATE"
             ), {"id": preparation["id"]}).mappings().one()
             self._require_day(row, day)
-            if row["state"] == "ready":
-                return dict(row)
             now = session.execute(text("SELECT clock_timestamp()")).scalar_one()
-            if (row["state"] != "building" or row["fence"] != preparation["fence"]
+            if (row["state"] not in {"building", "ready"} or row["fence"] != preparation["fence"]
                     or row["owner_token_hash"] != self.owner_token_hash
                     or row["lease_expires_at"] <= now):
                 raise RuntimeError("canonical_archive_preparation_fence_lost")
+            if row["state"] == "ready":
+                return dict(row)
             receipts = session.execute(text("""
                 SELECT catalog_kind,batch_ordinal,row_count,first_key,last_key,content_hash
                 FROM market.fact_archive_catalog_batches WHERE preparation_id=:id

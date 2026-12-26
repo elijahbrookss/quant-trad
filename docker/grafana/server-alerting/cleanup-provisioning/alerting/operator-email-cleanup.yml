@@ -5,6 +5,8 @@ deleteRules:
     uid: qt-database-unavailable
   - orgId: 1
     uid: qt-collector-reconnect-storm
+  - orgId: 1
+    uid: qt-collector-book-invalid
 
 deleteContactPoints:
   - orgId: 1

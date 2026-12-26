@@ -579,6 +579,7 @@ def test_alert_preview_cleanup_deletes_preview_only_grafana_resources() -> None:
     assert cleanup["deleteRules"] == [
         {"orgId": 1, "uid": "qt-database-unavailable"},
         {"orgId": 1, "uid": "qt-collector-reconnect-storm"},
+        {"orgId": 1, "uid": "qt-collector-book-invalid"},
     ]
 
 

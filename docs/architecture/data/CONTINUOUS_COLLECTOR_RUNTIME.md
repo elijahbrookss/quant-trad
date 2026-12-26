@@ -203,6 +203,22 @@ Malformed Level 2 update arrays and empty update events remain explicit
 `decode_error` evidence rather than being silently reinterpreted as snapshots
 or no-ops.
 
+When an acknowledged live segment ends with an invalid Level 2 book or
+updates awaiting an initial snapshot, the projection requests a fresh
+snapshot through the existing reconnect path. Control-only startup segments
+do not trigger this request.
+Only the active connection epoch can act on its request, with reconnect
+enabled and after the current frame is spooled. A later acknowledged valid
+segment withdraws a pending request. Terminal and recovery segments cannot
+request reconnects. The runtime records `projection_resync_required`, seals
+the tail and retains the disconnect boundary. Only a fresh complete snapshot
+can restore coverage. Updates across the invalid interval remain suppressed.
+
+A running stream limits these requests to one per five minutes, below the
+six-disconnect storm threshold over fifteen minutes. Capture and lease
+renewal continue during that guard. Transport failures still follow their
+own reconnect policy.
+
 Operator telemetry joins each Level 2 definition to its disposable current
 reconstruction lifecycle. Fresh provider heartbeats therefore cannot make an
 invalid book projection appear healthy: the individual feed remains delayed
