@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 @contextmanager
 def _transaction_local_jit_disabled(session):
-    """Disable JIT only for the measured material-candidate query scope.
+    """Disable JIT only for a measured canonical admission query scope.
 
     PostgreSQL applies ``SET LOCAL`` to the transaction, so restore the exact
     caller value before any other statement can reuse this pooled connection.
