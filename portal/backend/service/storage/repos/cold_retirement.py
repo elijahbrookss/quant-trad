@@ -38,7 +38,7 @@ def stage_retirement_pages(session, archive, day, *, admission=None):
         WHERE old.storage_day=:day AND NOT EXISTS (
             SELECT FROM market.cold_fact_pages AS cold WHERE cold.id=old.id
         )
-        ORDER BY old.page_ordinal LIMIT 1
+        ORDER BY old.page_ordinal LIMIT 2
     """), {"day": day}).mappings().all()
     if not sources:
         return None
@@ -55,7 +55,8 @@ def stage_retirement_pages(session, archive, day, *, admission=None):
     check_resources()
     archive._check_budget()
     return {"status": "cold_page_admitted", "storage_day": day,
-            "manifest_id": page.manifest_id, "page_count": 1, "row_count": page.row_count}
+            "manifest_id": page.manifest_id, "page_count": 1, "row_count": page.row_count,
+            "last_hidden_page": len(sources) == 1}
 
 
 def verify_cold_day_locators(session, day, expected_rows, *, check_budget):
