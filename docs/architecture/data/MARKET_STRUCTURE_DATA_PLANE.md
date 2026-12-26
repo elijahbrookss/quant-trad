@@ -1571,6 +1571,16 @@ eligible. New input can still correct a closed second. Candidates preserve
 the existing input watermark and do not prove delivery or establish when a
 consumer observed them.
 
+A receipt owner can supply its own transaction and an empty output list to
+`ingest_market_state_features`. Source registration and the existing per-series
+writes then share that transaction. The list receives exact version IDs in
+canonical write order, including unchanged hot or cold versions. An empty
+selection leaves it empty. Discard the list on rollback. These IDs become
+durable only with the transaction. The caller must pin a unique decision
+before writing and return its saved result on retry. Replaying older feature
+values through the writer after a correction can create a new revision.
+This interface alone records no decision and opens no delivery path.
+
 Before enabling delivery, the producer must retain the actual decision
 boundaries and delivered BBO and depth revisions, and compute response from
 the exact trade, flow and book inputs available at its decision time.

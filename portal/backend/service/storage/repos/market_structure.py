@@ -5020,8 +5020,17 @@ class PostgresMarketStructureRepository:
         basis_facts: Iterable[BasisFeatureFact] = (),
         derivative_facts: Iterable[DerivativeStateFeatureFact] = (),
         response_facts: Iterable[ResponseFeatureFact] = (),
+        _session=None,
+        _resolved_ids: list[str] | None = None,
     ) -> FeatureIngestionOutcome:
-        """Persist one deterministic canonical market-state feature batch."""
+        """Persist one deterministic canonical market-state feature batch.
+
+        A caller owning the transaction can collect the exact output IDs
+        and commit its receipt atomically. Never reuse them on rollback.
+        """
+        if _resolved_ids is not None and (_session is None or _resolved_ids):
+            raise ValueError("market_feature_receipt_requires_fresh_transaction_output")
+        resolved = [] if _resolved_ids is not None else None
 
         typed_families = (
             (
@@ -5067,6 +5076,7 @@ class PostgresMarketStructureRepository:
             )
         derived_source_id = market_data_repo.register_source(
             DERIVED_MARKET_STATE_SOURCE,
+            _session=_session,
             lineage={
                 "schema_version": "market.derived_source_lineage.v1",
                 "authority": "QT deterministic market-state transforms",
@@ -5091,7 +5101,7 @@ class PostgresMarketStructureRepository:
         noop = 0
         max_commit_seq = 0
 
-        with db.session() as session:
+        with (db.session() if _session is None else nullcontext(_session)) as session:
             from .market_lifecycle import market_storage_lifecycle_repository
             market_storage_lifecycle_repository.acquire_publication_lock(session)
             bbo_rows = typed_families[0][1]
@@ -5200,6 +5210,7 @@ class PostgresMarketStructureRepository:
                         },
                         source_revision=DERIVED_MARKET_STATE_SOURCE.adapter_version,
                         allow_corrections=True,
+                        _resolved_ids=resolved,
                     )
                     if (
                         outcome.inserted_count
@@ -5215,6 +5226,10 @@ class PostgresMarketStructureRepository:
                     noop += outcome.noop_count
                     max_commit_seq = max(max_commit_seq, outcome.max_commit_seq)
 
+        if resolved is not None:
+            if len(resolved) != requested_count:
+                raise RuntimeError("market_feature_receipt_coverage_incomplete")
+            _resolved_ids.extend(resolved)
         return FeatureIngestionOutcome(
             inserted_count=inserted,
             noop_count=noop,

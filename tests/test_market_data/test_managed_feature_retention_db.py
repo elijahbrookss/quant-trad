@@ -245,3 +245,96 @@ def test_managed_response_keeps_named_and_intervening_inputs(storage, managed, t
     assert replay() == initial
     assert managed.service.replay_book_session(**scope) == original
     assert storage.repo.freeze_dataset([request]).dataset_hash == frozen.dataset_hash
+
+
+def _quote_inputs(storage, managed, tmp_path, monkeypatch):
+    """Two real inputs for one quote second, separated by a control-only span."""
+    from tests.test_market_data import test_continuous_l2_prefix_recovery_db as raw
+    from tests.test_market_data.test_source_only_book_db import SNAPSHOT, UPDATE, _capture
+
+    def capture(f, root):
+        for i, event in enumerate((SNAPSHOT, (2, "heartbeats", 0, None, []), (3, *UPDATE[1:]))):
+            with monkeypatch.context() as clock:
+                clock.setattr(raw, "BASE", BASE - timedelta(milliseconds=750 * i))
+                _capture(f, root, [event], ordinal=i, terminal=i == 2)
+
+    day, reader, _, _, _, scope = _prepare_day(storage, managed, tmp_path, monkeypatch, False, capture=capture)
+    # Certification must accompany real publication of the accepted bytes.
+    archive = PostgresCanonicalFactArchiveRepository(
+        database=storage.database, object_store=managed.store, temporary_directory=tmp_path / "staging")
+    assert _archive_day(archive, day)["status"] == "partition_verified"
+    _placement(monkeypatch, day + timedelta(days=1))
+    monkeypatch.setattr(market_structure, "canonical_fact_storage_repository", reader)
+    monkeypatch.setattr(market_structure, "market_data_repo", storage.repo)
+    ids = [storage.repo.register_series(instrument_id="storage-fixture", fact_type=name,
+                                       contract_version=version, timeframe_seconds=1)
+           for name, version in ((BBO_FACT_TYPE, BBO_FACT_VERSION), (DEPTH_FACT_TYPE, DEPTH_FACT_VERSION))]
+    _, valuation = unpack_book_contract(book_contract(managed.claim))
+
+    def project(cut):
+        states = [state for span in managed.service.certified_book_spans(**scope, delivery=cut)
+                  for state in span.states]
+        bbo, depth = derive_book_features(states, contract=valuation, bbo_series_id=ids[0],
+                                         depth_series_id=ids[1], computed_at=cut.computed_at)
+        return dict(bbo_facts=bbo, depth_facts=depth)
+
+    return day, archive, reader, ids, tuple(managed.service.certified_book_spans(**scope)), project
+
+
+def test_quote_write_and_exact_outputs_share_caller_transaction(storage, managed, tmp_path, monkeypatch):
+    from tests.test_market_data.test_book_delivery_range_db import _cut
+
+    day, archive, reader, ids, (first, control, changed), project = _quote_inputs(storage, managed, tmp_path, monkeypatch)
+    start, empty, revision = [project(c) for c in (_cut(first), _cut(control, first), _cut(changed, control))]
+
+    def write(inputs, *, abort=False):
+        versions = []
+        with storage.database.session() as session:
+            outcome = managed.repo.ingest_market_state_features(_session=session, _resolved_ids=versions, **inputs)
+            if abort:
+                raise RuntimeError("simulated receipt failure")
+        return versions, outcome.inserted_count, outcome.noop_count
+
+    def counts():
+        with storage.database.session() as session:
+            return session.execute(text("""
+                SELECT (SELECT count(*) FROM market.sources), (SELECT count(*) FROM market.ingestion_runs),
+                       (SELECT count(*) FROM market.fact_versions WHERE series_id=ANY(:ids))
+            """), {"ids": ids}).one()
+
+    initial = counts()
+    assert write(empty) == ([], 0, 0)
+    with pytest.raises(RuntimeError, match="simulated receipt failure"):
+        write(start, abort=True)
+    assert counts() == initial
+    with pytest.raises(ValueError, match="receipt_requires_fresh"):
+        managed.repo.ingest_market_state_features(_resolved_ids=[], **start)
+    original, written, ignored = write(start)
+    assert (len(set(original)), written, ignored) == (4, 4, 0)
+    assert write(start) == (original, 0, 4)
+    frozen = storage.repo.freeze_dataset([DatasetSeriesRequest(k, BASE, BASE + timedelta(seconds=3)) for k in ids])
+
+    def replay():
+        return {r.fact_version_id for k in ids for r in storage.repo.read_dataset_fact_revisions(
+            dataset_id=frozen.dataset_id, series_id=k)}
+
+    assert replay() == set(original)
+    current, written, ignored = write(revision)
+    assert (len(set(current)), written, ignored) == (4, 4, 0)
+    assert set(original).isdisjoint(current)
+    assert counts()[-1] == 8
+    reclaim = PostgresCanonicalFactReclamationRepository(archive_repository=archive, enabled=True)
+    assert reclaim.reclaim_partition(day, eligible_before=storage.today, execute=True)["status"] == "partition_reclaimed"
+    output_day = day + timedelta(days=1)
+    assert _archive_day(archive, output_day)["status"] == "partition_verified"
+    for _ in range(8):
+        result = reclaim.reclaim_partition(output_day, eligible_before=storage.today, execute=True)
+        if result["status"] != "cold_page_admitted":
+            break
+    assert result["status"] == "partition_reclaimed"
+    assert _physical(storage, output_day)["relation"] is None
+    assert write(revision) == (current, 0, 4)
+    assert replay() == set(original)
+    with storage.database.session() as session:
+        rows = reader.read_rows_by_ids(session, original + current)
+        assert [rows[key]["revision"] for key in original + current] == [1] * 4 + [2] * 4

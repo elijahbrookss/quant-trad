@@ -9,6 +9,7 @@ import re
 import uuid
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1720,8 +1721,9 @@ class PostgresMarketDataRepository:
         identity: SourceIdentity,
         *,
         lineage: Optional[Mapping[str, Any]] = None,
+        _session=None,
     ) -> int:
-        with db.session() as session:
+        with (db.session() if _session is None else nullcontext(_session)) as session:
             session.execute(
                 text(
                     """
@@ -2015,8 +2017,13 @@ class PostgresMarketDataRepository:
         ingestion_run_id: Optional[str] = None,
         allow_corrections: bool = True,
         collection_fence: Optional[Mapping[str, Any]] = None,
+        _resolved_ids: list[str] | None = None,
     ) -> IngestionOutcome:
-        """Persist non-book canonical Facts inside an existing transaction."""
+        """Persist non-book canonical Facts inside an existing transaction.
+
+        A receipt owner may collect the exact versions in canonical write
+        order, including no-ops. These IDs are provisional until commit.
+        """
 
         return self._ingest_facts_in_session(
             session,
@@ -2029,6 +2036,7 @@ class PostgresMarketDataRepository:
             allow_corrections=allow_corrections,
             collection_fence=collection_fence,
             require_l2_book=False,
+            _resolved_ids=_resolved_ids,
         )
 
     def ingest_l2_book_facts_in_session(
@@ -2085,6 +2093,7 @@ class PostgresMarketDataRepository:
         allow_corrections: bool,
         collection_fence: Optional[Mapping[str, Any]],
         require_l2_book: bool,
+        _resolved_ids: list[str] | None = None,
     ) -> IngestionOutcome:
         """Persist canonical Facts through an explicitly selected writer lane."""
 
@@ -2198,6 +2207,7 @@ class PostgresMarketDataRepository:
             rows=rows,
             allow_corrections=bool(allow_corrections),
             collection_fence=collection_fence,
+            _resolved_ids=_resolved_ids,
         )
 
     def ingest_candles(
@@ -2781,6 +2791,7 @@ class PostgresMarketDataRepository:
         collection_fence: Optional[Mapping[str, Any]] = None,
         require_same_source: bool = False,
         fill_missing_only: bool = False,
+        _resolved_ids: list[str] | None = None,
     ) -> IngestionOutcome:
         inserted_count = 0
         corrected_count = 0
@@ -2896,6 +2907,8 @@ class PostgresMarketDataRepository:
                     noop_count += 1
                     continue
                 if str(latest["row_hash"]) == fact.row_hash:
+                    if _resolved_ids is not None:
+                        _resolved_ids.append(latest["id"])
                     noop_count += 1
                     continue
                 if not allow_corrections:
@@ -2919,10 +2932,12 @@ class PostgresMarketDataRepository:
                     market_commit_seq=commit_seq, fact=fact, ingestion_run_id=run_id,
                 )
                 cold_batch.append(record_to_storage_row(record, series_dimensions=series_dimensions))
+                if _resolved_ids is not None:
+                    _resolved_ids.append(record.fact_version_id)
                 max_commit_seq = max(max_commit_seq, commit_seq)
                 latest_by_key[fact.observation_key] = {
-                    "source_id": source_id, "revision": revision, "row_hash": fact.row_hash,
-                    "market_commit_seq": commit_seq,
+                    "id": record.fact_version_id, "source_id": source_id, "revision": revision,
+                    "row_hash": fact.row_hash, "market_commit_seq": commit_seq,
                 }
                 if latest is None:
                     inserted_count += 1
@@ -3018,8 +3033,12 @@ class PostgresMarketDataRepository:
                 "quality": _json_text(fact.quality),
             })
             max_commit_seq = max(max_commit_seq, commit_seq)
-            latest_by_key[fact.observation_key] = {"source_id": source_id, "revision": revision, "row_hash": fact.row_hash,
-                                                  "market_commit_seq": commit_seq}
+            latest_by_key[fact.observation_key] = {
+                "id": version_id, "source_id": source_id, "revision": revision,
+                "row_hash": fact.row_hash, "market_commit_seq": commit_seq,
+            }
+            if _resolved_ids is not None:
+                _resolved_ids.append(version_id)
             if latest is None:
                 inserted_count += 1
             else:
