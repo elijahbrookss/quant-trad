@@ -5,6 +5,7 @@ import gzip
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ from portal.backend.service.market.continuous_stream_collector import (
     ContinuousMarketStructureCollector,
     ContinuousStreamRuntime,
     _EpochProjectionState,
+    _ProjectionResync,
     _SegmentCheckpoint,
     _SessionEventWriter,
 )
@@ -931,6 +933,141 @@ def _captured_l2_frames() -> tuple[bytes, bytes]:
         if len(selected) == 2:
             return selected[0], selected[1]
     raise AssertionError("fixture does not contain two BTC-USD Level 2 frames")
+
+
+def test_projection_resync_fences_old_epochs_and_throttles_empty_books() -> None:
+    signal = _ProjectionResync(requested_epoch=8)
+    assert not signal.take(9, 0.0)  # Old finalizer finished after reconnect.
+    signal.requested_epoch = 9
+    assert signal.take(9, 0.0)
+    assert not signal.take(9, 301.0)  # Consumed exactly once.
+    signal.requested_epoch = 10
+    assert not signal.take(10, 299.99)
+    assert signal.take(10, 300.0)
+
+
+@pytest.mark.parametrize("scenario", ["restored", "disabled", "maintenance"])
+def test_level2_mass_delete_requires_fresh_snapshot_with_continued_raw_capture(
+    tmp_path: Path, scenario: str,
+) -> None:
+    # December 25 shape: an atomic update removes both sides, then an
+    # ordinary update refills them while the connection remains healthy.
+    reconnect_enabled = scenario != "disabled"
+    policy = {
+        "reconnect_policy": {
+            "initial_backoff_seconds": 0,
+            "reconnect_enabled": reconnect_enabled,
+        },
+        "max_inflight_segments": 12,
+    }
+    base = _l2_claim(session_id="l2-reset")
+    claim = replace(
+        base, max_segment_bytes=1024,
+        config={**base.config, "runtime_policy": policy},
+    )
+
+    class Repository(_Level2Repository):
+        def list_stream_definitions(self, **_kwargs):
+            return [{"id": claim.definition_id, **vars(claim)}]
+
+        def claim_stream(self, **_kwargs):
+            return claim
+
+        def heartbeat(self, *_args, **_kwargs):
+            return datetime.now(UTC)
+
+        def release(self, _claim):
+            pass
+
+    repository = Repository()
+
+    class Stream:
+        epoch = -1
+        stopped = False
+
+        async def connect(self):
+            self.epoch += 1
+            return self.epoch
+
+        async def subscribe(self, _subscriptions):
+            pass
+
+        async def close(self):
+            pass
+
+        async def raw_messages(self):
+            for ordinal in range(1, 8):
+                if ordinal >= 4:
+                    # Pace the fake socket behind the prior sealed segment.
+                    # The next receive may already be in flight on invalidation.
+                    while sum(
+                        e["event_type"] == "book_segment_canonicalized"
+                        and e["connection_epoch"] == self.epoch
+                        for e in repository.events
+                    ) < ordinal - 2:
+                        await asyncio.sleep(0.001)
+                timestamp = f"2026-12-25T22:0{5 + self.epoch}:0{ordinal}Z"
+                erase = self.epoch == 0 and ordinal == 2
+                frame = {
+                    "channel": "l2_data",
+                    "timestamp": timestamp,
+                    "sequence_num": ordinal - 1,
+                    "events": [{
+                        "type": "snapshot" if ordinal == 1 else "update",
+                        "product_id": claim.provider_product_id,
+                        "updates": [
+                            {
+                                "side": side, "price_level": price,
+                                "new_quantity": "0" if erase else str(ordinal),
+                                "event_time": timestamp,
+                            }
+                            for side, price in (("bid", "100"), ("offer", "101"))
+                        ],
+                    }],
+                }
+                if scenario == "maintenance" and self.epoch == 1 and ordinal == 1:
+                    frame["events"][0]["updates"] = []
+                self.stopped = ordinal == 7 or (
+                    scenario == "restored" and self.epoch == 1 and ordinal == 2
+                )
+                yield ProviderRawMessage.build(
+                    provider=claim.provider, venue=claim.venue,
+                    stream_session_id=claim.session_id,
+                    connection_epoch=self.epoch, receive_ordinal=ordinal,
+                    received_at=timestamp, raw_frame=json.dumps(frame),
+                )
+
+    stream = Stream()
+    result = asyncio.run(asyncio.wait_for(
+        ContinuousStreamRuntime(repository=repository).run(
+            definition_id=claim.definition_id, owner_id=claim.owner_id,
+            stop_requested=lambda: stream.stopped, bounded_validation=False,
+            storage_root=tmp_path, projection=CoinbaseLevel2BookProjectionAdapter(),
+            transport=CoinbaseContinuousTransportAdapter(stream_factory=lambda **_: stream),
+        ),
+        timeout=10,
+    ))
+    assert result["reconnects"] == int(reconnect_enabled)
+    assert result["raw_records"] == repository.archive_count
+    assert result["spool_backlog_bytes"] == 0
+    assert result["book_snapshots"] == 1 + int(scenario == "restored")
+    assert result["book_batches"] == int(scenario == "restored")
+    assert any(q["classification"] == "update_before_snapshot" for q in repository.quality)
+    invalid = repository.book_ingests[1]["validity_versions"][0]
+    assert invalid.status.value == "closed_invalidated"
+    assert invalid.closing_position.receive_ordinal == 2
+    disconnects = [e for e in repository.events if e["event_type"] == "provider_disconnected"]
+    if reconnect_enabled:
+        assert [e["reason"] for e in disconnects] == ["projection_resync_required"]
+        assert any(q["classification"] == "disconnect" for q in repository.quality)
+    else:
+        assert not disconnects
+        assert result["raw_records"] == 7
+    if scenario == "restored":
+        snapshot = repository.book_ingests[-2]["snapshots"][0]
+        assert snapshot.event.position.connection_epoch == 1
+    else:
+        assert repository.reconstruction["lifecycle"] == "invalid"
 
 
 def test_continuous_level2_empty_snapshot_advances_spool_without_book_facts(
