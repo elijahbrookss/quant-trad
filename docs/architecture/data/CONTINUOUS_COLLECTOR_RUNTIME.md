@@ -697,3 +697,10 @@ ordered arrivals use bounded in-memory duplicate evidence. After commit,
 ambiguous earlier deliveries can reopen the corresponding original raw
 evidence. A restart may replay the committed prefix. Reject a changed retry
 or any attempt to reinterpret an already bound session.
+
+When restoring a managed spool or closing an interrupted session, renew
+the existing recovery lease at completed replay spans when the heartbeat
+is due. Replay still checks the exact prefix and restores the reducer.
+It can discard intermediate states used only for research. A stalled
+read gets no independent renewal. Expiry or ownership loss blocks the
+old worker from acknowledging the spool or recording an interruption.

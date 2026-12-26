@@ -285,6 +285,69 @@ def test_interrupt_closes_only_drained_committed_tail(storage, managed, tmp_path
     assert successor.segmented_book and successor.session_id != f.claim.session_id
 
 
+@pytest.mark.parametrize("operation", ["close", "spool", "takeover"])
+def test_managed_recovery_renews_only_while_owned(storage, managed, tmp_path, monkeypatch, operation):
+    """Advance both lease age and collector time without sleeping or changing production limits."""
+    f = managed
+    _capture(f, tmp_path, [SNAPSHOT])
+    _capture(f, tmp_path, [UPDATE], ordinal=1)
+    _capture(f, tmp_path, [(3, "heartbeats", 2, None, [])], ordinal=2)
+    scope = dict(definition_id=f.claim.definition_id, session_id=f.claim.session_id)
+    if operation != "spool":
+        f.repo.release(f.claim)
+
+    elapsed = 0
+    takeover = None
+    segments = f.repo.iter_book_segments
+
+    def slow_segments(**options):
+        nonlocal elapsed, takeover
+        for segment in segments(**options):
+            # Three spans take longer than the entire recovery lease. The
+            # competing owner case stalls past expiry during just one span.
+            seconds = 601 if operation == "takeover" else 225
+            elapsed += seconds
+            with storage.database._engine.begin() as conn:
+                assert conn.execute(text("""
+                    UPDATE market.stream_lease_state SET expires_at=expires_at-(:seconds*interval '1 second')
+                    WHERE definition_id=:definition_id
+                """), {"seconds": seconds, "definition_id": scope["definition_id"]}).rowcount == 1
+            if operation == "takeover":
+                takeover = f.repo.claim_stream(
+                    definition_id=scope["definition_id"], owner_id="new-owner", lease_seconds=600,
+                    bounded=True, resume_session_id=scope["session_id"],
+                )
+            yield segment
+
+    monkeypatch.setattr(collector, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(f.repo, "iter_book_segments", slow_segments)
+
+    def close():
+        return f.runtime._close_interrupted_book(
+            definition_id=scope["definition_id"], owner_id="resume",
+            spool_root=tmp_path / "spool", object_store=f.store,
+        )
+
+    if operation == "takeover":
+        with pytest.raises(market_structure.MarketStructureOwnershipError, match="ownership_lost"):
+            close()
+        assert f.repo.book_interruption(session_id=scope["session_id"]) is None
+        assert elapsed == 601
+        f.repo.release(takeover)  # the stale worker did not release the new owner's lease
+        return
+    if operation == "close":
+        assert close() == scope["session_id"]
+        assert f.repo.book_interruption(session_id=scope["session_id"])
+    else:
+        state, _, _ = f.runtime._restore_level2_projection(
+            claim=f.claim, connection_epoch=1, object_store=f.store,
+            excluded_spool_segment_ids=set(), recovery_start_receive_ordinal=4,
+        )
+        assert state.book_reducer.current_state_hash == f.states[1].book_reducer.current_state_hash
+        f.repo.release(f.claim)
+    assert elapsed == 675
+
+
 def test_interrupt_rejects_unacknowledged_spool(storage, managed, tmp_path):
     f = managed
     _capture(f, tmp_path, [SNAPSHOT])

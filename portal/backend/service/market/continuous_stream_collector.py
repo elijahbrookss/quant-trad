@@ -92,6 +92,7 @@ from .market_trade_quality import (
 
 logger = logging.getLogger(__name__)
 
+_RECOVERY_LEASE_SECONDS = 600.0
 _BOOK_PREFIX_CHUNKS_PER_ATTEMPT = 4
 _BOOK_PREFIX_ATTEMPT_SECONDS = 20
 # Keep automatic snapshot requests below the six-disconnect / 15 minute
@@ -1238,7 +1239,7 @@ class ContinuousStreamRuntime:
                 )
             grouped.setdefault(probe.session_id, []).append((path, probe))
         for session_id, entries in sorted(grouped.items()):
-            recovery_lease_seconds = max(float(lease_seconds), 600.0)
+            recovery_lease_seconds = max(float(lease_seconds), _RECOVERY_LEASE_SECONDS)
             claim = self.repository.claim_stream(
                 definition_id=definition_id,
                 owner_id=owner_id,
@@ -1375,9 +1376,28 @@ class ContinuousStreamRuntime:
                 with contextlib.suppress(Exception):
                     self.repository.release(claim)
 
+    def _managed_recovery_prefix(self, claim, object_store, *, stop_before=None):
+        """Keep the existing recovery claim live while replay makes progress."""
+        from .book_projection import certified_projections
+
+        policy = ContinuousStreamPolicy.from_mapping(claim.config.get("runtime_policy"))
+        ttl = max(_RECOVERY_LEASE_SECONDS, policy.lease_seconds)
+        interval = min(policy.heartbeat_seconds, _RECOVERY_LEASE_SECONDS / 3)
+        renew_at = time.monotonic() + interval
+        for span in certified_projections(
+            self.repository, definition_id=claim.definition_id, session_id=claim.session_id,
+            store=object_store, stop_before=stop_before, include_states=False,
+        ):
+            # Never renew a stuck reader in the background. A single stalled
+            # span can lose its lease. The repository then rejects this token.
+            if time.monotonic() >= renew_at:
+                self.repository.heartbeat(claim, lease_seconds=ttl)
+                renew_at = time.monotonic() + interval
+            yield span
+
     def _close_interrupted_book(self, *, definition_id, owner_id, spool_root, object_store):
         """Fence a successor after spool recovery even if a crash left no unacknowledged tail."""
-        from .book_projection import certified_projections, interrupted_book_boundary
+        from .book_projection import interrupted_book_boundary
 
         current = self.repository.latest_book_session(definition_id=definition_id)
         if current is None:
@@ -1387,17 +1407,14 @@ class ContinuousStreamRuntime:
             return session_id
         claim = self.repository.claim_stream(
             definition_id=definition_id, owner_id=owner_id, resume_session_id=session_id,
-            lease_seconds=600, bounded=True,
+            lease_seconds=_RECOVERY_LEASE_SECONDS, bounded=True,
         )
         try:
             if discover_spool_segments(spool_root, definition_id=definition_id):
                 raise RuntimeError("market_book_interruption_pending_spool")
             tail = reducer = last = None
             if current["digest"]:
-                for segment, _, records, book, _, _ in certified_projections(
-                    self.repository, definition_id=definition_id, session_id=session_id,
-                    store=object_store,
-                ):
+                for segment, _, records, book, _, _ in self._managed_recovery_prefix(claim, object_store):
                     tail, reducer, last = segment, book, records[-1]
                 if not tail or tail.digest != current["digest"]:
                     raise RuntimeError("market_book_interruption_scope_changed")
@@ -1439,12 +1456,10 @@ class ContinuousStreamRuntime:
         )
         analyzer = _CaptureAnalyzer(claim, primary_channel="level2")
         if claim.segmented_book:
-            from .book_projection import certified_projections
             if recovery_start_receive_ordinal is None:
                 raise RuntimeError("market_book_recovery_boundary_required")
-            for saved, project, records, reducer, _, _ in certified_projections(
-                self.repository, definition_id=claim.definition_id, session_id=claim.session_id,
-                store=object_store, stop_before=(connection_epoch, recovery_start_receive_ordinal),
+            for saved, project, records, reducer, _, _ in self._managed_recovery_prefix(
+                claim, object_store, stop_before=(connection_epoch, recovery_start_receive_ordinal),
             ):
                 if saved.connection_epoch != connection_epoch:
                     continue

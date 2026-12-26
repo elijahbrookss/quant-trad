@@ -543,7 +543,7 @@ def _check_deltas(reducer, checkpoints, store):
     return check_delta
 
 
-def certified_projections(repository, *, definition_id, session_id, store, stop_before=None):
+def certified_projections(repository, *, definition_id, session_id, store, stop_before=None, include_states=True):
     """Walk a committed session and independently reproduce its typed admissions.
 
     A restart stops before the retained spool. It never interprets an uncommitted
@@ -599,7 +599,7 @@ def certified_projections(repository, *, definition_id, session_id, store, stop_
             records.append(raw)
             objects.add(batch)
         project = reduce_frames(
-            reducer, records, stored=evidence, check_delta=check_delta,
+            reducer, records, stored=evidence, check_delta=check_delta, include_states=include_states,
             hydrate=managed_delivery_lookup(repository, records[0], reducer, store),
         )
         reconcile_accepted_rows(segment, project)
