@@ -917,6 +917,75 @@ def interrupted_book_session(session, *, session_id, digest):
     return bool(marker and marker["evidence"]["digest"] == digest)
 
 
+def _bind_quote_predecessor(session, pin):
+    """Bind a closed source and its final retained result in the first pin transaction.
+
+    The successor binding already fences new source appends. No legal decision
+    can advance beyond a completed terminal cut with no carry or unseen marker.
+    A concurrent incomplete result therefore blocks handoff, never needs waiting.
+    """
+    current, cut = pin["session"], pin["decision"]
+    empty = {}
+    while True:
+        link = session.execute(text("""
+            SELECT n.predecessor,b.session_id FROM market.book_segment_sessions n
+            LEFT JOIN market.book_segment_sessions b ON b.session_id=n.predecessor
+              AND (b.definition_id,b.series_id,b.source_id,b.contract)
+                 =(n.definition_id,n.series_id,n.source_id,n.contract)
+            WHERE n.session_id=:sid
+        """), {"sid": current}).one()
+        if link.predecessor is None:
+            tail = None
+            break
+        current = link.session_id
+        if not current or current in empty:
+            raise RuntimeError("market_book_quote_binding_changed")
+        tail = session.execute(text("""
+            SELECT s.manifest_id,s.digest,s.terminal,c.receipt->>'prefix_hash' AS prefix
+            FROM market.book_segments s
+            LEFT JOIN market.book_segment_certificates c ON c.manifest_id=s.manifest_id
+              AND c.digest=s.digest AND c.verifier_version=:verifier
+            WHERE s.session_id=:sid ORDER BY s.connection_epoch DESC,s.first_receive_ordinal DESC LIMIT 1
+        """), {"sid": current, "verifier": pin["verifier"]}).one_or_none()
+        marker = _book_interruption(session, current)
+        if marker and (marker["evidence"]["digest"] != (tail.digest if tail else None)
+                       or marker["known_at"] > datetime.fromisoformat(cut["source_cutoff"])):
+            raise RuntimeError("market_book_quote_interruption_changed")
+        if not marker and (not tail or not tail.terminal):
+            raise RuntimeError("market_book_quote_predecessor_open")
+        if tail:
+            break
+        # An authenticated empty interruption has no source or quote to deliver.
+        # Follow its own binding so it cannot conceal an outstanding obligation.
+        empty[current] = marker["evidence_hash"]
+
+    if empty:
+        pin["empty_sessions_hash"] = _stable_hash(empty)
+    if tail is None:
+        return
+    last = session.execute(text("""
+        SELECT p.ordinal,p.manifest_id,p.evidence AS pin,r.evidence AS result FROM market.book_quote_decisions p
+        LEFT JOIN market.book_quote_decisions r ON r.session_id=p.session_id AND r.ordinal=p.ordinal
+            AND r.completed AND r.manifest_id=p.manifest_id
+        WHERE p.session_id=:sid AND NOT p.completed ORDER BY p.ordinal DESC LIMIT 1
+    """), {"sid": current}).one_or_none()
+    if not last or not last.result or last.pin["unfinished"] is not None:
+        raise RuntimeError("market_book_quote_predecessor_incomplete")
+    prior = last.pin["decision"]
+    if (last.manifest_id != tail.manifest_id or last.result["input_hash"] != _stable_hash(last.pin)
+            or last.pin["session"] != current or last.pin["ordinal"] != last.ordinal
+            or last.pin["contract"] != pin["contract"] or last.pin["verifier"] != pin["verifier"]
+            or prior["through_manifest_id"] != tail.manifest_id or prior["through_prefix_hash"] != tail.prefix
+            or prior["interruption_hash"] != (marker["evidence_hash"] if marker else None)):
+        raise RuntimeError("market_book_quote_predecessor_unresolved")
+    if (cut["as_of_commit_seq"] < prior["as_of_commit_seq"] or any(
+            datetime.fromisoformat(cut[key]) < datetime.fromisoformat(prior[key])
+            for key in ("computed_at", "source_cutoff"))):
+        raise ValueError("market_book_quote_continuity_invalid")
+    pin["predecessor"] = dict(session=current, ordinal=last.ordinal)
+    pin["prior"] = _stable_hash(last.result)
+
+
 class PostgresMarketStructureRepository:
     """One transactional authority for stream facts and projections."""
 
@@ -5035,13 +5104,10 @@ class PostgresMarketStructureRepository:
                 raise RuntimeError("market_book_quote_cold_required")
             _assert_hdd_placement(session, ("book_quote_decisions",), "market_book_quote_placement_required")
             owner = session.execute(text("""
-                SELECT contract,predecessor FROM market.book_segment_sessions WHERE session_id=:sid
+                SELECT contract FROM market.book_segment_sessions WHERE session_id=:sid
             """), {"sid": session_id}).mappings().one_or_none()
             if not owner or owner["contract"].get("delivery") != "retained":
                 raise ValueError("market_book_retained_contract_required")
-            # Do not let a later session publish over an unresolved predecessor.
-            if owner["predecessor"] is not None:
-                raise RuntimeError("market_book_quote_predecessor_handoff_required")
             if ordinal is None:
                 ordinal = session.scalar(text("""
                     SELECT ordinal FROM market.book_quote_decisions WHERE session_id=:sid
@@ -5061,6 +5127,8 @@ class PostgresMarketStructureRepository:
         pin = {**pin, "candidates": _quote_candidate_hash(bbo, depth)}
         params = dict(sid=pin["session"], n=pin["ordinal"], mid=pin["decision"]["through_manifest_id"])
         with db.session() as session:
+            if pin["ordinal"] == 1:
+                _bind_quote_predecessor(session, pin)
             # The source is immutable. Its verifier is independent of this decision.
             session.execute(text("""
                 INSERT INTO market.book_quote_decisions(session_id,ordinal,completed,manifest_id,evidence)

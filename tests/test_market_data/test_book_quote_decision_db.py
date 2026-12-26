@@ -7,11 +7,12 @@ from threading import Barrier
 
 import pytest
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy import text
+from sqlalchemy import insert, text
 
 from market_data.archive import FilesystemRawArchiveObjectStore
 from market_data.book_certification import book_contract
 from market_data.contracts import DatasetSeriesRequest
+from portal.backend.db.market_data_models import MarketStreamLeaseStateRecord
 from portal.backend.service.market import book_projection, continuous_stream_collector as collector, market_structure_service
 from portal.backend.service.storage.repos import book_segments, market_data, market_structure
 from portal.backend.service.storage.repos.fact_archival import PostgresCanonicalFactArchiveRepository
@@ -29,7 +30,7 @@ pytestmark = pytest.mark.db
 
 
 @pytest.fixture
-def quotes(storage, tmp_path, monkeypatch):
+def quotes(storage, tmp_path, monkeypatch, request):
     f = _enroll(storage, monkeypatch)
     prior = f.repo.claim_stream(definition_id=f.definition["id"], owner_id="isolated",
                                 lease_seconds=600, bounded=True)
@@ -69,13 +70,15 @@ def quotes(storage, tmp_path, monkeypatch):
         def now(cls, tz=None):
             return cls.at
 
+    mode = getattr(request, "param", None)
+    clocks = (1.2, 1.4, 1.7) if mode == "carry" else (1.2, 2.2, 2.6)
     with monkeypatch.context() as clock:
         for module in (book_projection, collector):
             clock.setattr(module, "datetime", Clock)
         for i, event in enumerate((SNAPSHOT, (2, "heartbeats", 0, None, []), (3, *UPDATE[1:]))):
             clock.setattr(raw, "BASE", BASE - timedelta(milliseconds=750*i))
-            Clock.at = BASE + timedelta(seconds=(1.2, 2.2, 2.6)[i])
-            _capture(f, tmp_path, [event], ordinal=i, terminal=i == 2)
+            Clock.at = BASE + timedelta(seconds=clocks[i])
+            _capture(f, tmp_path, [event], ordinal=i, terminal=i == 2 and mode != "interrupted")
     _cold(storage, f.store)
     f.archive = PostgresCanonicalFactArchiveRepository(
         database=storage.database, object_store=f.store, temporary_directory=tmp_path / "stage")
@@ -235,3 +238,160 @@ def test_quote_timer_correction_retry(storage, quotes, tmp_path, monkeypatch):
     assert _physical(storage, output_day)["relation"] is None
     assert submit(2, ready) == a and submit(4) == b
     assert exact() == original and reopen() == set(a["versions"])
+
+
+def _bind(storage, f, digit, lease=None):
+    # Like the first synthetic binding, create only the isolated input to the
+    # quote producer. No retained enrollment or lease issuance is enabled.
+    previous = f.claim
+    f.claim = replace(previous, session_id="mss_" + digit*32)
+    with storage.database.session() as tx:
+        if lease is not None:
+            f.claim = replace(f.claim, lease_generation=previous.lease_generation + 1)
+            tx.execute(insert(MarketStreamLeaseStateRecord.__table__).values(
+                **dict(lease, lease_generation=f.claim.lease_generation)))
+        tx.execute(text("""
+            INSERT INTO market.book_segment_sessions(session_id,definition_id,series_id,source_id,contract,predecessor)
+            SELECT :next,definition_id,series_id,source_id,contract,session_id
+            FROM market.book_segment_sessions WHERE session_id=:previous
+        """), {"next": f.claim.session_id, "previous": previous.session_id})
+
+
+def _successor(storage, f, tmp_path, monkeypatch, lease=None):
+    _bind(storage, f, "8", lease)
+    f.states = {}
+    f.writer = collector._SessionEventWriter(f.repo, f.claim)
+    monkeypatch.setattr(book_segments, "current_fact_storage_day", market_data.current_fact_storage_day)
+    monkeypatch.setattr(raw, "BASE", BASE + timedelta(milliseconds=650))
+    _capture(f, tmp_path, [SNAPSHOT], terminal=True)
+    assert _archive_day(f.archive, f.day + timedelta(days=1))["status"] == "partition_verified"
+    _placement(monkeypatch, f.day + timedelta(days=2))
+    successor, = f.service.certified_book_spans(**dict(f.scope, session_id=f.claim.session_id))
+    return _cut(successor)
+
+
+@pytest.mark.parametrize("quotes", ["carry"], indirect=True)
+def test_successor_waits_for_terminal_quote_including_due_second(storage, quotes, tmp_path, monkeypatch):
+    f = quotes
+    sid = f.claim.session_id
+    origin = _cut(f.spans[-1])
+    successor = _successor(storage, f, tmp_path, monkeypatch)
+
+    def prior(n, cut=None):
+        return f.service.retain_book_quotes(session_id=sid, storage_root=tmp_path, ordinal=n, decision=cut)
+
+    def advance():
+        return f.service.retain_book_quotes(
+            session_id=f.claim.session_id, storage_root=tmp_path, ordinal=1, decision=successor)
+
+    with pytest.raises(RuntimeError, match="predecessor_incomplete"):
+        advance()
+    assert prior(1, origin)["versions"] == []
+    with pytest.raises(RuntimeError, match="predecessor_incomplete"):
+        advance()
+    # The successor source already exists. Only the real later decision can
+    # close the earlier session and a stale successor clock cannot precede it.
+    ready = replace(origin, computed_at=datetime.now(UTC))
+    write = f.repo.ingest_market_state_features
+    gate = Barrier(2)
+
+    def pause(**kwargs):
+        result = write(**kwargs)
+        assert result.inserted_count == 4
+        gate.wait(timeout=15)
+        gate.wait(timeout=15)
+        return result
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        patch.setattr(f.repo, "ingest_market_state_features", pause)
+        future = pool.submit(prior, 2, ready)
+        gate.wait(timeout=15)
+        try:
+            with pytest.raises(RuntimeError, match="predecessor_incomplete"):
+                advance()
+            with storage.database.session() as tx:
+                assert tx.scalar(text("SELECT count(*) FROM market.book_quote_decisions")) == 3
+                assert tx.scalar(text("SELECT count(*) FROM market.fact_versions")) == 0
+        finally:
+            gate.wait(timeout=15)
+        previous = future.result(timeout=15)
+    with pytest.raises(ValueError, match="continuity_invalid"):
+        advance()
+    successor = replace(successor, computed_at=datetime.now(UTC))
+
+    def fail(**kwargs):
+        assert write(**kwargs).inserted_count == 4
+        raise RuntimeError("lost first successor write")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(f.repo, "ingest_market_state_features", fail)
+        with pytest.raises(RuntimeError, match="lost first successor write"):
+            advance()
+    with storage.database.session() as tx:
+        assert tx.scalar(text("SELECT count(*) FROM market.book_quote_decisions")) == 5
+        assert tx.scalar(text("SELECT count(*) FROM market.fact_versions")) == 4
+    current = f.service.retain_book_quotes(session_id=f.claim.session_id, storage_root=tmp_path, ordinal=None)
+    assert previous["inserted"] == current["inserted"] == 4
+    assert prior(2, ready) == previous and advance() == current
+    with pytest.raises(ValueError, match="timer_not_due"):
+        prior(3, ready)
+    with storage.database.session() as tx:
+        pin = tx.scalar(text("""
+            SELECT evidence FROM market.book_quote_decisions
+            WHERE session_id=:sid AND ordinal=1 AND NOT completed
+        """), {"sid": f.claim.session_id})
+        assert pin["predecessor"] == dict(session=sid, ordinal=2)
+        assert pin["prior"] == market_structure._stable_hash(previous)
+        ids = previous["versions"] + current["versions"]
+        actual = f.reader.read_rows_by_ids(tx, ids)
+        assert [actual[key]["revision"] for key in ids] == [1]*4 + [2]*4
+
+
+@pytest.mark.parametrize("quotes", ["interrupted"], indirect=True)
+def test_interrupted_empty_session_cannot_hide_unresolved_quote(storage, quotes, tmp_path, monkeypatch):
+    f = quotes
+    sid = f.claim.session_id
+    with storage.database.session() as tx:
+        lease = tx.execute(text("SELECT * FROM market.stream_lease_state")).mappings().one()
+
+    def interrupt(reducer=None, segment=None, last=None):
+        at = datetime.now(UTC)
+        evidence, result = book_projection.interrupted_book_boundary(reducer, segment, last, at)
+        f.repo.interrupt_book_session(f.claim, at=at, evidence=evidence, result=result, spool_root=tmp_path / "spool")
+        return f.repo.book_interruption(session_id=f.claim.session_id)
+
+    def prior(n, cut=None):
+        return f.service.retain_book_quotes(session_id=sid, storage_root=tmp_path, ordinal=n, decision=cut)
+
+    tail = f.spans[-1]
+    segment, _, records, reducer, _, _ = list(f.runtime._managed_recovery_prefix(f.claim, f.store))[-1]
+    interrupt(reducer, segment, records[-1])
+    closed = list(f.service.certified_book_spans(**f.scope))[-1]
+    assert closed.interruption_hash and closed.manifest_id == tail.manifest_id
+    _bind(storage, f, "7", lease)
+    empty = f.claim.session_id
+    marker = interrupt()
+    successor = _successor(storage, f, tmp_path, monkeypatch, lease)
+
+    def advance():
+        return f.service.retain_book_quotes(
+            session_id=f.claim.session_id, storage_root=tmp_path, ordinal=1, decision=successor)
+
+    control = f.spans[1]
+    original = prior(1, _cut(control))
+    with pytest.raises(RuntimeError, match="predecessor_unresolved"):
+        advance()  # Not through the committed source tail.
+    prior(2, _cut(tail, control))
+    with pytest.raises(RuntimeError, match="predecessor_unresolved"):
+        advance()  # Through the source, but not its interruption.
+    closure = prior(3, _cut(closed, control))
+    assert closure["versions"] == []
+    assert advance()["inserted"] == 4
+    assert prior(1, _cut(control)) == original
+    with storage.database.session() as tx:
+        pin = tx.scalar(text("""
+            SELECT evidence FROM market.book_quote_decisions WHERE session_id=:sid AND NOT completed
+        """), {"sid": f.claim.session_id})
+        assert pin["predecessor"] == dict(session=sid, ordinal=3)
+        assert pin["prior"] == market_structure._stable_hash(closure)
+        assert pin["empty_sessions_hash"] == market_structure._stable_hash({empty: marker["evidence_hash"]})

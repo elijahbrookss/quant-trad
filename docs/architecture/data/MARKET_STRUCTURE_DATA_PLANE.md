@@ -1599,10 +1599,22 @@ recorded range. An older, uncompleted test pin cannot authorize writes under
 the v2 commitment. A failure before the first pin leaves no accepted decision.
 Database recording times are neither commit visibility nor consumer times.
 
-This component serves only the first managed session of a retained binding.
-It rejects source-only sessions and managed predecessors. Cross-session
-delivery, the production caller and response delivery remain unqualified.
-No live collector invokes this component.
+A new source session can start while earlier quotes are unfinished. The
+source binding closes the old session to appends. In the first successor
+pin transaction, require the same owner and contract, the old final
+certified prefix, any visible interruption and a matching completion with
+no unfinished second. Follow interrupted empty sessions back to the last
+source and bind their marker hashes. A pending write, missed source,
+unseen interruption or clock or commit regression blocks the successor.
+The previous producer must actually finish its remaining decisions.
+Reconnecting never supplies a decision time or closes a second.
+
+The first successor pin names the earlier session and final ordinal and
+binds its receipt hash. The earlier session has no legal next input, marker
+or timer. Exact retries still return the original IDs. A later snapshot in
+the same second can publish a correction without changing the old receipt.
+This isolated component rejects source-only sessions. No live collector
+invokes it. Retained enrollment and response delivery remain closed.
 
 Before enabling delivery, the producer must retain the actual decision
 boundaries and delivered BBO and depth revisions, and compute response from
