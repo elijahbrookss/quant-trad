@@ -1739,9 +1739,21 @@ class PostgresMarketStructureRepository:
         with db.session() as session:
             require_empty_book_epochs(session, **scope)
 
-    def book_interruption(self, *, session_id):
+    def book_interruption(self, *, session_id, through_manifest_id=None):
         with db.session() as session:
-            return _book_interruption(session, session_id)
+            marker = _book_interruption(session, session_id)
+            if marker and through_manifest_id is not None:
+                # A later session closure applies only at its exact terminal
+                # manifest, even when the whole session predates this read.
+                tail = session.execute(text("""
+                    SELECT manifest_id,digest FROM market.book_segments WHERE session_id=:sid
+                    ORDER BY connection_epoch DESC,first_receive_ordinal DESC LIMIT 1
+                """), {"sid": session_id}).one_or_none()
+                if not tail or tail.digest != marker["evidence"]["digest"]:
+                    raise RuntimeError("market_book_delivery_interruption_changed")
+                if tail.manifest_id != through_manifest_id:
+                    return None
+            return marker
 
     def latest_book_session(self, *, definition_id):
         with db.session() as session:
@@ -5107,18 +5119,29 @@ class PostgresMarketStructureRepository:
                        statement_timestamp() AS cutoff,clock_timestamp() AS computed
                 FROM market.book_segment_sessions b
                 LEFT JOIN LATERAL (
-                    SELECT manifest_id,digest FROM market.book_segments WHERE session_id=b.session_id
-                    ORDER BY connection_epoch DESC,first_receive_ordinal DESC LIMIT 1
-                ) s ON true
-                LEFT JOIN market.book_segment_certificates c ON c.manifest_id=s.manifest_id
-                    AND c.verifier_version=:v AND c.digest=s.digest
-                LEFT JOIN market.stream_session_events e ON e.session_id=b.session_id AND e.event_type=:event
-                LEFT JOIN LATERAL (
-                    SELECT ordinal,evidence FROM market.book_quote_decisions
+                    SELECT ordinal,evidence,manifest_id FROM market.book_quote_decisions
                     WHERE session_id=b.session_id AND NOT completed ORDER BY ordinal DESC LIMIT 1
                 ) p ON true
                 LEFT JOIN market.book_quote_decisions r ON r.session_id=b.session_id
                     AND r.ordinal=p.ordinal AND r.completed
+                LEFT JOIN market.book_segments anchor ON anchor.manifest_id=p.manifest_id
+                    AND anchor.session_id=b.session_id
+                LEFT JOIN LATERAL (
+                    -- Select the next original spool before consulting its
+                    -- certificate. Never skip a missing receipt or batch tails.
+                    SELECT manifest_id FROM market.book_segments WHERE session_id=b.session_id
+                      AND (connection_epoch,first_receive_ordinal) >
+                          (coalesce(anchor.connection_epoch,-1),coalesce(anchor.first_receive_ordinal,0))
+                    ORDER BY connection_epoch,first_receive_ordinal LIMIT 1
+                ) fresh ON true
+                LEFT JOIN market.book_segments s ON s.manifest_id=coalesce(fresh.manifest_id,anchor.manifest_id)
+                LEFT JOIN market.book_segment_certificates c ON c.manifest_id=s.manifest_id
+                    AND c.verifier_version=:v AND c.digest=s.digest
+                LEFT JOIN market.stream_session_events e ON e.session_id=b.session_id AND e.event_type=:event
+                    AND NOT EXISTS (
+                        SELECT FROM market.book_segments later WHERE later.session_id=b.session_id
+                        AND (later.connection_epoch,later.first_receive_ordinal) >
+                            (s.connection_epoch,s.first_receive_ordinal))
                 WHERE b.session_id=:sid AND b.contract->>'delivery'='retained'
             """), {"sid": session_id, "v": verifier, "event": _BOOK_INTERRUPTION}).one_or_none()
         if head is None:

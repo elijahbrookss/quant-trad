@@ -1636,21 +1636,34 @@ This isolated component rejects source-only sessions. No live collector
 invokes it. Retained enrollment and response delivery remain closed.
 
 In isolation, `advance_book_quotes` takes one explicit retained session.
-It reads the latest pin and completion, source tail, current certificate,
-interruption and managed series commit ceiling in one PostgreSQL statement.
+Use the next original finalized spool in connection and receive order.
+The continuous collector computes response over exactly that spool's fresh
+valid states. Combining adjacent spools could create a response the
+collector would never have calculated. Neither elapsed time alone nor the
+number of certificates ready at a visit defines a decision.
+
+Read the latest pin and completion, next source manifest and certificate,
+applicable interruption and managed series commit ceiling in one PostgreSQL statement.
 The statement start records the source cutoff. A separate clock reading in
 the same statement records the decision time. Both are distinct from
 consumer visibility. A heartbeat can advance the source without raising
 the commit ceiling. Archive reads run after the metadata read ends.
 
-Resume a pending pin before taking a new decision. Without source, a newly
-visible interruption or a due second, there is no new receipt. An uncertified
-tail or oversized cut blocks new work. Never silently select a shorter cut.
-A restart can commit an interruption detected before an existing pin.
-Only an exact recorded decision may replay its original absence. The next
-decision must account for the new marker. Ordinary unpinned replay still
-requires every marker visible by its requested cutoff. This caller does
-not dispatch work, schedule certification or authorize consumption.
+Resume a pending pin first. A later uncertified spool cannot block an
+earlier certified spool. A missing certificate for the next spool blocks
+fresh progress, but a due timer can still close its own earlier certified
+cut. An oversized original decision stops advancement. Never silently
+split it. An unchanged input without a new interruption or a due second
+produces no new receipt.
+
+A session interruption applies at its exact last manifest. Earlier spools
+can finish in order even after that closure commits. A restart can commit
+an interruption detected before an existing pin. Only an exact recorded
+decision may replay the prior absence of a marker for that endpoint. The
+next decision must account for the new marker. Ordinary unpinned replay
+still requires every applicable marker visible by its requested cutoff.
+This caller does not dispatch work, schedule certification or authorize
+consumption.
 
 Before enabling delivery, the producer must retain the actual decision
 boundaries and delivered BBO and depth revisions, and compute response from

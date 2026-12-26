@@ -80,10 +80,12 @@ def quotes(storage, tmp_path, monkeypatch, request):
             events = ()
         elif mode == "control":
             events = ((1, "heartbeats", 0, None, []),)
+        elif mode == "open":
+            events = (SNAPSHOT,)
         for i, event in enumerate(events):
             clock.setattr(raw, "BASE", BASE - timedelta(milliseconds=750*i))
             Clock.at = BASE + timedelta(seconds=clocks[i])
-            _capture(f, tmp_path, [event], ordinal=i, terminal=i == len(events)-1 and mode != "interrupted")
+            _capture(f, tmp_path, [event], ordinal=i, terminal=i == len(events)-1 and mode not in ("interrupted", "open"))
     _cold(storage, f.store)
     f.archive = PostgresCanonicalFactArchiveRepository(
         database=storage.database, object_store=f.store, temporary_directory=tmp_path / "stage")
@@ -514,6 +516,8 @@ def test_quote_head_restarts_before_later_committed_interruption(storage, quotes
     f = quotes
     owner = dict(session_id=f.claim.session_id, storage_root=tmp_path)
     segment, _, records, reducer, _, _ = list(f.runtime._managed_recovery_prefix(f.claim, f.store))[-1]
+    assert f.service.advance_book_quotes(**owner)["inserted"] == 4
+    assert f.service.advance_book_quotes(**owner)["versions"] == []
     detected = datetime.now(UTC)
     write = f.repo.ingest_market_state_features
 
@@ -526,21 +530,21 @@ def test_quote_head_restarts_before_later_committed_interruption(storage, quotes
         with pytest.raises(RuntimeError, match="stop before completion"):
             f.service.advance_book_quotes(**owner)
     marker = _interrupt(f, tmp_path, reducer, segment, records[-1], at=detected)
-    start = f.repo.book_quote_context(session_id=f.claim.session_id, ordinal=1)[2][1, False]
+    start = f.repo.book_quote_context(session_id=f.claim.session_id, ordinal=3)[2][3, False]
     cut = BookDeliveryRange.from_bounds(start["decision"])
     assert detected <= cut.source_cutoff and cut.interruption_hash is None
     with pytest.raises(RuntimeError, match="interruption_changed"):
         list(f.service.certified_book_spans(**f.scope, delivery=cut))
     with pytest.raises(RuntimeError, match="interruption_changed"):
         changed = replace(cut, computed_at=cut.computed_at+timedelta(microseconds=1))
-        list(f.service.certified_book_spans(**f.scope, delivery=changed, _quote_retry=1))
+        list(f.service.certified_book_spans(**f.scope, delivery=changed, _quote_retry=3))
     prior = f.service.advance_book_quotes(**owner)
     assert prior["inserted"] == 4
     assert f.service.advance_book_quotes(**owner)["versions"] == []
     assert f.service.advance_book_quotes(**owner) is None
-    _, _, rows = f.repo.book_quote_context(session_id=f.claim.session_id, ordinal=2)
-    assert rows[1, False] == start and rows[1, True] == prior
-    assert rows[2, False]["decision"]["interruption_hash"] == marker
+    _, _, rows = f.repo.book_quote_context(session_id=f.claim.session_id, ordinal=4)
+    assert rows[3, False] == start and rows[3, True] == prior
+    assert rows[4, False]["decision"]["interruption_hash"] == marker
 
 
 def test_quote_head_zero_event_successor_keeps_prior_commit_boundary(storage, quotes, tmp_path, monkeypatch):
@@ -551,8 +555,38 @@ def test_quote_head_zero_event_successor_keeps_prior_commit_boundary(storage, qu
     owner = dict(session_id=f.claim.session_id, storage_root=tmp_path)
     with pytest.raises(RuntimeError, match="predecessor_incomplete"):
         f.service.advance_book_quotes(**owner)
-    assert f.service.advance_book_quotes(session_id=prior, storage_root=tmp_path)["inserted"] == 4
+    previous = dict(session_id=prior, storage_root=tmp_path)
+    assert f.service.advance_book_quotes(**previous)["inserted"] == 4
+    assert f.service.advance_book_quotes(**previous)["versions"] == []
+    with pytest.raises(RuntimeError, match="predecessor_unresolved"):
+        f.service.advance_book_quotes(**owner)
+    assert f.service.advance_book_quotes(**previous)["inserted"] == 4
     assert f.service.advance_book_quotes(**owner)["versions"] == []
     assert f.service.advance_book_quotes(**owner) is None
     pin = f.repo.book_quote_context(session_id=f.claim.session_id, ordinal=1)[2][1, False]
     assert pin["decision"]["as_of_commit_seq"] == f.spans[-1].max_commit_seq > 0
+
+
+@pytest.mark.parametrize("quotes", ["open"], indirect=True)
+def test_due_timer_uses_its_own_cut_while_next_spool_waits(storage, quotes, tmp_path, monkeypatch):
+    from portal.backend.service.storage.repos.book_segment_retention import publish_next
+
+    f = quotes
+    owner = dict(session_id=f.claim.session_id, storage_root=tmp_path)
+    initial = _cut(f.spans[0])
+    assert f.service.retain_book_quotes(**owner, ordinal=1, decision=initial)["versions"] == []
+    monkeypatch.setattr(book_segments, "current_fact_storage_day", market_data.current_fact_storage_day)
+    _capture(f, tmp_path, [UPDATE], ordinal=1, terminal=True)
+    timer = f.service.advance_book_quotes(**owner)
+    assert timer["inserted"] == 4 and "response_count" not in timer
+    with pytest.raises(RuntimeError, match="source_uncertified"):
+        f.service.advance_book_quotes(**owner)
+    pin = f.repo.book_quote_context(session_id=f.claim.session_id, ordinal=2)[2][2, False]
+    assert pin["decision"]["through_manifest_id"] == initial.through_manifest_id
+    assert pin["decision"]["source_cutoff"] == initial.source_cutoff.isoformat()
+    day = f.day + timedelta(days=1)
+    with storage.database.session() as tx:
+        f.archive._lock(tx, day)
+        assert publish_next(f.archive, tx, day, None)
+    assert f.service.advance_book_quotes(**owner)["inserted"] == 4
+    assert f.service.advance_book_quotes(**owner) is None

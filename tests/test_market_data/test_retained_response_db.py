@@ -17,7 +17,7 @@ from portal.backend.service.storage.repos.fact_reclamation import PostgresCanoni
 from tests.test_market_data import test_continuous_l2_prefix_recovery_db as raw
 from tests.test_market_data.test_book_delivery_range_db import _cut
 from tests.test_market_data.test_book_handoff_db import _review
-from tests.test_market_data.test_book_quote_decision_db import quotes
+from tests.test_market_data.test_book_quote_decision_db import _interrupt, quotes
 from tests.test_market_data.test_fact_derived_retention_db import _archive_day
 from tests.test_market_data.test_fact_flow_retention_db import _flow_fixture
 from tests.test_market_data.test_fact_storage_tiers_db import _placement, storage
@@ -27,8 +27,7 @@ from tests.test_market_data.test_source_only_book_db import _capture, _make_book
 pytestmark = pytest.mark.db
 
 
-@pytest.mark.parametrize("late", [False, True])
-def test_response_pin_replays_original_trade_and_flow_cut(storage, tmp_path, monkeypatch, late):
+def _response_source(storage, tmp_path, monkeypatch, *, ends, late=False, terminal=True):
     flow = _flow_fixture(storage, tmp_path, monkeypatch)
     feature_id = storage.repo.register_series(instrument_id="storage-fixture", fact_type="market.trade_flow_feature",
         contract_version="market.trade_flow_feature.v1", timeframe_seconds=1)
@@ -65,21 +64,40 @@ def test_response_pin_replays_original_trade_and_flow_cut(storage, tmp_path, mon
     f.writer = collector._SessionEventWriter(f.repo, f.claim)
 
     def capture(f, root):
-        for ordinal, (seconds, depth) in enumerate(((1, "10"), (1.4, "9"), (1.6, "4"), (2.2, "7")), 1):
-            levels = [("bid", "99.98", depth)]
-            if ordinal == 1:
-                levels.append(("offer", "100.02", "11"))
-            kind = "snapshot" if ordinal == 1 else "update"
-            with monkeypatch.context() as clock:
+        events = [(1, "10"), (1.4, "9"), (1.6, "4"), (2.2, "7")]
+
+        def entries(first, last, clock):
+            for ordinal in range(first, last + 1):
+                seconds, depth = events[ordinal - 1]
+                levels = [("bid", "99.98", depth)]
+                if ordinal == 1:
+                    levels.append(("offer", "100.02", "11"))
+                kind = "snapshot" if ordinal == 1 else "update"
                 clock.setattr(raw, "BASE", flow.start + timedelta(seconds=seconds - ordinal))
-                _capture(f, root, [(ordinal, "l2_data", ordinal - 1, kind, levels)],
-                         ordinal=ordinal - 1, terminal=ordinal == 4)
+                yield ordinal, "l2_data", ordinal - 1, kind, levels
+
+        after = 0
+        for i, end in enumerate(ends):
+            with monkeypatch.context() as clock:
+                _capture(f, root, entries(after + 1, end, clock), ordinal=i,
+                         terminal=terminal and end == len(events))
+            after = end
 
     day, reader, _, _, _, scope = _prepare_day(storage, f, tmp_path, monkeypatch, False, capture=capture)
     monkeypatch.setattr(market_structure, "canonical_fact_storage_repository", reader)
     monkeypatch.setattr(market_structure, "market_data_repo", storage.repo)
     archive = PostgresCanonicalFactArchiveRepository(
         database=storage.database, object_store=f.store, temporary_directory=tmp_path / "staging")
+    return f, flow, feature, day, scope, archive
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_response_pin_replays_original_trade_and_flow_cut(storage, tmp_path, monkeypatch, late):
+    f, flow, feature, day, scope, archive = _response_source(
+        storage, tmp_path, monkeypatch, ends=(1, 2, 3, 4), late=late)
+    config = f.claim.config
+    series = config["response_feature_series_id"]
+    feature_id = feature.series_id
     assert _archive_day(archive, day)["status"] == "partition_verified"
     _placement(monkeypatch, storage.today - timedelta(days=1))
     spans = list(f.service.certified_book_spans(**scope))
@@ -181,3 +199,66 @@ def test_response_excludes_quote_carry_and_timer(storage, quotes, tmp_path):
     receipt, timer = submit(3, replace(decision, computed_at=decision.computed_at + timedelta(seconds=2)))
     assert receipt["versions"]
     assert "response" not in timer and "response_count" not in receipt
+
+
+@pytest.mark.parametrize("ends,accumulated", [((4,), False), ((3, 4), False), ((3, 4), True)])
+def test_response_owner_keeps_original_spool_decisions(storage, tmp_path, monkeypatch, ends, accumulated):
+    from portal.backend.service.storage.repos.book_segment_retention import publish_next
+
+    f, flow, feature, day, scope, archive = _response_source(
+        storage, tmp_path, monkeypatch, ends=ends, terminal=not accumulated)
+    owner = dict(session_id=f.claim.session_id, storage_root=tmp_path)
+    series = f.claim.config["response_feature_series_id"]
+
+    def publish():
+        with storage.database.session() as tx:
+            archive._lock(tx, day)
+            assert publish_next(archive, tx, day, None)
+
+    def advance():
+        return f.service.advance_book_quotes(**owner)
+
+    with pytest.raises(RuntimeError, match="source_uncertified"):
+        advance()
+    publish()
+    marker = None
+    if accumulated:
+        publish()
+        segment, _, records, reducer, _, _ = list(f.runtime._managed_recovery_prefix(f.claim, f.store))[-1]
+        marker = _interrupt(f, tmp_path, reducer, segment, records[-1])
+    _placement(monkeypatch, storage.today - timedelta(days=1))
+    write = f.repo.ingest_market_state_features
+
+    def fail(**kwargs):
+        write(**kwargs)
+        raise RuntimeError("lost before owner receipt")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(f.repo, "ingest_market_state_features", fail)
+        with pytest.raises(RuntimeError, match="lost before owner receipt"):
+            advance()
+    first = advance()
+    assert first["response_count"] == int(len(ends) == 1)
+    if len(ends) == 2:
+        if not accumulated:
+            with pytest.raises(RuntimeError, match="source_uncertified"):
+                advance()
+            publish()
+        assert advance()["response_count"] == 0
+    assert advance() is None
+    spans = list(f.service.certified_book_spans(**scope))
+    assert tuple(s.last_receive_ordinal for s in spans) == ends
+    _, valuation = unpack_book_contract(book_contract(f.claim))
+    ordinal, _, rows = f.repo.book_quote_context(session_id=f.claim.session_id, ordinal=None)
+    assert ordinal == len(ends) and rows[1, True] == first
+    expected = []
+    for n, span in enumerate(spans, 1):
+        pin = rows[n, False]
+        assert pin["decision"]["through_manifest_id"] == span.manifest_id
+        assert pin["decision"]["interruption_hash"] == (marker if n == len(ends) else None)
+        # The collector applies the existing formula once to each spool's fresh states.
+        expected.extend(derive_response_features(
+            span.states, [flow.trades[0]], [feature], contract=valuation, series_id=series,
+            computed_at=datetime.fromisoformat(pin["response"]["computed_at"])))
+    actual = storage.repo.read_facts(series_id=series, start=flow.start, end=flow.start+timedelta(seconds=5))
+    assert [row.fact for row in actual] == [canonicalize_response_feature(row) for row in expected]

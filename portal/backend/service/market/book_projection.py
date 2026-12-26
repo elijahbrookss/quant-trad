@@ -916,7 +916,8 @@ def _delivery_manifests(rows, delivery, marker):
 
 def certified_window(repository, *, definition_id, session_id, store, window, delivery=None, quote_retry=None):
     """Use the same verifier for a research window or an exact decision slice."""
-    marker = repository.book_interruption(session_id=session_id)
+    marker = repository.book_interruption(
+        session_id=session_id, through_manifest_id=delivery.through_manifest_id if delivery else None)
     scope_args = dict(version=VERIFIER_VERSION, store=store)
     with repository.book_replay_scope(**scope_args) as scope:
         if delivery is None:

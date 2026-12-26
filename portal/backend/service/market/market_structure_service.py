@@ -2642,7 +2642,15 @@ class MarketStructureService:
             if head.ordinal or head.interrupted_digest:
                 raise RuntimeError("market_book_quote_source_missing")
             return None
+        prior = BookDeliveryRange.from_bounds(head.previous) if head.previous else None
+        due = head.unfinished and datetime.fromisoformat(head.unfinished["due"]) <= head.computed
         if not head.prefix or not head.source_at:
+            if due and prior and prior.through_manifest_id != head.manifest_id:
+                # A missing certificate on the next spool cannot expand an
+                # earlier timer's verified scope or prevent it from closing.
+                timer = replace(prior, previous_manifest_id=head.unfinished["after"],
+                                previous_prefix_hash=head.unfinished["prefix"], computed_at=head.computed)
+                return self.retain_book_quotes(**target, ordinal=head.ordinal + 1, decision=timer)
             raise RuntimeError("market_book_quote_source_uncertified")
         if head.source_at > head.cutoff or (head.interruption and (
             head.interrupted_digest != head.digest or head.interrupted_at > head.cutoff
@@ -2650,16 +2658,13 @@ class MarketStructureService:
             raise RuntimeError("market_book_quote_source_not_visible")
         anchor = prefix = None
         ceiling = head.ceiling
-        if head.previous:
-            prior = BookDeliveryRange.from_bounds(head.previous)
+        if prior:
             ceiling = max(ceiling, prior.as_of_commit_seq)
             anchor, prefix = prior.through_manifest_id, prior.through_prefix_hash
             if anchor == head.manifest_id:
                 if prefix != head.prefix or (prior.interruption_hash and prior.interruption_hash != head.interruption):
                     raise RuntimeError("market_book_quote_source_changed")
-                if (prior.interruption_hash == head.interruption and (
-                    not head.unfinished or datetime.fromisoformat(head.unfinished["due"]) > head.computed
-                )):
+                if prior.interruption_hash == head.interruption and not due:
                     return None
                 anchor, prefix = prior.previous_manifest_id, prior.previous_prefix_hash
             if head.unfinished:
