@@ -41,6 +41,17 @@ def test_committed_position_retry_continuity_and_causal_reads(storage, tmp_path,
         with storage.database.session() as session:
             assert segments.admit_segment(session, **item) == (False, commit)
     assert seq[2] > seq[0] > seq[1] == 0
+    with storage.database.session() as session:
+        # Both event and control-only segments pay for the immutable header.
+        for row in session.execute(text(segments._SELECT)).mappings():
+            size = row["logical_byte_count"]
+            data, measured = segments._read(row).encode()
+            assert measured == size and data == bytes(row["body"])
+            for bad in (size - 1, size + 1):
+                with pytest.raises(ValueError, match="book_segment_logical_size_mismatch"):
+                    segments._read(dict(row, logical_byte_count=bad))
+            with pytest.raises(ValueError, match="book_segment_logical_limit"):
+                segments._read(dict(row, logical_byte_count=64 * 1024**2 + 1))
     changed = dict(f.items[1], evidence={**f.items[1]["evidence"], "terminal": True})
     with pytest.raises(RuntimeError, match="retry_changed"), storage.database.session() as session:
         segments.admit_segment(session, **changed)

@@ -107,7 +107,8 @@ class BookSegment:
         if next(actual, None) is not None:
             raise ValueError("book_extra_accepted_event")
 
-    def encode(self) -> bytes:
+    def encode(self) -> tuple[bytes, int]:
+        """Return the immutable object and exact logical bytes already measured."""
         self.validate()
         metadata = {k: v for k, v in vars(self).items() if k not in ("records", "digest")}
         header = _json_bytes(metadata)
@@ -130,10 +131,12 @@ class BookSegment:
         data = sink.getvalue().to_pybytes()
         if len(data) > MAX_BYTES:
             raise ValueError("book_segment_size_limit")
-        return data
+        return data, size
 
     @classmethod
-    def decode(cls, data: bytes, digest: str) -> BookSegment:
+    def decode(cls, data: bytes, digest: str, *, logical_byte_count: int) -> BookSegment:
+        if type(logical_byte_count) is not int or not 0 < logical_byte_count <= MAX_BYTES:
+            raise ValueError("book_segment_logical_limit")
         if not data or len(data) > MAX_BYTES or sha256(data).hexdigest() != digest:
             raise ValueError("book_segment_digest_mismatch")
         page = pq.ParquetFile(pa.BufferReader(data), thrift_string_size_limit=MAX_BYTES,
@@ -143,14 +146,23 @@ class BookSegment:
                 or sum(page.metadata.row_group(i).total_byte_size
                        for i in range(page.num_row_groups)) > 2 * MAX_BYTES):
             raise ValueError("book_segment_schema_invalid")
-        header = json.loads(page.schema_arrow.metadata[_FORMAT])
+        header_bytes = page.schema_arrow.metadata[_FORMAT]
+        size = len(header_bytes)
+        if size > logical_byte_count:
+            raise ValueError("book_segment_logical_size_mismatch")
+        header = json.loads(header_bytes)
         records = []
         for batch in page.iter_batches(batch_size=512, use_threads=False):
             for row in batch.to_pylist():
                 row = _decode_json(row)
+                size += len(_json_bytes(row))
+                if size > logical_byte_count:
+                    raise ValueError("book_segment_logical_size_mismatch")
                 if row["series_dimensions"] != header["dimensions"]:
                     raise ValueError("book_segment_dimensions_mismatch")
                 records.append(_validated_archive_record(row))
+        if size != logical_byte_count:
+            raise ValueError("book_segment_logical_size_mismatch")
         segment = cls(**header, records=tuple(records), digest=digest)
         segment.validate()
         return segment

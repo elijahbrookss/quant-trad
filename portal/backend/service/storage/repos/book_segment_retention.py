@@ -71,7 +71,7 @@ def verify_day(archive, session, day, generic_hash, *, objects, limits, check_bu
     # One small commitment per segment. Do not bring live book payloads or event vectors
     # into the final writer fence. The immutable membership projection is bound below.
     rows = session.execute(text("""
-        SELECT s.manifest_id,s.digest,s.byte_count,s.series_id,s.session_id,s.connection_epoch,
+        SELECT s.manifest_id,s.digest,s.byte_count,s.logical_byte_count,s.series_id,s.session_id,s.connection_epoch,
             s.first_receive_ordinal,s.last_receive_ordinal,s.max_commit_seq,s.terminal,
             s.first_observation_at,s.last_observation_at,s.first_accepted_at,s.last_accepted_at,
             encode(sha256(array_send(s.members)), 'hex') AS member_hash,

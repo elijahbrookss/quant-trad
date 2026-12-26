@@ -1938,6 +1938,7 @@ class BookSegmentRecord(Base):
         CheckConstraint("(max_commit_seq=0 AND first_accepted_at IS NULL AND last_accepted_at IS NULL) "
                         "OR (max_commit_seq>0 AND first_accepted_at IS NOT NULL AND last_accepted_at IS NOT NULL "
                         "AND first_accepted_at<=last_accepted_at)"),
+        CheckConstraint("logical_byte_count > 0 AND logical_byte_count <= 67108864"),
         CheckConstraint("byte_count > 0 AND byte_count <= 67108864 AND "
                         "cardinality(members) <= 50000 AND "
                         "((max_commit_seq=0) = (cardinality(members)=0))"),
@@ -1957,6 +1958,7 @@ class BookSegmentRecord(Base):
     max_commit_seq = Column(BigInteger, nullable=False)
     members = Column(ARRAY(BigInteger), nullable=False)
     digest = Column(String(64), nullable=False)
+    logical_byte_count = Column(Integer, nullable=False)
     byte_count = Column(Integer, nullable=False)
     terminal = Column(Boolean, nullable=False)
 

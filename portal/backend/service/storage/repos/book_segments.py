@@ -122,7 +122,7 @@ def _read(row, store=None):
         data = bytes(row["body"])
     else:
         raise RuntimeError("book_hot_body_missing")
-    segment = BookSegment.decode(data, row["digest"])
+    segment = BookSegment.decode(data, row["digest"], logical_byte_count=row["logical_byte_count"])
     if (any(row[k] != v for k, v in _bounds(segment.records).items())
             or len(data) != row["byte_count"] or _members(segment) != row["members"]
             or segment.evidence["terminal"] != row["terminal"]
@@ -311,13 +311,13 @@ def admit_segment(session, *, claim, manifest_id, facts, evidence):
         manifest_id, claim.definition_id, claim.session_id, epoch, first, raw["last_receive_ordinal"],
         claim.series_id, claim.source_id, raw["dimensions"], evidence, records, "",
     )
-    data = segment.encode()
+    data, logical_bytes = segment.encode()
     session.execute(insert(BookSegmentRecord.__table__).values(
         manifest_id=manifest_id, storage_day=day, session_id=claim.session_id, series_id=claim.series_id,
         connection_epoch=epoch, first_receive_ordinal=first, last_receive_ordinal=raw["last_receive_ordinal"],
         **_bounds(records),
         max_commit_seq=segment.max_commit_seq, members=_members(segment), digest=sha256(data).hexdigest(),
-        byte_count=len(data), terminal=evidence["terminal"]))
+        byte_count=len(data), logical_byte_count=logical_bytes, terminal=evidence["terminal"]))
     session.execute(insert(BookSegmentBodyRecord.__table__).values(
         manifest_id=manifest_id, storage_day=day, body=data))
     return True, segment.max_commit_seq
