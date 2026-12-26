@@ -87,6 +87,47 @@ SNAPSHOT = (1, "l2_data", 0, "snapshot", [("bid", "99", "10"), ("offer", "101", 
 UPDATE = (2, "l2_data", 1, "update", [("bid", "99", "12")])
 
 
+def test_owned_sessions_leave_unmanaged_compaction_slots(storage, managed, tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    from core.market_storage_lifecycle import MarketStorageLifecyclePolicy
+    from portal.backend.service.market.market_storage_lifecycle import MarketStorageLifecycleService
+    from portal.backend.service.storage.repos import market_lifecycle
+    from portal.backend.service.storage.repos.fact_retention import PostgresCanonicalFactRetentionRepository
+    from tests.test_market_data.test_fact_raw_lineage_db import _raw_trade_fixture
+
+    monkeypatch.setattr(market_lifecycle, "db", storage.database)
+    f = managed
+    _capture(f, tmp_path, [SNAPSHOT])
+    _capture(f, tmp_path, [UPDATE], ordinal=1, terminal=True)
+    scope = dict(definition_id=f.claim.definition_id, session_id=f.claim.session_id)
+    originals = f.repo.list_session_manifests(**scope)
+    assert len(originals) == 2
+    lifecycle = market_lifecycle.market_storage_lifecycle_repository
+    with storage.database.session() as session:
+        for manifest in originals:
+            assert lifecycle.canonical_book_session_held(
+                session, target_kind="raw_manifest", target_id=manifest["id"])
+
+    # Both protected manifests sort ahead of both eligible trade manifests.
+    trade = _raw_trade_fixture(storage, tmp_path, monkeypatch, definition_id="trade-after-book")
+    cutoff = BASE + timedelta(days=2)
+    rows = lifecycle.list_compaction_manifests(older_than=cutoff, limit=2)
+    assert [row["id"] for row in rows] == list(trade.manifests)
+    service = MarketStorageLifecycleService(
+        canonical_repository=PostgresCanonicalFactRetentionRepository(database=storage.database))
+    outcome = service.run(policy=MarketStorageLifecyclePolicy(
+        execution_enabled=True, archive_expiration_enabled=False),
+        execute=True, storage_root=tmp_path, now=cutoff)
+    assert [(x["action"], x["status"]) for x in outcome["outcomes"]] == [("archive_compact", "completed")]
+    assert f.repo.list_session_manifests(**scope) == originals
+    assert f.service.replay_book_session(**scope, storage_root=tmp_path)["checkpoint_delta_equal"]
+    with storage.database.session() as session:
+        assert dict(session.execute(text("""
+            SELECT session_id,count(*) FROM market.raw_archive_record_mappings GROUP BY session_id
+        """)).all()) == {f.claim.session_id: 2, trade.claim.session_id: 4}
+
+
 def test_segment_admission_and_source_replay(storage, managed, tmp_path):
     f = managed
     _capture(f, tmp_path, [SNAPSHOT, UPDATE])

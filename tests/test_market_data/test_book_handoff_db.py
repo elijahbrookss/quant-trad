@@ -7,7 +7,7 @@ from sqlalchemy import text
 from market_data.contracts import DatasetSeriesRequest
 from portal.backend.db.cold_history_models import COLD_HISTORY_LAYOUT_VERSION
 from portal.backend.db.cold_retirement_schema import prepare_cold_dependency_bindings
-from portal.backend.service.storage.repos import market_structure, market_data, book_segments
+from portal.backend.service.storage.repos import market_structure, market_data, book_segments, market_lifecycle
 from portal.backend.service.storage.repos.fact_archival import PostgresCanonicalFactArchiveRepository
 from portal.backend.service.storage.repos.fact_reclamation import PostgresCanonicalFactReclamationRepository
 from portal.backend.service.storage.repos.fact_storage import PostgresCanonicalFactStorageRepository
@@ -73,6 +73,11 @@ def test_closed_legacy_source_fenced_once(storage, tmp_path, monkeypatch):
     f.writer = collector._SessionEventWriter(f.repo, f.claim)
     f.states = {}
     _capture(f, tmp_path, [SNAPSHOT, UPDATE], terminal=True)
+    # The earlier session shares this definition but has no managed binding.
+    monkeypatch.setattr(market_lifecycle, "db", storage.database)
+    candidates = market_lifecycle.market_storage_lifecycle_repository.list_compaction_manifests(
+        older_than=BASE + timedelta(days=1))
+    assert [row["session_id"] for row in candidates] == [prior.session_id]
     assert read(as_of_commit_seq=max(x.market_commit_seq for x in original)) == original
     result = read()
     assert len({r.fact_version_id for r in result}) == 4

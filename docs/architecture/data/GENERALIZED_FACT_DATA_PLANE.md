@@ -2394,6 +2394,13 @@ The last transaction must still confirm coverage, current objects, authority,
 pins and placement. A failed lock or file check leaves the hot owner intact.
 The subsequent identity cleanup applies to previously registered versions.
 
+The session binding holds every original raw manifest for replay, including
+trailing controls. The compaction planner excludes exactly those definition
+and session pairs before applying its candidate limit. A replacement would
+add a second mapping for every frame while the original must remain. Earlier
+unbound sessions of the same definition stay eligible under the usual rules.
+Existing placements, compaction lineage and expiry checks are unchanged.
+
 Exact position reads and one-manifest research replay under `READ COMMITTED`
 fetch ownership, digest, contract and any hot bytes in one statement. A
 read-only savepoint releases just that query's new locks before the reader
