@@ -13,12 +13,13 @@ from portal.backend.db.cold_history_models import (
 from portal.backend.db.fact_storage_schema import assert_fact_storage_contract
 from portal.backend.db.market_data_models import (
     BookSegmentSessionRecord, BookSegmentRecord, BookSegmentCertificateRecord, BookSegmentBodyRecord,
+    BookQuoteDecisionRecord,
 )
 from scripts.db.canonical_cold_database_fence import DatabaseFence, native_transaction_mode
 
 _PRIOR = refs._FUNCTION_TEMPLATE.format(guard="BEGIN\n")
 _DIRECTORY = (BookSegmentSessionRecord.__table__, BookSegmentRecord.__table__,
-              BookSegmentCertificateRecord.__table__)
+              BookSegmentCertificateRecord.__table__, BookQuoteDecisionRecord.__table__)
 _BODY = BookSegmentBodyRecord.__table__
 
 

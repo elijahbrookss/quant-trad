@@ -42,7 +42,7 @@ def _legacy(storage, tmp_path):
             CREATE OR REPLACE FUNCTION market.require_hot_or_cold_fact() RETURNS trigger
             LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $qt${bridge._PRIOR}$qt$
         """))
-        conn.exec_driver_sql("DROP TABLE market.book_segment_bodies, market.book_segment_certificates, "
+        conn.exec_driver_sql("DROP TABLE market.book_quote_decisions, market.book_segment_bodies, market.book_segment_certificates, "
                              "market.book_segments, market.book_segment_sessions")
         for table in refs.BOOK_ID_TABLES:
             conn.exec_driver_sql(f"ALTER TABLE market.{table} DROP CONSTRAINT ck_{table}_reserved_book_id")

@@ -1982,3 +1982,19 @@ class BookSegmentCertificateRecord(Base):
     verifier_version = Column(Text, primary_key=True)
     digest = Column(String(64), nullable=False)
     receipt = Column(JSONB, nullable=False)
+
+
+class BookQuoteDecisionRecord(Base):
+    """One immutable pin and at most one atomic result per bounded L2 decision."""
+
+    __tablename__ = "book_quote_decisions"
+    __table_args__ = (
+        CheckConstraint("ordinal > 0 AND jsonb_typeof(evidence) = 'object'"),
+        {"schema": MARKET_DATA_SCHEMA},
+    )
+    session_id = Column(String(36), ForeignKey("market.book_segment_sessions.session_id"), primary_key=True)
+    ordinal = Column(BigInteger, primary_key=True)
+    completed = Column(Boolean, primary_key=True)
+    manifest_id = Column(String(128), ForeignKey("market.book_segments.manifest_id"), nullable=False)
+    evidence = Column(JSONB, nullable=False)
+    recorded_at = Column(DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()"))

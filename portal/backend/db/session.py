@@ -1076,6 +1076,7 @@ class Database:
             "book_segments",
             "book_segment_bodies",
             "book_segment_certificates",
+            "book_quote_decisions",
             "dataset_archive_refs",
             "collector_operation_events",
         ):

@@ -2468,14 +2468,14 @@ four archive reference triggers.
 3. Hold all application clients, including the maintenance worker. On the
    retained connection of `close_database_fence`, commit `change_schema`
    in one transaction. It requires the exact prior trigger function,
-   creates the four empty tables from the models, follows locator placement
+   creates five empty tables from the models, follows locator placement
    for the directory and uses the database default for the hot body.
    Verify the committed model, placement and dependency bindings before
    `reopen_database_fence`. Keep clients held until the compatible release
    is selected. Old and new startup checks require different function
    bodies. A worker-only rollout across this change is unsafe.
 4. Before binding, the same fence and `change_schema(reverse=True)` can
-   restore the prior function and remove only the four empty tables.
+   restore the prior function and remove only those five empty tables.
    Namespace reservations remain compatible with the old release. Confirm
    the prior bindings before reopening. After any binding, even before the
    first frame, preserve all evidence and use a managed-compatible release.
@@ -2485,6 +2485,13 @@ The database keeps the session binding, one ordered directory row per raw
 manifest and a certificate for its exact digest and verifier. These durable
 relations require registered history placement in the cold layout, including
 TOAST and indexes. Count the encoded membership vector in capacity estimates.
+The separate `market.book_quote_decisions` hold follows the same history
+placement and immutable mutation guard. It preserves a verified input and
+a committed result for each bounded quote decision, including empty ones.
+Both stay with the retained session. Its primary key serves exact retries
+and restart. Source certification never consults it. See the
+[market structure contract](MARKET_STRUCTURE_DATA_PLANE.md) for scope.
+
 Only the dated hot body retires. The existing maintenance worker publishes
 the same bytes to the archive and verifies them against the original raw
 evidence and checkpoints. Within one publication visit, reuse only the

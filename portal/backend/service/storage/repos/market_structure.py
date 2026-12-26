@@ -5011,6 +5011,84 @@ class PostgresMarketStructureRepository:
                     value = max(value, max((row["market_commit_seq"] for row in rows if row[field] == expected), default=0))
         return int(value)
 
+    def book_quote_context(self, *, session_id, ordinal):
+        """Fetch just this retained decision and its immediate predecessor."""
+        from portal.backend.db.cold_history_models import _assert_hdd_placement
+        from .cold_history import cold_layout_active
+
+        if ordinal is not None and (type(ordinal) is not int or not 1 <= ordinal < 2**63):
+            raise ValueError("market_book_quote_ordinal_invalid")
+        with db.session() as session:
+            if not cold_layout_active(session):
+                raise RuntimeError("market_book_quote_cold_required")
+            _assert_hdd_placement(session, ("book_quote_decisions",), "market_book_quote_placement_required")
+            owner = session.execute(text("""
+                SELECT contract,predecessor FROM market.book_segment_sessions WHERE session_id=:sid
+            """), {"sid": session_id}).mappings().one_or_none()
+            if not owner or owner["contract"].get("delivery") != "retained":
+                raise ValueError("market_book_retained_contract_required")
+            # Do not let a later session publish over an unresolved predecessor.
+            if owner["predecessor"] is not None:
+                raise RuntimeError("market_book_quote_predecessor_handoff_required")
+            if ordinal is None:
+                ordinal = session.scalar(text("""
+                    SELECT ordinal FROM market.book_quote_decisions WHERE session_id=:sid
+                    ORDER BY ordinal DESC LIMIT 1
+                """), {"sid": session_id}) or 1
+            rows = session.execute(text("""
+                SELECT ordinal,completed,evidence FROM market.book_quote_decisions
+                WHERE session_id=:sid AND ordinal BETWEEN :n-1 AND :n
+            """), {"sid": session_id, "n": ordinal})
+            records = {(n, completed): evidence for n, completed, evidence in rows}
+        if ordinal > 1 and (ordinal - 1, True) not in records:
+            raise RuntimeError("market_book_quote_predecessor_incomplete")
+        return ordinal, owner["contract"], records
+
+    def _commit_book_quote(self, *, pin, bbo, depth):
+        """Durably reserve this verified cut, then commit the exact outputs and receipt together."""
+        params = dict(sid=pin["session"], n=pin["ordinal"], mid=pin["decision"]["through_manifest_id"])
+        with db.session() as session:
+            # The source is immutable. Its verifier is independent of this decision.
+            session.execute(text("""
+                INSERT INTO market.book_quote_decisions(session_id,ordinal,completed,manifest_id,evidence)
+                SELECT :sid,:n,false,:mid,CAST(:pin AS jsonb) FROM market.book_segment_sessions owner
+                JOIN market.book_segments s USING (session_id)
+                JOIN market.book_segment_certificates c ON c.manifest_id=s.manifest_id AND c.digest=s.digest
+                WHERE owner.session_id=:sid AND owner.contract->>'delivery'='retained'
+                  AND s.manifest_id=:mid AND c.verifier_version=:verifier
+                  AND c.receipt->>'prefix_hash'=:prefix AND CAST(:computed AS timestamptz)<=clock_timestamp()
+                ON CONFLICT DO NOTHING
+            """), {**params, "pin": _json(pin), "verifier": pin["verifier"],
+                   "prefix": pin["decision"]["through_prefix_hash"], "computed": pin["decision"]["computed_at"]})
+        with db.session() as session:
+            # This lock covers only publishers of the same decision. Ordinary
+            # feature writes still take the existing lifecycle and series locks.
+            saved = session.scalar(text("""
+                SELECT evidence FROM market.book_quote_decisions
+                WHERE session_id=:sid AND ordinal=:n AND NOT completed FOR UPDATE
+            """), params)
+            if saved is None:
+                raise RuntimeError("market_book_quote_uncertified_or_future")
+            if saved != pin:
+                raise RuntimeError("market_book_quote_claim_changed")
+            existing = session.scalar(text("""
+                SELECT evidence FROM market.book_quote_decisions
+                WHERE session_id=:sid AND ordinal=:n AND completed
+            """), params)
+            if existing is not None:
+                return existing
+            versions = []
+            outcome = self.ingest_market_state_features(
+                bbo_facts=bbo, depth_facts=depth, _session=session, _resolved_ids=versions)
+            result = dict(input_hash=_stable_hash(pin), max_commit_seq=outcome.max_commit_seq,
+                          inserted=outcome.inserted_count, unchanged=outcome.noop_count,
+                          order="family.series.observation_time.key.v1", versions=versions)
+            session.execute(text("""
+                INSERT INTO market.book_quote_decisions(session_id,ordinal,completed,manifest_id,evidence)
+                VALUES(:sid,:n,true,:mid,CAST(:result AS jsonb))
+            """), {**params, "result": _json(result)})
+        return result
+
     def ingest_market_state_features(
         self,
         *,

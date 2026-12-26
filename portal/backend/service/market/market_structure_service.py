@@ -11,7 +11,7 @@ import os
 import socket
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -264,6 +264,16 @@ def _stable_hash(payload: Mapping[str, Any]) -> str:
             default=str,
         ).encode("utf-8")
     ).hexdigest()
+
+
+def _quote_bounds(decision):
+    return {**asdict(decision), **{key: getattr(decision, key).astimezone(UTC).isoformat()
+                                 for key in ("source_cutoff", "computed_at")}}
+
+
+def _quote_range(bounds):
+    return BookDeliveryRange(**{**bounds, **{key: datetime.fromisoformat(bounds[key])
+                                            for key in ("source_cutoff", "computed_at")}})
 
 
 def retained_book_features(
@@ -2619,6 +2629,86 @@ class MarketStructureService:
         finally:
             with contextlib.suppress(Exception):
                 self.repository.release(claim)
+
+    def retain_book_quotes(self, *, session_id: str, ordinal: int | None, storage_root: Path,
+                           decision: BookDeliveryRange | None = None) -> dict:
+        """Publish or resume an exact retained range. This is not a consumer acknowledgement."""
+        from market_data.book_segments import MAX_EVENTS
+        from .book_projection import VERIFIER_VERSION
+
+        if ordinal is None and decision is not None:
+            raise ValueError("market_book_quote_ordinal_required")
+        ordinal, contract, rows = self.repository.book_quote_context(session_id=session_id, ordinal=ordinal)
+        saved = rows.get((ordinal, False))
+        if saved is not None:
+            if decision is not None and _quote_bounds(decision) != saved["decision"]:
+                raise RuntimeError("market_book_quote_claim_changed")
+            result = rows.get((ordinal, True))
+            if result is not None:
+                if result["input_hash"] != _stable_hash(saved):
+                    raise RuntimeError("market_book_quote_receipt_changed")
+                return result
+            decision = _quote_range(saved["decision"])
+        if decision is None:
+            raise ValueError("market_book_quote_cut_required")
+
+        prior = rows.get((ordinal - 1, False))
+        carry = None
+        if prior is None:
+            if ordinal != 1 or decision.previous_manifest_id is not None:
+                raise ValueError("market_book_quote_origin_required")
+        else:
+            previous = _quote_range(prior["decision"])
+            if (rows[ordinal - 1, True]["input_hash"] != _stable_hash(prior)
+                    or decision.source_cutoff < previous.source_cutoff
+                    or decision.computed_at < previous.computed_at
+                    or decision.as_of_commit_seq < previous.as_of_commit_seq
+                    or (previous.interruption_hash is not None and
+                        (previous.through_manifest_id != decision.through_manifest_id
+                         or previous.interruption_hash != decision.interruption_hash))):
+                raise ValueError("market_book_quote_continuity_invalid")
+            if prior["unfinished"]:
+                carry = replace(previous, previous_manifest_id=prior["unfinished"]["after"],
+                                previous_prefix_hash=prior["unfinished"]["prefix"])
+            if decision.through_manifest_id == previous.through_manifest_id:
+                if decision.interruption_hash and not previous.interruption_hash:
+                    carry = carry or previous
+                elif not carry or decision.computed_at < datetime.fromisoformat(prior["unfinished"]["due"]):
+                    raise ValueError("market_book_quote_timer_not_due")
+            if not carry and (decision.previous_manifest_id, decision.previous_prefix_hash) != (
+                    previous.through_manifest_id, previous.through_prefix_hash):
+                raise ValueError("market_book_quote_source_skipped")
+
+        unfinished = None
+
+        def read():
+            nonlocal unfinished
+            count = 0
+            after, prefix = decision.previous_manifest_id, decision.previous_prefix_hash
+            for span in self.certified_book_spans(definition_id=contract["definition_id"], session_id=session_id,
+                                                  storage_root=storage_root, delivery=decision):
+                count += len(span.states)
+                if count > MAX_EVENTS:
+                    raise ValueError("market_book_quote_limit: reduce selected range")
+                for state in span.states:
+                    due = state.effective_at.astimezone(UTC).replace(microsecond=0) + timedelta(seconds=1)
+                    if due > decision.computed_at:
+                        if unfinished is None:
+                            unfinished = dict(after=after, prefix=prefix, due=due.isoformat())
+                        else:
+                            unfinished["due"] = min(unfinished["due"], due.isoformat())
+                yield span
+                after, prefix = span.manifest_id, span.prefix_hash
+
+        bbo, depth = retained_book_features(
+            read(), contract=contract, session_id=session_id, decision=decision, carry=carry)
+        pin = dict(version="market.book.quotes.v1", session=session_id, ordinal=ordinal,
+                   contract=_stable_hash(contract), verifier=VERIFIER_VERSION,
+                   prior=_stable_hash(rows[ordinal - 1, True]) if prior else None,
+                   decision=_quote_bounds(decision), unfinished=unfinished,
+                   candidates=_stable_hash({"bbo": [f.material_hash for f in bbo],
+                                            "depth": [f.material_hash for f in depth]}))
+        return self.repository._commit_book_quote(pin=pin, bbo=bbo, depth=depth)
 
     def certified_book_spans(
         self, *, definition_id: str, session_id: str, storage_root: Path = DEFAULT_STORAGE_ROOT,

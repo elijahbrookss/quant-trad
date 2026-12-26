@@ -1581,6 +1581,27 @@ before writing and return its saved result on retry. Replaying older feature
 values through the writer after a correction can create a new revision.
 This interface alone records no decision and opens no delivery path.
 
+In isolated qualification, `retain_book_quotes` can pin a verified retained
+range on the registered history volume. A session and decision ordinal
+identify the pin and its single completion. The pin binds the source cut,
+contract, verifier, previous result, candidate hashes and earliest unfinished
+input. Restrict a decision to 256 source spans and 50,000 accepted states.
+After a decision, advance the source, close a due second, or record a newly
+visible interruption. A clock tick alone cannot create a new record.
+
+The feature write and completion commit together under the pin's row lock.
+Store exact IDs in canonical write order, independently of the candidate
+hashes. Never zip them by input order. A completed retry returns the original
+receipt even after corrections. To recover the latest ordinal without new
+input, pass `ordinal=None` with no decision. A pending ordinal replays its
+recorded range. A failure before the first pin leaves no accepted decision.
+Database recording times are neither commit visibility nor consumer times.
+
+This component serves only the first managed session of a retained binding.
+It rejects source-only sessions and managed predecessors. Cross-session
+delivery, the production caller and response delivery remain unqualified.
+No live collector invokes this component.
+
 Before enabling delivery, the producer must retain the actual decision
 boundaries and delivered BBO and depth revisions, and compute response from
 the exact trade, flow and book inputs available at its decision time.
