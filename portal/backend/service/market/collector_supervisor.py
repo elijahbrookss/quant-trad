@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from typing import Any, Mapping, Protocol, Sequence
 
 from market_data.collector_operations import CollectorAction, CollectorKind
-from market_data.stream_enrollment import BookDeliveryRelease
+from market_data.stream_enrollment import BookDeliveryRelease, book_output_series
 
 from ..storage.repos.market_structure import (
     PostgresMarketStructureRepository,
@@ -184,6 +184,20 @@ class CoinbaseLevel2CollectorAdapter(CoinbaseMarketTradeCollectorAdapter):
         flow_series = dict(config.get("flow_feature_series_ids") or {})
         if not {"1", "60"}.issubset(flow_series):
             reasons.append("config_incomplete:flow_feature_series_ids")
+        # Legacy manually defined streams predate fleet output declarations.
+        # An enrolled stream may shed deliveries only with a matching release.
+        if "book_delivery_release" in config:
+            try:
+                release = BookDeliveryRelease(**config["book_delivery_release"])
+                release.successor_config(config, installed=True)
+                if (release.definition_id, release.series_id) != (definition["id"], definition["series_id"]):
+                    reasons.append("config_mismatch:book_delivery_release")
+            except (TypeError, ValueError):
+                reasons.append("config_invalid:book_delivery_release")
+        elif config.get("enrollment_id") and config.get("output_series") != book_output_series(
+                definition["series_id"], config.get("bbo_series_id"), config.get("depth_series_id"),
+                config.get("response_feature_series_id")):
+            reasons.append("config_mismatch:output_series")
         return reasons
 
 

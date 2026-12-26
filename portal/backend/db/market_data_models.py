@@ -1928,11 +1928,16 @@ class BookSegmentRecord(Base):
     __table_args__ = (
         UniqueConstraint("session_id", "connection_epoch", "first_receive_ordinal"),
         Index("ix_book_segment_series_time", "series_id", "last_observation_at"),
+        Index("ix_book_segment_series_accepted", "series_id", "last_accepted_at",
+              postgresql_where=text("last_accepted_at IS NOT NULL")),
         Index("ix_book_segment_day", "storage_day", "manifest_id"),
         Index("ix_book_segment_highwater", "series_id", "max_commit_seq"),
         CheckConstraint("connection_epoch >= 0 AND first_receive_ordinal > 0 AND "
                         "last_receive_ordinal >= first_receive_ordinal AND "
                         "last_receive_ordinal - first_receive_ordinal < 50000"),
+        CheckConstraint("(max_commit_seq=0 AND first_accepted_at IS NULL AND last_accepted_at IS NULL) "
+                        "OR (max_commit_seq>0 AND first_accepted_at IS NOT NULL AND last_accepted_at IS NOT NULL "
+                        "AND first_accepted_at<=last_accepted_at)"),
         CheckConstraint("byte_count > 0 AND byte_count <= 67108864 AND "
                         "cardinality(members) <= 50000 AND "
                         "((max_commit_seq=0) = (cardinality(members)=0))"),
@@ -1947,6 +1952,8 @@ class BookSegmentRecord(Base):
     storage_day = Column(Date, nullable=False)
     first_observation_at = Column(DateTime(timezone=True))
     last_observation_at = Column(DateTime(timezone=True))
+    first_accepted_at = Column(DateTime(timezone=True))
+    last_accepted_at = Column(DateTime(timezone=True))
     max_commit_seq = Column(BigInteger, nullable=False)
     members = Column(ARRAY(BigInteger), nullable=False)
     digest = Column(String(64), nullable=False)

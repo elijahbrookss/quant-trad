@@ -553,3 +553,55 @@ def test_delivery_lookup_requires_immutable_complete_ranges(storage, managed, tm
             assert len(candidates(7)) == 1
             trial.rollback()
         assert not candidates(7)
+
+
+def test_book_telemetry_counts_only_accepted_positions_across_time_windows(storage, managed, tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+    from portal.backend.service.market import book_projection
+    from portal.backend.service.storage.repos import book_segments, collector_operations as ops
+
+    f = managed
+    monkeypatch.setattr(ops, "db", storage.database)
+    operations = ops.PostgresCollectorOperationsRepository()
+    ids = [f.claim.series_id]
+    assert not operations.fact_series_telemetry(series_ids=ids)
+    with storage.database.session() as session:
+        now = session.scalar(text("SELECT transaction_timestamp()"))
+    # One span crosses both cutoffs. Later source progress can have an
+    # earlier acceptance clock. The final heartbeat has no event identity.
+    ticks = iter(now - timedelta(seconds=s) for s in (360, 15, 120))
+    class AcceptanceClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return next(ticks)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(book_projection, "datetime", AcceptanceClock)
+        _capture(f, tmp_path, [SNAPSHOT, UPDATE])
+        _capture(f, tmp_path, [(3, "l2_data", 2, "update", [("bid", "99", "13")])], ordinal=1)
+    _capture(f, tmp_path, [(4, "heartbeats", 3, None, [])], ordinal=2, terminal=True)
+
+    with storage.database.session() as session:
+        ordered = list(book_segments.session_records(session, session_id=f.claim.session_id))
+        assert len(ordered) == 3
+        row = session.execute(text(book_segments._SELECT + " WHERE s.first_receive_ordinal=1")).mappings().one()
+        with pytest.raises(RuntimeError, match="book_directory_mismatch"):
+            book_segments._read(dict(row, first_accepted_at=now))
+
+    seen = []
+    decode = book_segments._read
+    def trace(row, store=None):
+        seen.append(row["first_receive_ordinal"])
+        return decode(row, store)
+    monkeypatch.setattr(book_segments, "_read", trace)
+    result = operations.fact_series_telemetry(series_ids=ids)[ids[0]]
+    assert result["last_observation_time"] == ordered[2].fact.observation_time.isoformat()
+    assert result["last_accepted_at"] == ordered[1].fact.accepted_at.isoformat()
+    assert (result["accepted_last_minute"], result["accepted_last_five_minutes"]) == (1, 2)
+    assert seen == [1]
+    assert [row["id"] for row in operations.recent_facts(series_ids=ids, limit=2)] == [
+        ordered[1].fact_version_id, ordered[2].fact_version_id]
+    assert seen == [1, 1, 3]
+    monkeypatch.setattr(ops, "_COLD_COLLECTOR_MAX_BYTES", 1)
+    with pytest.raises(RuntimeError, match="collector_cold_fact_budget_exceeded"):
+        operations.fact_series_telemetry(series_ids=ids)

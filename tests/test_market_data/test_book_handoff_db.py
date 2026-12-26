@@ -153,6 +153,12 @@ def test_closed_legacy_source_fenced_once(storage, tmp_path, monkeypatch):
     assert [row["session_id"] for row in candidates] == [prior.session_id]
     assert read(as_of_commit_seq=max(x.market_commit_seq for x in original)) == original
     result = read()
+    from portal.backend.service.storage.repos import collector_operations as ops
+    from portal.backend.service.market.collector_operations_service import CollectorOperationsService
+    from market_data.collector_operations import CollectorKind
+    monkeypatch.setattr(ops, "db", storage.database)
+    monkeypatch.setattr(ops, "canonical_fact_storage_repository", reader)
+    operations = ops.PostgresCollectorOperationsRepository()
     assert len({r.fact_version_id for r in result}) == 4
     assert len([r for r in result if r.fact_version_id.startswith("l2p1_")]) == 2
     with storage.database.session() as session:
@@ -162,6 +168,33 @@ def test_closed_legacy_source_fenced_once(storage, tmp_path, monkeypatch):
         return f.service.replay_book_session(definition_id=prior.definition_id, session_id=prior.session_id,
                                              storage_root=tmp_path, execution_instrument_id="storage-fixture")
     tape = old_tape()
+
+    def operational_projection():
+        ids = [f.claim.series_id, f.claim.series_id]
+        ordered = sorted(result, key=lambda r: (r.fact.accepted_at, r.market_commit_seq), reverse=True)
+        latest = operations.recent_facts(series_ids=ids, limit=4)
+        assert [row["id"] for row in latest] == [r.fact_version_id for r in ordered]
+        assert operations.recent_facts(series_ids=ids, limit=1) == latest[:1]
+        assert all(row["instrument_id"] == "storage-fixture" for row in latest)
+        telemetry = operations.fact_series_telemetry(series_ids=ids)[f.claim.series_id]
+        assert telemetry["last_accepted_at"] == ordered[0].fact.accepted_at.isoformat()
+        assert telemetry["last_observation_time"] == max(r.fact.observation_time for r in result).isoformat()
+        assert telemetry["accepted_last_minute"] == telemetry["accepted_last_five_minutes"] == 4
+        definition = f.repo.list_stream_definitions(definition_id=prior.definition_id)[0]
+        service = CollectorOperationsService()
+        assert not service._continuous_registration(definition)[1]
+        assert service._fact_schemas(definition, CollectorKind.CONTINUOUS_STREAM) == prior.config["output_series"][:1]
+        assert not service._continuous_registration(f.definition)[1]
+        missing = dict(definition["config"])
+        missing.pop("book_delivery_release")
+        assert "config_mismatch:output_series" in service._continuous_registration(
+            dict(definition, config=missing))[1]
+        malformed = dict(definition["config"], output_series=prior.config["output_series"])
+        assert "config_invalid:book_delivery_release" in service._continuous_registration(
+            dict(definition, config=malformed))[1]
+        return latest, telemetry
+
+    before_retirement = operational_projection()
     assert reopen(old_frozen, old_ids) == old_rows
     archive = PostgresCanonicalFactArchiveRepository(database=storage.database, object_store=f.store,
                                                       temporary_directory=tmp_path / "staging")
@@ -173,6 +206,12 @@ def test_closed_legacy_source_fenced_once(storage, tmp_path, monkeypatch):
             break
     assert step == "partition_reclaimed"
     assert read() == result
+    assert operational_projection() == before_retirement
+    with monkeypatch.context() as patch:
+        # The one managed segment and legacy page share a single allowance.
+        patch.setattr(ops, "_COLD_COLLECTOR_MAX_PAGES", 1)
+        with pytest.raises(RuntimeError, match="collector_cold_fact_budget_exceeded"):
+            operations.recent_facts(series_ids=[prior.series_id], limit=4)
     assert reopen(old_frozen, old_ids) == old_rows
     assert freeze(old_ids).dataset_hash == old_frozen.dataset_hash
     assert old_tape() == tape
