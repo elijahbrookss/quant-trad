@@ -330,9 +330,22 @@ The initial rules are intentionally small:
 - collector storage safety warning observed: warning;
 - at least six unique disconnect epochs for one stream within 15 minutes,
   sustained for five minutes: warning.
+- an enabled L2 stream set to run without a valid book for five minutes: warning.
 
 A future rule belongs in the reviewed provisioning directory, not only in the
 Grafana UI. UI edits to provisioned resources are not the durable source.
+
+### L2 book validity response
+
+`qt-collector-book-invalid` checks the current book for each enabled L2
+definition set to run. The check includes missing projections. It waits five
+minutes to allow a reconnect and fresh snapshot. An invalid book can still
+receive messages and update its timestamp throughout this interval.
+
+Check Operations for raw capture and the last accepted position. Inspect session
+events and snapshot arrival before requesting a scoped resynchronization. Keep
+the gap in accepted history. Confirm a valid book and advancing accepted batches
+after recovery. A valid but stalled book requires a separate freshness check.
 
 ### Collector reconnect-storm response
 
