@@ -5092,6 +5092,38 @@ class PostgresMarketStructureRepository:
                     value = max(value, max((row["market_commit_seq"] for row in rows if row[field] == expected), default=0))
         return int(value)
 
+    def book_quote_head(self, *, session_id, verifier):
+        """One statement snapshot. Never hold it during verification or feature writes."""
+        with db.session() as session:
+            head = session.execute(text("""
+                SELECT s.manifest_id,s.digest,c.receipt->>'prefix_hash' AS prefix,
+                       CAST(c.receipt->>'known_at' AS timestamptz) AS source_at,
+                       (SELECT max(high.max_commit_seq) FROM market.book_segments high
+                        WHERE high.series_id=b.series_id) AS ceiling,
+                       e.evidence_hash AS interruption,e.evidence->>'digest' AS interrupted_digest,
+                       e.known_at AS interrupted_at,p.ordinal,p.evidence->'decision' AS previous,
+                       p.evidence->'unfinished' AS unfinished,r.completed,
+                       statement_timestamp() AS cutoff,clock_timestamp() AS computed
+                FROM market.book_segment_sessions b
+                LEFT JOIN LATERAL (
+                    SELECT manifest_id,digest FROM market.book_segments WHERE session_id=b.session_id
+                    ORDER BY connection_epoch DESC,first_receive_ordinal DESC LIMIT 1
+                ) s ON true
+                LEFT JOIN market.book_segment_certificates c ON c.manifest_id=s.manifest_id
+                    AND c.verifier_version=:v AND c.digest=s.digest
+                LEFT JOIN market.stream_session_events e ON e.session_id=b.session_id AND e.event_type=:event
+                LEFT JOIN LATERAL (
+                    SELECT ordinal,evidence FROM market.book_quote_decisions
+                    WHERE session_id=b.session_id AND NOT completed ORDER BY ordinal DESC LIMIT 1
+                ) p ON true
+                LEFT JOIN market.book_quote_decisions r ON r.session_id=b.session_id
+                    AND r.ordinal=p.ordinal AND r.completed
+                WHERE b.session_id=:sid AND b.contract->>'delivery'='retained'
+            """), {"sid": session_id, "v": verifier, "event": _BOOK_INTERRUPTION}).one_or_none()
+        if head is None:
+            raise ValueError("market_book_retained_contract_required")
+        return head
+
     def book_quote_context(self, *, session_id, ordinal):
         """Fetch just this retained decision and its immediate predecessor."""
         from portal.backend.db.cold_history_models import _assert_hdd_placement

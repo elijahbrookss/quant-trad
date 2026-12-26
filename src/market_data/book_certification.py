@@ -62,6 +62,11 @@ class BookDeliveryRange:
                 or any(not re.fullmatch("[0-9a-f]{64}", h) for h in hashes if h is not None)):
             raise ValueError("market_book_delivery_bounds_invalid")
 
+    @classmethod
+    def from_bounds(cls, bounds):
+        return cls(**{**bounds, **{key: datetime.fromisoformat(bounds[key])
+                                  for key in ("source_cutoff", "computed_at")}})
+
 
 def book_contract(claim) -> dict:
     """Freeze only the inputs to this policy. Never store credentials or current lease state."""

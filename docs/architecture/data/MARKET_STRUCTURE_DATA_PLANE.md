@@ -1616,6 +1616,23 @@ the same second can publish a correction without changing the old receipt.
 This isolated component rejects source-only sessions. No live collector
 invokes it. Retained enrollment and response delivery remain closed.
 
+In isolation, `advance_book_quotes` takes one explicit retained session.
+It reads the latest pin and completion, source tail, current certificate,
+interruption and managed series commit ceiling in one PostgreSQL statement.
+The statement start records the source cutoff. A separate clock reading in
+the same statement records the decision time. Both are distinct from
+consumer visibility. A heartbeat can advance the source without raising
+the commit ceiling. Archive reads run after the metadata read ends.
+
+Resume a pending pin before taking a new decision. Without source, a newly
+visible interruption or a due second, there is no new receipt. An uncertified
+tail or oversized cut blocks new work. Never silently select a shorter cut.
+A restart can commit an interruption detected before an existing pin.
+Only an exact recorded decision may replay its original absence. The next
+decision must account for the new marker. Ordinary unpinned replay still
+requires every marker visible by its requested cutoff. This caller does
+not dispatch work, schedule certification or authorize consumption.
+
 Before enabling delivery, the producer must retain the actual decision
 boundaries and delivered BBO and depth revisions, and compute response from
 the exact trade, flow and book inputs available at its decision time.

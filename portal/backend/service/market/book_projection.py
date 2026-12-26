@@ -914,7 +914,7 @@ def _delivery_manifests(rows, delivery, marker):
     return selected
 
 
-def certified_window(repository, *, definition_id, session_id, store, window, delivery=None):
+def certified_window(repository, *, definition_id, session_id, store, window, delivery=None, quote_retry=None):
     """Use the same verifier for a research window or an exact decision slice."""
     marker = repository.book_interruption(session_id=session_id)
     scope_args = dict(version=VERIFIER_VERSION, store=store)
@@ -926,6 +926,14 @@ def certified_window(repository, *, definition_id, session_id, store, window, de
                 raise ValueError("market_book_delivery_window_conflict")
             if marker and marker["known_at"] > delivery.source_cutoff:
                 marker = None
+            elif marker and not delivery.interruption_hash and quote_retry is not None:
+                # Detection can precede the cut while the marker transaction
+                # commits later. Only the exact durable pin proves absence.
+                from market_data.book_certification import BookDeliveryRange
+                _, _, rows = repository.book_quote_context(session_id=session_id, ordinal=quote_retry)
+                pin = rows.get((quote_retry, False))
+                if pin and BookDeliveryRange.from_bounds(pin["decision"]) == delivery:
+                    marker = None
             selected = _delivery_manifests(
                 scope.ordered_receipts(session_id=session_id, delivery=delivery), delivery, marker,
             )

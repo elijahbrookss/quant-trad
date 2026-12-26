@@ -271,14 +271,10 @@ def _quote_bounds(decision):
                                  for key in ("source_cutoff", "computed_at")}}
 
 
-def _quote_range(bounds):
-    return BookDeliveryRange(**{**bounds, **{key: datetime.fromisoformat(bounds[key])
-                                            for key in ("source_cutoff", "computed_at")}})
-
-
 def retained_book_features(
     spans: Iterable[CertifiedBookSpan], *, contract: dict, session_id: str,
     decision: BookDeliveryRange, carry: BookDeliveryRange | None = None,
+    _recorded_carry: bool = False,
 ) -> tuple[tuple[BboFeatureFact, ...], tuple[DepthFeatureFact, ...]]:
     """Project one bounded delivery decision from the certified reader.
 
@@ -357,7 +353,11 @@ def retained_book_features(
                     continue
                 yield state
             if pending and span.manifest_id == pending.through_manifest_id:
+                # An interruption detected before the prior cutoff may have
+                # committed later. The prior pin records actual visibility.
                 visible = span.interrupted_at and span.interrupted_at <= pending.source_cutoff
+                if _recorded_carry and pending.interruption_hash is None:
+                    visible = False
                 if (chain != pending.through_prefix_hash
                         or (span.interruption_hash if visible else None) != pending.interruption_hash):
                     raise ValueError("market_book_delivery_carry_invalid")
@@ -2630,6 +2630,49 @@ class MarketStructureService:
             with contextlib.suppress(Exception):
                 self.repository.release(claim)
 
+    def advance_book_quotes(self, *, session_id: str, storage_root: Path) -> dict | None:
+        """Resolve at most one retained quote decision for this explicit source owner."""
+        from .book_projection import VERIFIER_VERSION
+
+        head = self.repository.book_quote_head(session_id=session_id, verifier=VERIFIER_VERSION)
+        target = dict(session_id=session_id, storage_root=storage_root)
+        if head.ordinal and not head.completed:
+            return self.retain_book_quotes(**target, ordinal=head.ordinal)
+        if not head.manifest_id:
+            if head.ordinal or head.interrupted_digest:
+                raise RuntimeError("market_book_quote_source_missing")
+            return None
+        if not head.prefix or not head.source_at:
+            raise RuntimeError("market_book_quote_source_uncertified")
+        if head.source_at > head.cutoff or (head.interruption and (
+            head.interrupted_digest != head.digest or head.interrupted_at > head.cutoff
+        )):
+            raise RuntimeError("market_book_quote_source_not_visible")
+        anchor = prefix = None
+        ceiling = head.ceiling
+        if head.previous:
+            prior = BookDeliveryRange.from_bounds(head.previous)
+            ceiling = max(ceiling, prior.as_of_commit_seq)
+            anchor, prefix = prior.through_manifest_id, prior.through_prefix_hash
+            if anchor == head.manifest_id:
+                if prefix != head.prefix or (prior.interruption_hash and prior.interruption_hash != head.interruption):
+                    raise RuntimeError("market_book_quote_source_changed")
+                if (prior.interruption_hash == head.interruption and (
+                    not head.unfinished or datetime.fromisoformat(head.unfinished["due"]) > head.computed
+                )):
+                    return None
+                anchor, prefix = prior.previous_manifest_id, prior.previous_prefix_hash
+            if head.unfinished:
+                anchor, prefix = head.unfinished["after"], head.unfinished["prefix"]
+
+        cut = BookDeliveryRange(
+            previous_manifest_id=anchor, previous_prefix_hash=prefix,
+            through_manifest_id=head.manifest_id, through_prefix_hash=head.prefix,
+            as_of_commit_seq=ceiling, source_cutoff=head.cutoff, computed_at=head.computed,
+            interruption_hash=head.interruption,
+        )
+        return self.retain_book_quotes(**target, ordinal=(head.ordinal or 0) + 1, decision=cut)
+
     def retain_book_quotes(self, *, session_id: str, ordinal: int | None, storage_root: Path,
                            decision: BookDeliveryRange | None = None) -> dict:
         """Publish or resume an exact retained range. This is not a consumer acknowledgement."""
@@ -2648,7 +2691,7 @@ class MarketStructureService:
                 if result["input_hash"] != _stable_hash(saved):
                     raise RuntimeError("market_book_quote_receipt_changed")
                 return result
-            decision = _quote_range(saved["decision"])
+            decision = BookDeliveryRange.from_bounds(saved["decision"])
         if decision is None:
             raise ValueError("market_book_quote_cut_required")
 
@@ -2658,7 +2701,7 @@ class MarketStructureService:
             if ordinal != 1 or decision.previous_manifest_id is not None:
                 raise ValueError("market_book_quote_origin_required")
         else:
-            previous = _quote_range(prior["decision"])
+            previous = BookDeliveryRange.from_bounds(prior["decision"])
             if (rows[ordinal - 1, True]["input_hash"] != _stable_hash(prior)
                     or decision.source_cutoff < previous.source_cutoff
                     or decision.computed_at < previous.computed_at
@@ -2686,7 +2729,8 @@ class MarketStructureService:
             count = 0
             after, prefix = decision.previous_manifest_id, decision.previous_prefix_hash
             for span in self.certified_book_spans(definition_id=contract["definition_id"], session_id=session_id,
-                                                  storage_root=storage_root, delivery=decision):
+                                                  storage_root=storage_root, delivery=decision,
+                                                  _quote_retry=ordinal if saved is not None else None):
                 count += len(span.states)
                 if count > MAX_EVENTS:
                     raise ValueError("market_book_quote_limit: reduce selected range")
@@ -2701,7 +2745,8 @@ class MarketStructureService:
                 after, prefix = span.manifest_id, span.prefix_hash
 
         bbo, depth = retained_book_features(
-            read(), contract=contract, session_id=session_id, decision=decision, carry=carry)
+            read(), contract=contract, session_id=session_id, decision=decision, carry=carry,
+            _recorded_carry=prior is not None)
         pin = dict(version="market.book.quotes.v2", session=session_id, ordinal=ordinal,
                    contract=_stable_hash(contract), verifier=VERIFIER_VERSION,
                    prior=_stable_hash(rows[ordinal - 1, True]) if prior else None,
@@ -2711,6 +2756,7 @@ class MarketStructureService:
     def certified_book_spans(
         self, *, definition_id: str, session_id: str, storage_root: Path = DEFAULT_STORAGE_ROOT,
         window: dict | None = None, delivery: BookDeliveryRange | None = None,
+        _quote_retry: int | None = None,
     ) -> Iterator[CertifiedBookSpan]:
         """Stream a verified prefix of one managed book without generating research outputs."""
         from .book_projection import VERIFIER_VERSION, certified_projections, certified_window, prefix_hash
@@ -2718,7 +2764,8 @@ class MarketStructureService:
         store = FilesystemRawArchiveObjectStore(Path(storage_root).expanduser().resolve() / "objects")
         scope = dict(definition_id=definition_id, session_id=session_id, store=store)
         projections = (certified_projections(self.repository, **scope) if window is None and delivery is None else
-                       certified_window(self.repository, **scope, window=window, delivery=delivery))
+                       certified_window(self.repository, **scope, window=window, delivery=delivery,
+                                        quote_retry=_quote_retry))
         chain = None
         for segment, project, records, _, high_water, at in projections:
             chain = project.prefix_hash or prefix_hash(chain, segment.digest)

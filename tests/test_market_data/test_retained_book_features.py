@@ -237,6 +237,11 @@ def test_missing_or_future_interruption_is_not_a_delivery(spans):
         _decision([spans[0]], interruption_hash=interrupted.interruption_hash)
     with pytest.raises(ValueError, match="interruption_changed"):
         _decision([interrupted], computed_at=_at(449), interruption_hash=interrupted.interruption_hash)
+    # A caller-supplied carry cannot omit an interruption already detected
+    # before its cutoff without an actual prior decision record.
+    with pytest.raises(ValueError, match="carry_invalid"):
+        _decision([interrupted], carry=_range(spans[:1]), computed_at=_at(4000),
+                  interruption_hash=interrupted.interruption_hash)
     # A later boundary does not erase an accepted earlier live quote.
     assert _decision([interrupted], interruption_hash=interrupted.interruption_hash) == _decision([spans[0]])
 

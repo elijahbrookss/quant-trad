@@ -10,7 +10,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy import insert, text
 
 from market_data.archive import FilesystemRawArchiveObjectStore
-from market_data.book_certification import book_contract
+from market_data.book_certification import BookDeliveryRange, book_contract
 from market_data.contracts import DatasetSeriesRequest
 from portal.backend.db.market_data_models import MarketStreamLeaseStateRecord
 from portal.backend.service.market import book_projection, continuous_stream_collector as collector, market_structure_service
@@ -97,6 +97,8 @@ def quotes(storage, tmp_path, monkeypatch, request):
 
 def test_no_quote_authority_for_source_only_session(storage, managed, tmp_path):
     _cold(storage, managed.store)
+    with pytest.raises(ValueError, match="retained_contract_required"):
+        managed.service.advance_book_quotes(session_id=managed.claim.session_id, storage_root=tmp_path)
     with pytest.raises(ValueError, match="retained_contract_required"):
         managed.service.retain_book_quotes(session_id=managed.claim.session_id, ordinal=1, storage_root=tmp_path)
 
@@ -263,13 +265,13 @@ def _bind(storage, f, digit, lease=None):
         """), {"next": f.claim.session_id, "previous": previous.session_id})
 
 
-def _successor(storage, f, tmp_path, monkeypatch, lease=None):
+def _successor(storage, f, tmp_path, monkeypatch, lease=None, event=SNAPSHOT):
     _bind(storage, f, "8", lease)
     f.states = {}
     f.writer = collector._SessionEventWriter(f.repo, f.claim)
     monkeypatch.setattr(book_segments, "current_fact_storage_day", market_data.current_fact_storage_day)
     monkeypatch.setattr(raw, "BASE", BASE + timedelta(milliseconds=650))
-    _capture(f, tmp_path, [SNAPSHOT], terminal=True)
+    _capture(f, tmp_path, [event], terminal=True)
     assert _archive_day(f.archive, f.day + timedelta(days=1))["status"] == "partition_verified"
     _placement(monkeypatch, f.day + timedelta(days=2))
     successor, = f.service.certified_book_spans(**dict(f.scope, session_id=f.claim.session_id))
@@ -358,8 +360,8 @@ def _lease(storage):
         return tx.execute(text("SELECT * FROM market.stream_lease_state")).mappings().one()
 
 
-def _interrupt(f, tmp_path, reducer=None, segment=None, last=None):
-    at = datetime.now(UTC)
+def _interrupt(f, tmp_path, reducer=None, segment=None, last=None, at=None):
+    at = at or datetime.now(UTC)
     evidence, result = book_projection.interrupted_book_boundary(reducer, segment, last, at)
     f.repo.interrupt_book_session(f.claim, at=at, evidence=evidence, result=result, spool_root=tmp_path / "spool")
     return f.repo.book_interruption(session_id=f.claim.session_id)["evidence_hash"]
@@ -448,3 +450,109 @@ def test_first_quote_after_control_or_empty_history(storage, quotes, tmp_path, m
             assert count == 2
             assert "predecessor" not in pin and pin["prior"] is None
             assert pin["empty_sessions_hash"] == market_structure._stable_hash(empty)
+
+
+@pytest.mark.parametrize("quotes", ["empty"], indirect=True)
+def test_quote_head_is_one_visible_cut_including_zero_event_progress(storage, quotes, tmp_path, monkeypatch):
+    from portal.backend.service.storage.repos.book_segment_retention import publish_next
+
+    f = quotes
+    day = f.day + timedelta(days=1)
+    monkeypatch.setattr(book_segments, "current_fact_storage_day", market_data.current_fact_storage_day)
+
+    def advance():
+        return f.service.advance_book_quotes(session_id=f.claim.session_id, storage_root=tmp_path)
+
+    def publish():
+        with storage.database.session() as tx:
+            f.archive._lock(tx, day)
+            assert publish_next(f.archive, tx, day, None)
+
+    assert advance() is None
+    _capture(f, tmp_path, [SNAPSHOT])
+    with pytest.raises(RuntimeError, match="source_uncertified"):
+        advance()
+    publish()
+    first, = f.service.certified_book_spans(**f.scope)
+    writer = f.service.retain_book_quotes
+
+    def grow(**kwargs):
+        cut = kwargs["decision"]
+        assert cut.through_manifest_id == first.manifest_id
+        assert cut.as_of_commit_seq == first.max_commit_seq
+        assert first.known_at <= cut.source_cutoff <= cut.computed_at
+        _capture(f, tmp_path, [(2, "heartbeats", 0, None, [])], ordinal=1)
+        publish()
+        return writer(**kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(f.service, "retain_book_quotes", grow)
+        assert advance()["inserted"] == 4
+    assert advance()["versions"] == []
+    assert advance() is None
+    _, control = f.service.certified_book_spans(**f.scope)
+    with storage.database.session() as tx:
+        cuts = tx.scalars(text("""
+            SELECT evidence->'decision' FROM market.book_quote_decisions WHERE NOT completed ORDER BY ordinal
+        """)).all()
+    assert [cut["through_manifest_id"] for cut in cuts] == [first.manifest_id, control.manifest_id]
+    assert cuts[1]["previous_manifest_id"] == first.manifest_id
+    assert cuts[0]["as_of_commit_seq"] == cuts[1]["as_of_commit_seq"]
+
+
+@pytest.mark.parametrize("quotes", ["carry"], indirect=True)
+def test_quote_head_timer_without_source_progress(storage, quotes, tmp_path):
+    f = quotes
+    owner = dict(session_id=f.claim.session_id, storage_root=tmp_path)
+    assert f.service.retain_book_quotes(**owner, ordinal=1, decision=_cut(f.spans[-1]))["versions"] == []
+    assert f.service.advance_book_quotes(**owner)["inserted"] == 4
+    assert f.service.advance_book_quotes(**owner) is None
+
+
+@pytest.mark.parametrize("quotes", ["interrupted"], indirect=True)
+def test_quote_head_restarts_before_later_committed_interruption(storage, quotes, tmp_path, monkeypatch):
+    f = quotes
+    owner = dict(session_id=f.claim.session_id, storage_root=tmp_path)
+    segment, _, records, reducer, _, _ = list(f.runtime._managed_recovery_prefix(f.claim, f.store))[-1]
+    detected = datetime.now(UTC)
+    write = f.repo.ingest_market_state_features
+
+    def fail(**kwargs):
+        assert write(**kwargs).inserted_count == 4
+        raise RuntimeError("stop before completion")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(f.repo, "ingest_market_state_features", fail)
+        with pytest.raises(RuntimeError, match="stop before completion"):
+            f.service.advance_book_quotes(**owner)
+    marker = _interrupt(f, tmp_path, reducer, segment, records[-1], at=detected)
+    start = f.repo.book_quote_context(session_id=f.claim.session_id, ordinal=1)[2][1, False]
+    cut = BookDeliveryRange.from_bounds(start["decision"])
+    assert detected <= cut.source_cutoff and cut.interruption_hash is None
+    with pytest.raises(RuntimeError, match="interruption_changed"):
+        list(f.service.certified_book_spans(**f.scope, delivery=cut))
+    with pytest.raises(RuntimeError, match="interruption_changed"):
+        changed = replace(cut, computed_at=cut.computed_at+timedelta(microseconds=1))
+        list(f.service.certified_book_spans(**f.scope, delivery=changed, _quote_retry=1))
+    prior = f.service.advance_book_quotes(**owner)
+    assert prior["inserted"] == 4
+    assert f.service.advance_book_quotes(**owner)["versions"] == []
+    assert f.service.advance_book_quotes(**owner) is None
+    _, _, rows = f.repo.book_quote_context(session_id=f.claim.session_id, ordinal=2)
+    assert rows[1, False] == start and rows[1, True] == prior
+    assert rows[2, False]["decision"]["interruption_hash"] == marker
+
+
+def test_quote_head_zero_event_successor_keeps_prior_commit_boundary(storage, quotes, tmp_path, monkeypatch):
+    f = quotes
+    prior = f.claim.session_id
+    control = _successor(storage, f, tmp_path, monkeypatch, event=(1, "heartbeats", 0, None, []))
+    assert control.as_of_commit_seq == 0
+    owner = dict(session_id=f.claim.session_id, storage_root=tmp_path)
+    with pytest.raises(RuntimeError, match="predecessor_incomplete"):
+        f.service.advance_book_quotes(**owner)
+    assert f.service.advance_book_quotes(session_id=prior, storage_root=tmp_path)["inserted"] == 4
+    assert f.service.advance_book_quotes(**owner)["versions"] == []
+    assert f.service.advance_book_quotes(**owner) is None
+    pin = f.repo.book_quote_context(session_id=f.claim.session_id, ordinal=1)[2][1, False]
+    assert pin["decision"]["as_of_commit_seq"] == f.spans[-1].max_commit_seq > 0
