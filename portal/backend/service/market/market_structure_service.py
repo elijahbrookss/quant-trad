@@ -10,7 +10,7 @@ import logging
 import os
 import socket
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -67,6 +67,8 @@ from market_data.market_state import (
     RESPONSE_FACT_VERSION,
     TRADE_FLOW_FEATURE_FACT_TYPE,
     TRADE_FLOW_FEATURE_FACT_VERSION,
+    BboFeatureFact,
+    DepthFeatureFact,
     MarketStateValuationContract,
     derive_basis_features,
     derive_book_features,
@@ -80,6 +82,7 @@ from market_data.order_book import (
     BookLifecycle,
     BookQualityEvidence,
     BookSourcePosition,
+    BookStateView,
     L2ProductContract,
     Level2BookReconstructor,
     checkpoint_canonical_rows,
@@ -261,6 +264,75 @@ def _stable_hash(payload: Mapping[str, Any]) -> str:
             default=str,
         ).encode("utf-8")
     ).hexdigest()
+
+
+def retained_book_features(
+    spans: Iterable[CertifiedBookSpan], *, contract: dict, session_id: str,
+    previous_prefix_hash: str | None, through_prefix_hash: str,
+    as_of_commit_seq: int, computed_at: datetime,
+) -> tuple[tuple[BboFeatureFact, ...], tuple[DepthFeatureFact, ...]]:
+    """Project one bounded delivery decision from the certified reader.
+
+    The caller supplies its exact source boundaries and clock. Consume the
+    entire decision before selecting outputs. A storage chunk is never a new
+    decision. The returned candidates do not attest to publication.
+    """
+    from .book_projection import VERIFIER_VERSION, prefix_hash
+
+    product, valuation = unpack_book_contract(contract)
+    if contract["delivery"] != "retained" or contract["contract_version"] != L2_BOOK_FACT_VERSION:
+        raise ValueError("market_book_retained_contract_required")
+    review = BookDeliveryRelease(**contract["config"]["book_delivery_release"])
+    if not session_id or session_id == review.session_id:
+        raise ValueError("market_book_successor_session_required")
+    binding = _stable_hash(contract)
+    cutoff = _utc_time(computed_at, field_name="computed_at")
+    valuation_hash = valuation.material_hash
+
+    def accepted_states() -> Iterator[BookStateView]:
+        chain = previous_prefix_hash
+        previous = None
+        for span in spans:
+            if chain == through_prefix_hash or (chain is None and span.first_receive_ordinal != 1):
+                raise ValueError("market_book_delivery_scope_mismatch")
+            chain = prefix_hash(chain, span.source_hash)
+            if (span.prefix_hash != chain or span.contract_hash != binding
+                    or span.verifier_version != VERIFIER_VERSION or span.series_id != review.series_id
+                    or span.valuation_hash != valuation_hash or span.session_id != session_id
+                    or span.trade_series_id != contract["config"]["trade_series_id"]
+                    or not 1 <= span.first_receive_ordinal <= span.last_receive_ordinal
+                    or not span.first_received_at <= span.last_received_at <= span.known_at <= cutoff
+                    or not 0 <= span.max_commit_seq <= as_of_commit_seq):
+                raise ValueError("market_book_delivery_scope_mismatch")
+            if previous is not None and (
+                span.known_at < previous.known_at or span.max_commit_seq < previous.max_commit_seq
+                or span.connection_epoch < previous.connection_epoch
+                or span.first_receive_ordinal != (
+                    previous.last_receive_ordinal + 1 if span.connection_epoch == previous.connection_epoch else 1
+                )
+            ):
+                raise ValueError("market_book_delivery_discontinuity")
+            last = None
+            for state in span.states:
+                pos = state.source_position
+                position = (pos.receive_ordinal, pos.event_ordinal)
+                if (state.series_id != review.series_id or pos.definition_id != review.definition_id
+                        or pos.session_id != session_id or pos.connection_epoch != span.connection_epoch
+                        or pos.provider_product_id != product.provider_product_id
+                        or not span.first_receive_ordinal <= pos.receive_ordinal <= span.last_receive_ordinal
+                        or (last is not None and position <= last)
+                        or not state.validity_interval_id or state.known_at > span.known_at):
+                    raise ValueError("market_book_delivery_state_mismatch")
+                last = position
+                yield state
+            previous = span
+        if previous is None or chain != through_prefix_hash:
+            raise ValueError("market_book_delivery_incomplete")
+
+    return derive_book_features(
+        accepted_states(), contract=valuation, bbo_series_id=review.bbo_series_id,
+        depth_series_id=review.depth_series_id, computed_at=cutoff,
+    )
 
 
 def _build_execution_book_tape_from_replay(
