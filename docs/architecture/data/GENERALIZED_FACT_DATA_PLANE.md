@@ -2437,6 +2437,16 @@ old opaque versions through the existing hot and cold indexes. A new
 event ordinal. Verify its exact position in the immutable accepted subset.
 A control record inside a segment's range need not be an accepted event.
 
+For a market response, preserve all accepted book revisions in the declared
+observation window, including unnamed intervening events. Use the immutable
+instrument and series, and the source only when specified. Search both
+legacy pages and managed segments. Check each event's commit and knowledge
+time against the response before merging in canonical revision order.
+Across overlapping windows, charge each managed segment once against the
+shared logical byte allowance. The directory records the encoded logical
+size of the header and accepted rows. Verify that count on decode before
+exposing any records.
+
 For an already active cold database, the explicit operator functions in
 `scripts/db/manual_migration_book_segments_v1.py` prepare the schema before
 any managed session. Do not repeat the initial cold conversion or apply

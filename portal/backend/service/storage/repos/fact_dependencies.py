@@ -210,6 +210,73 @@ def _cold_window_revisions(session, *, indexed, requests, cold, max_rows, max_lo
     return sources, selections, logical_bytes
 
 
+def _book_window_revisions(session, *, indexed, reader, max_rows, max_logical_bytes, check_budget):
+    """Resolve overlapping managed windows once per segment under the caller's budget."""
+    from . import book_segments
+    from market_data.canonical_storage import record_to_storage_row
+
+    requests = [r for r in indexed.values() if r["fact_type"] == "market.l2_book"
+                and (r["include_end"] or r["range_start"] < r["range_end"])]
+    if not requests or not isinstance(session, Session) or not book_segments.installed(session):
+        return {}, {}, 0
+    scopes = defaultdict(list)
+    logical_bytes = candidates = 0
+    for offset in range(0, len(requests), _CAUSAL_WINDOW_REQUEST_BATCH_ROWS):
+        _checkpoint(check_budget)
+        batch = requests[offset:offset + _CAUSAL_WINDOW_REQUEST_BATCH_ROWS]
+        found = session.execute(text("""
+            SELECT r.root_id, s.manifest_id, s.logical_byte_count, s.byte_count
+            FROM jsonb_to_recordset(CAST(:requests AS jsonb)) AS r(
+                root_id text, instrument_id text, series_id bigint, source_id bigint,
+                range_start timestamptz, range_end timestamptz, include_end boolean)
+            JOIN market.series series ON series.instrument_id=r.instrument_id
+              AND series.fact_type='market.l2_book' AND (r.series_id IS NULL OR series.id=r.series_id)
+            JOIN market.book_segments s ON s.series_id=series.id
+              AND s.last_observation_at>=r.range_start
+              AND (s.first_observation_at<r.range_end OR (r.include_end AND s.first_observation_at=r.range_end))
+            JOIN market.book_segment_sessions b ON b.session_id=s.session_id
+              AND (r.source_id IS NULL OR b.source_id=r.source_id)
+            LIMIT :limit
+        """), {"requests": _json_bytes(batch).decode("ascii"), "limit": max_rows - candidates + 1})
+        for root, manifest, size, file_size in found:
+            candidates += 1
+            if candidates > max_rows:
+                raise RuntimeError("canonical_window_book_candidate_budget_exceeded: reduce archive page size")
+            if manifest not in scopes:
+                if file_size > reader.limits.max_file_bytes:
+                    raise RuntimeError("canonical_window_book_file_budget_exceeded")
+                logical_bytes += size
+                if logical_bytes > max_logical_bytes:
+                    raise CanonicalSourceByteBudgetExceeded(
+                        logical_bytes=logical_bytes, max_logical_bytes=max_logical_bytes)
+            scopes[manifest].append(root)
+
+    sources, selections = {}, defaultdict(list)
+    edges = 0
+    for manifest, roots in scopes.items():
+        _checkpoint(check_budget)
+        segment = book_segments.committed_segment(
+            session, manifest_id=manifest, reader=True, store_factory=reader.object_store_factory)
+        if segment is None:
+            raise RuntimeError("canonical_window_book_segment_missing")
+        for record in segment.records:
+            _checkpoint(check_budget)
+            # A segment can straddle both a decision clock and a commit fence.
+            # Check each accepted event, including unnamed intermediate states.
+            row = record_to_storage_row(record, series_dimensions=segment.dimensions)
+            for root in roots:
+                if not _window_matches(indexed[root], row):
+                    continue
+                edges += 1
+                if edges > max_rows:
+                    raise RuntimeError("canonical_window_source_budget_exceeded: reduce archive page size")
+                identity = row["id"]
+                if sources.setdefault(identity, row) is not row:
+                    raise RuntimeError(f"canonical_window_duplicate_book_source: fact_version_id={identity}")
+                selections[root].append(identity)
+    return sources, selections, logical_bytes
+
+
 def resolve_causal_window_revisions(session, *, requests, reader, max_rows, max_logical_bytes, check_budget=None):
     """Keep complete bounded canonical windows, including corrections/invalidations.
 
@@ -328,9 +395,13 @@ def resolve_causal_window_revisions(session, *, requests, reader, max_rows, max_
             session, indexed=indexed, requests=cold_requests, cold=cold,
             max_rows=max_rows, max_logical_bytes=max_logical_bytes, check_budget=check_budget,
         )
+    books, book_selections, book_bytes = _book_window_revisions(
+        session, indexed=indexed, reader=reader, max_rows=max_rows,
+        max_logical_bytes=max_logical_bytes - cold_bytes, check_budget=check_budget,
+    )
     identities = sorted({identity for selected in selections.values() for identity in selected})
     sources = read_canonical_dependency_rows(session, identities, reader=reader,
-        max_logical_bytes=max_logical_bytes - cold_bytes, check_budget=check_budget,
+        max_logical_bytes=max_logical_bytes - cold_bytes - book_bytes, check_budget=check_budget,
     )
     if set(sources) != set(identities):
         raise RuntimeError("canonical_window_source_missing")
@@ -341,8 +412,12 @@ def resolve_causal_window_revisions(session, *, requests, reader, max_rows, max_
             if _json_bytes(original) != _json_bytes(row):
                 raise RuntimeError(f"canonical_window_source_overlap_mismatch: fact_version_id={identity}")
         sources[identity] = row
-    for root_id, selected in cold_selections.items():
-        selections[root_id].extend(selected)
+    if sources.keys() & books.keys():
+        raise RuntimeError("canonical_window_book_identity_overlap")
+    sources.update(books)
+    for group in (cold_selections, book_selections):
+        for root_id, selected in group.items():
+            selections[root_id].extend(selected)
     edge_count = 0
     order = lambda identity: (sources[identity]["series_id"], sources[identity]["observation_key"],
                               sources[identity]["revision"])

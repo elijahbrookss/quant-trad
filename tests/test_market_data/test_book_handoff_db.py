@@ -194,6 +194,32 @@ def test_closed_legacy_source_fenced_once(storage, tmp_path, monkeypatch):
             dict(definition, config=malformed))[1]
         return latest, telemetry
 
+    def combined_windows():
+        from portal.backend.service.storage.repos.fact_dependencies import (
+            CanonicalSourceByteBudgetExceeded, resolve_causal_window_revisions,
+        )
+        common = dict(root_id="full", fact_type="market.l2_book", instrument_id="storage-fixture",
+                      series_id=prior.series_id, source_id=None, include_end=True,
+                      range_start=min(r.fact.observation_time for r in result),
+                      range_end=max(r.fact.observation_time for r in result),
+                      root_commit=max(r.market_commit_seq for r in result),
+                      known_at=max(r.fact.known_at for r in result))
+        old = dict(common, root_id="prior", root_commit=max(r.market_commit_seq for r in original))
+        options = dict(requests=[common, old], reader=reader, max_logical_bytes=64*1024**2)
+        with storage.database.session() as session:
+            found, selected = resolve_causal_window_revisions(session, **options, max_rows=6)
+            assert set(found) == {r.fact_version_id for r in result}
+            assert selected["full"] == sorted(found, key=lambda key: found[key]["observation_key"])
+            assert set(selected["prior"]) == {r.fact_version_id for r in original}
+            with pytest.raises(RuntimeError, match="canonical_window_.*budget"):
+                resolve_causal_window_revisions(session, **options, max_rows=5)
+            managed_bytes = session.scalar(text("SELECT sum(logical_byte_count) FROM market.book_segments"))
+            with pytest.raises(CanonicalSourceByteBudgetExceeded):
+                resolve_causal_window_revisions(
+                    session, **dict(options, max_logical_bytes=managed_bytes), max_rows=6)
+            return selected
+
+    before_windows = combined_windows()
     before_retirement = operational_projection()
     assert reopen(old_frozen, old_ids) == old_rows
     archive = PostgresCanonicalFactArchiveRepository(database=storage.database, object_store=f.store,
@@ -207,6 +233,7 @@ def test_closed_legacy_source_fenced_once(storage, tmp_path, monkeypatch):
     assert step == "partition_reclaimed"
     assert read() == result
     assert operational_projection() == before_retirement
+    assert combined_windows() == before_windows
     with monkeypatch.context() as patch:
         # The one managed segment and legacy page share a single allowance.
         patch.setattr(ops, "_COLD_COLLECTOR_MAX_PAGES", 1)
