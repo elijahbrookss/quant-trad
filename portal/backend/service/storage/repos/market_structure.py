@@ -253,6 +253,13 @@ class FeatureIngestionOutcome:
     material_hashes: tuple[str, ...]
 
 
+def _retained_flow_starts(start: datetime, end: datetime) -> int:
+    """Count possible UTC second starts in [start, end) as ceil(end) - ceil(start)."""
+    lo, hi = _utc(start), _utc(end)
+    whole = (hi.replace(microsecond=0) - lo.replace(microsecond=0)) // timedelta(seconds=1)
+    return whole + int(hi.microsecond != 0) - int(lo.microsecond != 0)
+
+
 def _quote_candidate_hash(bbo, depth, responses=()):
     """Bind clocks and provenance with the canonical hash in exact writer order."""
     rows = []
@@ -5180,7 +5187,7 @@ class PostgresMarketStructureRepository:
 
     def _retained_book_responses(self, states, *, contract, saved):
         """Use one short repeatable-read cut for both series. Retry at the original ceilings."""
-        from market_data.book_calculation import RESPONSE_MAX_ROWS, RESPONSE_MAX_WINDOW, check_response_inputs
+        from market_data.book_calculation import RESPONSE_MAX_ROWS, check_response_inputs
         from market_data.book_certification import unpack_book_contract
         from market_data.market_state import (TRADE_FLOW_FEATURE_FACT_TYPE, TRADE_FLOW_FEATURE_FACT_VERSION,
                                               derive_response_features)
@@ -5194,9 +5201,11 @@ class PostgresMarketStructureRepository:
             raise ValueError("market_book_retained_contract_required")
         first = min(s.effective_at for s in states)
         last = max(s.effective_at for s in states)
-        if last - first > RESPONSE_MAX_WINDOW:
-            raise ValueError("book_response_limit: reduce selected range")
         start, end = first - timedelta(seconds=2), last + timedelta(seconds=2)
+        # One nominal minute plus both two-second margins and one boundary
+        # spill. Count possible starts before reading even an empty series.
+        if _retained_flow_starts(start, end) > 65:
+            raise ValueError("book_response_limit: retained spool exceeds 65 possible flow starts")
         with market_storage_lifecycle_repository.dataset_snapshot_session(database=db) as session:
             # Even an empty decision needs actual, correctly scoped input series.
             declared = book_output_series(release.series_id, release.bbo_series_id, release.depth_series_id,

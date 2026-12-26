@@ -27,7 +27,7 @@ from tests.test_market_data.test_source_only_book_db import _capture, _make_book
 pytestmark = pytest.mark.db
 
 
-def _response_source(storage, tmp_path, monkeypatch, *, ends, late=False, terminal=True, deep=False):
+def _response_source(storage, tmp_path, monkeypatch, *, ends, late=False, terminal=True, deep=False, tail_us=None):
     flow = _flow_fixture(storage, tmp_path, monkeypatch)
     feature_id = storage.repo.register_series(instrument_id="storage-fixture", fact_type="market.trade_flow_feature",
         contract_version="market.trade_flow_feature.v1", timeframe_seconds=1)
@@ -64,14 +64,16 @@ def _response_source(storage, tmp_path, monkeypatch, *, ends, late=False, termin
     f.writer = collector._SessionEventWriter(f.repo, f.claim)
 
     def capture(f, root):
-        events = [(1, "10"), (1.4, "9"), (1.6, "4"), (2.2, "7")]
-
+        events = [(1_000_000, "10"), (1_400_000, "9"), (1_600_000, "4"), (2_200_000, "7")]
         if deep:
-            events.extend((2.2 + i * 0.16, str(7 + i % 2)) for i in range(1, 351))
+            events.extend((2_200_000 + i * 160_000, str(7 + i % 2)) for i in range(1, 351))
+        if tail_us is not None:
+            events[0] = (125_419, "10")
+            events.append((tail_us, "8"))
 
         def entries(first, last, clock):
             for ordinal in range(first, last + 1):
-                seconds, depth = events[ordinal - 1]
+                at_us, depth = events[ordinal - 1]
                 levels = [("bid", "99.98", depth)]
                 if ordinal == 1:
                     levels.append(("offer", "100.02", "11"))
@@ -79,7 +81,7 @@ def _response_source(storage, tmp_path, monkeypatch, *, ends, late=False, termin
                         levels.extend(("bid", f"{99.97 - i/100:.2f}", "1") for i in range(687))
                         levels.extend(("offer", f"{100.03 + i/100:.2f}", "1") for i in range(736))
                 kind = "snapshot" if ordinal == 1 else "update"
-                clock.setattr(raw, "BASE", flow.start + timedelta(seconds=seconds - ordinal))
+                clock.setattr(raw, "BASE", flow.start + timedelta(seconds=-ordinal, microseconds=at_us))
                 yield ordinal, "l2_data", ordinal - 1, kind, levels
 
         after = 0
@@ -123,10 +125,6 @@ def test_response_pin_replays_original_trade_and_flow_cut(storage, tmp_path, mon
 
     with monkeypatch.context() as limit:
         limit.setattr("market_data.book_calculation.RESPONSE_MAX_LEVELS", 1)
-        with pytest.raises(ValueError, match="book_response_limit"):
-            submit(cut)
-    with monkeypatch.context() as limit:
-        limit.setattr("market_data.book_calculation.RESPONSE_MAX_WINDOW", timedelta(seconds=1))
         with pytest.raises(ValueError, match="book_response_limit"):
             submit(cut)
 
@@ -316,3 +314,51 @@ def test_response_deep_spool_matches_all_full_book_outputs(storage, tmp_path, mo
         assert {row.fact.row_hash for row in actual} == {
             adapter(item, source=DERIVED_MARKET_STATE_SOURCE).row_hash for item in expected}
     assert len(ids) == 233 and ids == set(receipt["versions"])
+
+
+@pytest.mark.parametrize("tail_us", [61_541_116, 62_000_000, 62_000_001])
+def test_retained_response_admits_exact_padded_scope_before_input_reads(storage, tmp_path, monkeypatch, tail_us):
+    # The first case reproduces the fractional timing of a 61.415697s spool.
+    # The next two are one microsecond apart, on opposite sides of the 65-start bound.
+    f, flow, feature, day, scope, archive = _response_source(
+        storage, tmp_path, monkeypatch, ends=(5,), tail_us=tail_us)
+    assert _archive_day(archive, day)["status"] == "partition_verified"
+    _placement(monkeypatch, storage.today - timedelta(days=1))
+    span, = f.service.certified_book_spans(**scope)
+    first = flow.start + timedelta(microseconds=125_419)
+    last = flow.start + timedelta(microseconds=tail_us)
+    assert (span.states[0].effective_at, span.states[-1].effective_at) == (first, last)
+    owner = dict(session_id=f.claim.session_id, storage_root=tmp_path)
+    if tail_us > 62_000_000:
+        def unexpected(**kwargs):
+            pytest.fail("opened a response input snapshot before scope admission")
+
+        monkeypatch.setattr(market_structure.market_storage_lifecycle_repository, "dataset_snapshot_session", unexpected)
+        with pytest.raises(ValueError, match="book_response_limit"):
+            f.service.advance_book_quotes(**owner)
+        with storage.database.session() as session:
+            assert session.scalar(text("SELECT count(*) FROM market.book_quote_decisions")) == 0
+        return
+
+    reads = []
+    read = storage.repo._iter_canonical_rows_with_session
+
+    def observe(session, **kwargs):
+        reads.append((kwargs["series_id"], kwargs["start"], kwargs["end"]))
+        yield from read(session, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage.repo, "_iter_canonical_rows_with_session", observe)
+        receipt = f.service.advance_book_quotes(**owner)
+    start, end = first - timedelta(seconds=2), last + timedelta(seconds=2)
+    assert reads == [(series, start, end) for series in (flow.trade_series, feature.series_id)]
+    assert receipt["response_count"] == 1 and f.service.retain_book_quotes(**owner, ordinal=1) == receipt
+    pin = f.repo.book_quote_context(session_id=f.claim.session_id, ordinal=1)[2][1, False]["response"]
+    assert (pin["start"], pin["end"]) == (start.isoformat(), end.isoformat())
+    _, valuation = unpack_book_contract(book_contract(f.claim))
+    expected, = derive_response_features(span.states, [flow.trades[0]], [feature], contract=valuation,
+                                         series_id=pin["response_series_id"],
+                                         computed_at=datetime.fromisoformat(pin["computed_at"]))
+    actual, = storage.repo.read_facts(series_id=pin["response_series_id"], start=start, end=end)
+    assert actual.fact.row_hash == canonicalize_response_feature(expected).row_hash
+    assert receipt["versions"][-1] == actual.fact_version_id

@@ -1595,10 +1595,20 @@ The retained selection budget remains 250,000 ladder entries. Charge every
 retained candidate plus the incoming full view before displacing a winner
 or reducing a losing view. The budget spans the whole decision including
 carry. This bounds retained ladders, not total process memory or cumulative
-levels visited. Keep the one-minute effective span for fresh states and
-50,000 rows per input series. Exceeding a limit refuses the decision before
-reservation. Never silently split it. The same canonical transaction writes
-quotes and responses.
+levels visited.
+
+For retained responses the finalized spool can straddle its nominal minute.
+Keep the exact interval from two seconds before the earliest fresh state
+through two seconds after the latest, excluding the upper endpoint. Before
+opening the flow and trade snapshot, count every possible UTC whole-second
+flow start in that interval, including missing rows. Subtract the start
+rounded up to the next whole second from the end rounded up the same way,
+leaving aligned timestamps unchanged. Allow at most 65 starts for the
+nominal minute, four seconds of lookaround and one boundary spill. Keep
+the 50,000-row limit per input series. If a limit is exceeded, refuse before
+reservation. Never truncate the interval or split a decision. Ordinary
+research keeps its one-minute response limit. The same canonical transaction
+writes quotes and responses.
 The last `response_count` IDs in a completed response decision are its
 exact committed response versions, including unchanged versions. The
 receipt does not establish delivery to a consumer.

@@ -304,3 +304,32 @@ def test_retained_ladder_budget_charges_peak_and_preserves_ties_and_late_updates
     assert fresh == [late] and selection.remaining == 0
     with pytest.raises(ValueError, match="book_response_limit"):
         selection.append([], first)
+
+
+@pytest.mark.parametrize("start_us,end_us", [
+    (0, 65_000_000), (0, 65_000_001), (1, 65_000_001), (1, 66_000_000),
+    (-1, 64_999_999), (-1, 65_000_001), (999_999, 1_000_000), (1, 999_999),
+])
+def test_retained_flow_starts_match_exact_half_open_utc_enumeration(start_us, end_us):
+    from datetime import UTC, datetime, timezone
+    from portal.backend.service.storage.repos.market_structure import _retained_flow_starts
+
+    base = datetime(1970, 1, 1, tzinfo=UTC)
+    start = (base + timedelta(microseconds=start_us)).astimezone(timezone(timedelta(hours=-5)))
+    end = (base + timedelta(microseconds=end_us)).astimezone(timezone(timedelta(hours=9)))
+    assert _retained_flow_starts(start, end) == sum(
+        start <= base + timedelta(seconds=i) < end for i in range(-1, 68))
+
+
+def test_retained_flow_admission_does_not_extend_research_response_window():
+    from market_data.book_calculation import BookResponseRequest, calculate_book_window
+
+    start = BASE_TIME.replace(microsecond=0)
+    end = start + timedelta(seconds=61)
+    _, contract = unpack_book_contract(_contract())
+    with pytest.raises(ValueError, match="at most one minute"):
+        calculate_book_window(
+            (), definition_id="l2", session_id=SESSION, series_id=10, start=start, end=end,
+            cutoff=end, as_of_commit_seq=1, contract=contract, bands_bps=(10,),
+            response=BookResponseRequest(30, 1, 31, 1, 22), store=object(),
+        )
