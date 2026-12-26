@@ -168,9 +168,9 @@ def test_cold_history_and_registry_cleanup_both_progress_under_constant_backlog(
     clock = [100.0]
     monkeypatch.setattr(module, "monotonic", lambda: clock[0])
 
-    def prune(database, *, deadline):
+    def prune(database, *, deadline, max_rows):
         calls.append("prune")
-        return {"status": "cold_identity_pruned", "rows_removed": 10_000}
+        return {"status": "cold_identity_pruned", "storage_day": "2026-09-20", "rows_removed": max_rows, "day_complete": True}
 
     def archive(**kwargs):
         calls.append("verify")
@@ -190,11 +190,106 @@ def test_cold_registry_cleanup_uses_spare_run_when_the_archive_scan_is_complete(
     executor = module.CanonicalFactRetentionExecutor(repository=SimpleNamespace(plan=lambda **_: planned, database=object()))
     calls = []
 
-    def prune(database, *, deadline):
+    def prune(database, *, deadline, max_rows):
         calls.append("prune")
-        return {"status": "cold_identity_pruned", "rows_removed": 10_000}
+        return {"status": "cold_identity_pruned", "storage_day": "2026-09-20", "rows_removed": max_rows, "day_complete": True}
 
     monkeypatch.setattr(module, "prune_oldest_retired_identities", prune)
     policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_steps_per_run=2)
     executor.run(policy=policy, storage_root=tmp_path, execute=True)
     assert calls == ["prune", "prune"]
+
+
+def test_cleanup_one_timeout_yields_this_visit_and_reduces_next_target(tmp_path, monkeypatch):
+    planned = _plan([_item("verify_page")]) | {"cold_layout": True}
+    executor = module.CanonicalFactRetentionExecutor(repository=SimpleNamespace(plan=lambda **_: planned, database=object()))
+    attempts = []
+
+    def prune(database, *, deadline, max_rows):
+        attempts.append(max_rows)
+        if len(attempts) == 2:
+            original = RuntimeError()
+            original.pgcode = "57014"
+            original.diag = SimpleNamespace(message_primary="canceling statement due to statement timeout")
+            raise OperationalError("DELETE FROM market.fact_identities", {}, original)
+        return {"storage_day": "2026-09-20", "status": "cold_identity_pruned",
+                "rows_removed": max_rows, "day_complete": len(attempts) > 2}
+
+    monkeypatch.setattr(module, "monotonic", lambda: 1.)
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", prune)
+    monkeypatch.setattr(executor, "_execute_step", lambda **kw: {"status": "page_verified"})
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_steps_per_run=4)
+    run = executor.run(policy=policy, storage_root=tmp_path, execute=True)
+    assert attempts == [1, 2]
+    assert run["outcomes"][0]["rows_removed"] == run["outcomes"][0]["committed_batches"] == 1
+    assert run["outcomes"][1]["status"] == "page_verified"
+    executor.run(policy=policy, storage_root=tmp_path, execute=True)
+    assert attempts[2] == 1
+
+
+@pytest.mark.parametrize("sqlstate,invalidated", [("57014", False), ("55P03", True), ("23503", False)])
+def test_cleanup_never_masks_cancellation_lost_connection_or_constraint(tmp_path, monkeypatch, sqlstate, invalidated):
+    planned = _plan([]) | {"cold_layout": True}
+    executor = module.CanonicalFactRetentionExecutor(repository=SimpleNamespace(plan=lambda **_: planned, database=object()))
+
+    def prune(*a, **kwargs):
+        original = RuntimeError()
+        original.pgcode = sqlstate
+        original.diag = SimpleNamespace(message_primary="canceling statement due to user request")
+        raise OperationalError("DELETE FROM market.fact_identities", {}, original, connection_invalidated=invalidated)
+
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", prune)
+    with pytest.raises(OperationalError):
+        executor.run(policy=CanonicalFactRetentionPolicy(execution_enabled=True), storage_root=tmp_path, execute=True)
+
+
+@pytest.mark.parametrize("seconds,commits,total", [(0., 19, 10_000), (0.5, 8, 8), (0.11, 32, 32)])
+def test_cleanup_releases_fence_between_commits_and_yields(tmp_path, monkeypatch, seconds, commits, total):
+    planned = _plan([_item("verify_page")]) | {"cold_layout": True}
+    executor = module.CanonicalFactRetentionExecutor(repository=SimpleNamespace(plan=lambda **_: planned, database=object()))
+    clock = [0.]
+
+    def prune(database, *, deadline, max_rows):
+        assert 1 <= max_rows <= 1024
+        clock[0] += seconds
+        return {"storage_day": "2026-09-20", "status": "cold_identity_pruned",
+                "rows_removed": max_rows, "day_complete": False}
+
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", prune)
+    monkeypatch.setattr(executor, "_execute_step", lambda **kw: {"status": "page_verified"})
+    run = executor.run(policy=CanonicalFactRetentionPolicy(execution_enabled=True, max_steps_per_run=2),
+                       storage_root=tmp_path, execute=True)
+    assert run["outcomes"][0]["committed_batches"] == commits
+    assert run["outcomes"][0]["rows_removed"] == total
+    assert run["outcomes"][1]["status"] == "page_verified"
+
+
+@pytest.mark.parametrize("stop,reason", [
+    (module.CanonicalRetentionBudgetExceeded, "time_budget"),
+    (module.CanonicalRetentionStopRequested, "stop_requested"),
+])
+def test_cleanup_reports_commits_before_interruption(tmp_path, monkeypatch, stop, reason):
+    plan = _plan([_item("verify_page")]) | {"cold_layout": True}
+    executor = module.CanonicalFactRetentionExecutor(
+        repository=SimpleNamespace(plan=lambda **_: plan, database=object())
+    )
+    attempts = []
+
+    def prune(database, *, deadline, max_rows):
+        attempts.append(max_rows)
+        if len(attempts) == 3:
+            raise stop()
+        return {"storage_day": "2026-09-20", "status": "cold_identity_pruned",
+                "rows_removed": max_rows, "day_complete": False}
+
+    monkeypatch.setattr(module, "monotonic", lambda: 1.)
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", prune)
+    run = executor.run(policy=CanonicalFactRetentionPolicy(execution_enabled=True),
+                       storage_root=tmp_path, execute=True)
+    assert attempts == [1, 2, 4]
+    assert run["stop_reason"] == reason
+    assert len(run["outcomes"]) == 1
+    assert run["outcomes"][0]["committed_batches"] == 2
+    assert run["outcomes"][0]["rows_removed"] == 3
+    assert not run["outcomes"][0]["day_complete"]
