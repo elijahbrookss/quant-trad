@@ -278,3 +278,81 @@ def test_page_and_checkpoint_bind_once_to_their_own_raw_intervals(storage, tmp_p
     assert archive.verify_next_page(fixture.day)["status"] == "page_verified"
     assert archive.verify_next_page(fixture.day)["status"] == "page_verified"
     assert traversals == [expected, expected, {1: expected[1]}, expected]
+
+
+@pytest.mark.parametrize("late_hold", [False, True])
+def test_shared_raw_expiry_checked_once_per_fenced_pass_and_again_at_handoff(
+        storage, tmp_path, monkeypatch, late_hold):
+    from portal.backend.service.storage.repos import market_lifecycle
+
+    monkeypatch.setattr(market_lifecycle, "db", storage.database)
+    lifecycle = market_lifecycle.market_storage_lifecycle_repository
+    fixture = _raw_book_fixture(storage, tmp_path, monkeypatch)
+    for index in range(len(fixture.results)):
+        _publish_book_result(fixture, index)
+    day = fixture.day
+    archive = fact_archival.PostgresCanonicalFactArchiveRepository(
+        database=storage.database, object_store=fixture.store, temporary_directory=tmp_path / "staging",
+        limits=FactArchiveLimits(max_rows=1, row_group_size=1))
+    archive.seal_partition(day)
+    for _ in range(8):
+        if archive.stage_next_page(day)["status"] == "source_exhausted":
+            break
+    for _ in range(2):
+        assert archive.verify_next_page(day)["status"] == "page_verified"
+
+    observed = []
+    original = archive._assert_dependencies_unexpired
+
+    def observe(session, dependencies, **kwargs):
+        # Another connection cannot enter normal expiry. A shared publisher
+        # can enter only during preparation, never in the exclusive handoff.
+        with pytest.raises(market_lifecycle.MarketStorageLifecycleBusyError):
+            with lifecycle.lifecycle_lock(owner_id="expiry-competitor"):
+                pytest.fail("unfenced expiry check")
+        with storage.database.session() as other:
+            shared = other.scalar(text(
+                "SELECT pg_try_advisory_xact_lock_shared(hashtextextended(:name,0))"
+            ), {"name": market_lifecycle._LIFECYCLE_LOCK_NAME})
+        observed.append((shared, sorted((item["target_kind"], item["target_id"]) for item in dependencies)))
+        result = original(session, dependencies, **kwargs)
+        if late_hold:
+            # A concurrent publisher can still write under the shared fence.
+            # A changed set of holds must invalidate this page before admission.
+            with storage.database.session() as writer:
+                writer.execute(text("""
+                    INSERT INTO market.fact_archive_dependencies
+                        (manifest_id, target_kind, target_id, object_key, object_sha256)
+                    SELECT manifest_id, target_kind, 'late-hold', object_key, object_sha256
+                    FROM market.fact_archive_dependencies LIMIT 1
+                """))
+        return result
+
+    monkeypatch.setattr(archive, "_assert_dependencies_unexpired", observe)
+    if late_hold:
+        with pytest.raises(RuntimeError, match="canonical_archive_verification_missing_or_stale"):
+            archive.verify_partition(day)
+        assert archive.inspect_partition(day)["state"] == "sealed"
+        assert _physical(storage, day)["hot_rows"] == 2
+        return
+    targets = sorted(("raw_manifest", identity) for identity in fixture.manifests)
+    assert archive.verify_partition(day)["page_count"] == 2
+    assert observed == [(True, targets)]
+    real_clock = fact_reclamation.monotonic
+    expired = []
+
+    def add_expiry_between_transactions():
+        if not expired:
+            expired.append(fixture.manifests[0])
+            with lifecycle.lifecycle_lock(owner_id="expiry-in-gap"):
+                lifecycle.append_event(operation_id="expiry-after-shared-proof", action="archive_expire",
+                    event_type="completed", target_kind="raw_manifest", target_id=expired[0], evidence={})
+        return real_clock()
+
+    monkeypatch.setattr(fact_reclamation, "monotonic", add_expiry_between_transactions)
+    reclaimer = fact_reclamation.PostgresCanonicalFactReclamationRepository(archive_repository=archive, enabled=True)
+    with pytest.raises(RuntimeError, match=f"canonical_archive_dependency_expired: target_id={fixture.manifests[0]}"):
+        reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True)
+    assert observed == [(True, targets), (True, targets), (False, targets)]
+    assert _physical(storage, day)["hot_rows"] == 2
+    assert archive.inspect_partition(day)["state"] == "verified"
