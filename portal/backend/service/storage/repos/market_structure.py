@@ -2051,8 +2051,9 @@ class PostgresMarketStructureRepository:
         effective_from: datetime,
         mapping_reason: str,
         mapping_source: str,
+        known_at: datetime,
     ) -> str:
-        """Resolve a previously registered exact mapping without creating a version."""
+        """Require the unique, already known and effective open mapping at decision time."""
         params = _instrument_mapping_parameters(
             primary_instrument_id=primary_instrument_id,
             related_instrument_id=related_instrument_id,
@@ -2065,16 +2066,24 @@ class PostgresMarketStructureRepository:
             mapping_id = session.scalar(
                 text(
                     """
-                    SELECT id FROM market.instrument_role_mapping_versions
+                    SELECT id FROM market.instrument_role_mapping_versions AS mapping
                     WHERE id=:id AND primary_instrument_id=:primary
                       AND related_instrument_id=:related AND role=:role
                       AND mapping_reason=:reason AND mapping_source=:source
                       AND effective_from=:effective AND effective_to IS NULL
+                      AND effective_from<=:known_at AND mapping.known_at<=:known_at
                       AND revision=1 AND material_hash=:material_hash
                       AND provenance_hash=:provenance_hash
+                      AND NOT EXISTS (
+                          SELECT FROM market.instrument_role_mapping_versions AS other
+                          WHERE other.primary_instrument_id=:primary AND other.role=:role
+                            AND other.id<>mapping.id AND other.known_at<=:known_at
+                            AND other.effective_from<=:known_at
+                            AND (other.effective_to IS NULL OR other.effective_to>:known_at)
+                      )
                     """
                 ),
-                params,
+                {**params, "known_at": _utc(known_at)},
             )
         if mapping_id is None:
             raise ValueError("market_instrument_mapping_missing_or_changed")
