@@ -167,12 +167,13 @@ def test_publication_continues_only_the_committed_predecessor(
     day, *_ = _prepare_day(storage, managed, tmp_path, monkeypatch, False, split=True)
     archive = PostgresCanonicalFactArchiveRepository(
         database=storage.database, object_store=managed.store, temporary_directory=tmp_path / "staging")
-    restored = []
+    restored_positions = []
     restore = book_projection._restore_previous
     publish = book_segment_retention.publish_next
 
-    def track(scope, segment, product, previous):
-        restored.append(segment.first_receive_ordinal)
+    def track(scope, segment, product, previous, *, capture=None, restored=None):
+        assert capture is None and restored is None
+        restored_positions.append(segment.first_receive_ordinal)
         return restore(scope, segment, product, previous)
 
     def step(archive, session, day, continuation):
@@ -184,7 +185,7 @@ def test_publication_continues_only_the_committed_predecessor(
     monkeypatch.setattr(book_projection, "_restore_previous", track)
     monkeypatch.setattr(book_segment_retention, "publish_next", step)
     assert _archive_day(archive, day)["status"] == "partition_verified"
-    assert restored == ([1, 2, 3] if change_receipt else [1, 2])
+    assert restored_positions == ([1, 2, 3] if change_receipt else [1, 2])
 
 
 def test_publication_changed_destination_rolls_back_and_resumes(storage, managed, tmp_path, monkeypatch):
