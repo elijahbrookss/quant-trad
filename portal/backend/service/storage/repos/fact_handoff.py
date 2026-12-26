@@ -224,12 +224,14 @@ class FactHandoffProof:
         self.cold_days = set()
         self.cold_manifests = {}
         self.canonical_cold_sources = {}
+        self.book_sources = {}
+        self.book_hot_days = set()
         self.targets = set()
         self.retained_bytes = sum(sys.getsizeof(value) for value in (
             self.relations, self.pages, self.catalogs, self.generations, self.certified_counts,
             self.source_batches, self.source_commitments, self.relation_kinds,
             self.header_days, self.hot_days, self.cold_days,
-            self.cold_manifests, self.canonical_cold_sources, self.targets))
+            self.cold_manifests, self.canonical_cold_sources, self.book_sources, self.book_hot_days, self.targets))
         self.bound = None
         self.authority_prepared = False
         self.admitted = False
@@ -430,6 +432,20 @@ class FactHandoffProof:
         current.append(batch)
         self.retained_bytes += sys.getsizeof(current) - before
         self.check_budget()
+
+    def capture_book_sources(self, manifest_id, count, witnesses):
+        from market_data.fact_archive import archive_evidence_hash
+        if (self.bound is not None or manifest_id not in self.source_batches
+                or manifest_id in self.book_sources or count <= 0 or not witnesses):
+            raise RuntimeError("canonical_handoff_source_scope_invalid")
+        before = sys.getsizeof(self.book_hot_days)
+        for row in witnesses.values():
+            if not row["retired"] and row["storage_day"] not in self.book_hot_days:
+                self.book_hot_days.add(self._keep(row["storage_day"]))
+        self.retained_bytes += sys.getsizeof(self.book_hot_days) - before
+        self._assign(self.book_sources, manifest_id, self._keep((
+            count, tuple(sorted(witnesses)), archive_evidence_hash(witnesses),
+        )))
 
     def capture_canonical_cold_sources(self, manifest_id, claims, tids, manifest_hash):
         """Retain the exact batch commitment and six routing bytes per row."""
@@ -687,6 +703,18 @@ class FactHandoffProof:
                 "SELECT 'market.fact_archive_manifests'::regclass::oid"
             )).scalar_one(),
         }
+        if self.book_sources:
+            from .book_segments import body_relation
+            # Fence the exact immutable owners and contributing hot partitions.
+            # Body and certificate commitments are reread after catalog admission.
+            relations = [
+                "market.book_segments", "market.book_segment_sessions",
+                "market.book_segment_certificates", "market.book_segment_bodies",
+                *(body_relation(date.fromisoformat(day)) for day in sorted(self.book_hot_days)),
+            ]
+            for name in relations:
+                session.execute(text(f"LOCK TABLE ONLY {name} IN SHARE MODE NOWAIT"))
+                immutable.add(session.scalar(text("SELECT to_regclass(:name)::oid"), {"name": name}))
         for oid, relation in self.relations.items():
             kind = self.relation_kinds[oid]
             if kind == "hot":
@@ -820,7 +848,8 @@ class FactHandoffProof:
             expected_count = (self.certified_counts[manifest_id] if manifest_id in self.certified_counts
                               else self.catalogs[manifest_id]["canonical_dependencies"].count)
             cold_count = sum(len(data) // 6 for data, _ in self.canonical_cold_sources.get(manifest_id, ()))
-            if (sum(batch.header_count for batch in commitment.batches) + cold_count != expected_count
+            book_count = self.book_sources[manifest_id][0] if manifest_id in self.book_sources else 0
+            if (sum(batch.header_count for batch in commitment.batches) + cold_count + book_count != expected_count
                     or any(batch.cold_count > batch.header_count for batch in commitment.batches)
                     or not re.fullmatch(r"[0-9a-f]{64}", commitment.placement_hash)):
                 raise RuntimeError("canonical_handoff_source_commitment_invalid")
@@ -837,6 +866,12 @@ class FactHandoffProof:
     def verify_sources(self, session, manifest_id, check_budget):
         if not self.admitted or not self.headers_current or manifest_id not in self.fresh_catalogs:
             raise RuntimeError("canonical_handoff_source_proof_not_current")
+        if manifest_id in self.book_sources:
+            from market_data.fact_archive import archive_evidence_hash
+            from .fact_dependencies import certified_book_placements
+            _, ids, digest = self.book_sources[manifest_id]
+            if archive_evidence_hash(certified_book_placements(session, ids, check_budget)) != digest:
+                raise RuntimeError("canonical_handoff_book_source_changed")
         sources = self.canonical_cold_sources.get(manifest_id)
         if sources:
             from .cold_history import cold_page_is_visible

@@ -1555,6 +1555,14 @@ falling back to legacy history. Source membership alone grants no delivery
 authority. A pair decision can also require the exact previously registered
 mapping known and effective at its decision time.
 
+An already committed BBO or depth output retains its exact accepted events and
+checkpoint witnesses through the ordinary archive dependency catalog. Charge
+each distinct input segment before decoding. Keep the raw prefix and checkpoint
+checks. Partition verification requires current certified segment and raw bytes
+even for a still-hot source. The final lifecycle fence rechecks immutable
+ownership, membership, certificate and placement against that pass. This adds
+no per-event registry, producer, delivery claim or background worker.
+
 Use the frozen dataset service's `prepare_book_calculation` for an explicit
 window, availability cutoff, commit ceiling, valuation contract and requested
 depth bands. The verified source prefix, calculation version, actual computation

@@ -8,6 +8,7 @@ import json
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from market_data.book_segments import PREFIX as BOOK_PREFIX
 from market_data.fact_archive import _json_bytes, archive_evidence_hash
 from .cold_history import cold_layout_active
 from .fact_storage import (
@@ -383,11 +384,45 @@ def collect_source_history_archive_refs(session, *, rows, object_store):
     return references
 
 
+def _segment_groups(session, identities, check_budget):
+    from .book_segments import group_event_ids
+
+    managed = [key for key in identities if key.startswith(BOOK_PREFIX)]
+    if not managed:
+        return identities, {}
+    others = [key for key in identities if not key.startswith(BOOK_PREFIX)]
+    return others, group_event_ids(session, managed, check_budget=check_budget)
+
+
+def _segment_sizes(session, groups, check_budget, reader):
+    """Budget one whole decode for each distinct managed input, on either tier."""
+    ids = sorted(groups)
+    for offset in range(0, len(ids), 1000):
+        _checkpoint(check_budget)
+        batch = ids[offset:offset + 1000]
+        found = session.execute(text("""
+            SELECT s.manifest_id,s.logical_byte_count,s.byte_count,s.digest,cardinality(s.members) AS events,
+                   EXISTS (SELECT FROM market.cold_fact_retired_days d WHERE d.storage_day=s.storage_day) AS retired
+            FROM market.book_segments s WHERE s.manifest_id=ANY(:ids)
+        """), {"ids": batch}).mappings().all()
+        if {row["manifest_id"] for row in found} != set(batch):
+            raise RuntimeError("canonical_book_source_missing")
+        for row in found:
+            if row["byte_count"] > reader.limits.max_file_bytes or row["events"] > reader.limits.max_rows:
+                raise RuntimeError("canonical_book_source_segment_budget_exceeded")
+            yield row
+
+
 def _measure_canonical_dependency_rows(session, identities, *, reader, max_logical_bytes, check_budget=None):
     """Charge the same hot documents and complete cold pages as hydration."""
     if not identities:
         return 0
-    logical_bytes = 0
+    identities, segments = _segment_groups(session, identities, check_budget)
+    logical_bytes = sum(row["logical_byte_count"] for row in _segment_sizes(session, segments, check_budget, reader))
+    if logical_bytes > max_logical_bytes:
+        raise CanonicalSourceByteBudgetExceeded(logical_bytes=logical_bytes, max_logical_bytes=max_logical_bytes)
+    if not identities:
+        return logical_bytes
     cold_pages = {}
     cold = reader.cold_history(session) if _cold_enabled(session) else None
     for offset in range(0, len(identities), 1000):
@@ -448,6 +483,15 @@ def _checkpoint_source_groups(session, identities, max_objects, check_budget, *,
     """Locate exact identities without decoding payloads; one cold page per group."""
     groups, manifests = defaultdict(list), {}
     authoritative_manifests = set()
+    identities, segments = _segment_groups(session, identities, check_budget)
+    if len(segments) > max_objects:
+        raise RuntimeError("canonical_checkpoint_source_object_budget_exceeded")
+    for row in _segment_sizes(session, segments, check_budget, reader):
+        # A managed body never participates in the sparse legacy page cache.
+        key = ("book", row["manifest_id"])
+        groups[key] = sorted(segments[row["manifest_id"]])
+        manifests[key] = row
+        authoritative_manifests.add(key)
     cold = reader.cold_history(session) if _cold_enabled(session) else None
     for offset in range(0, len(identities), 1000):
         if check_budget is not None:
@@ -531,7 +575,17 @@ def read_checkpoint_dependency_rows(session, identities, *, reader, byte_verifie
         if check_budget is not None:
             check_budget()
         remaining = max_logical_bytes - retained_bytes
-        if manifest_id is not None:
+        if isinstance(manifest_id, tuple):
+            from .book_segments import object_key
+            segment = manifests[manifest_id]
+            if segment["logical_byte_count"] > remaining:
+                raise CanonicalSourceByteBudgetExceeded(
+                    logical_bytes=retained_bytes + segment["logical_byte_count"],
+                    max_logical_bytes=max_logical_bytes)
+            if segment["retired"]:
+                byte_verifier.verify(object_key(segment["digest"]), segment["digest"],
+                                     expected_bytes=segment["byte_count"])
+        elif manifest_id is not None:
             manifest = manifests[manifest_id]
             if manifest.logical_byte_count > remaining:
                 raise CanonicalSourceByteBudgetExceeded(
@@ -579,6 +633,69 @@ def read_checkpoint_dependency_rows(session, identities, *, reader, byte_verifie
     return result
 
 
+def certified_book_placements(session, manifests, check_budget):
+    """Bind immutable membership, owner, raw custody and current tier at both fences."""
+    from ...market.book_projection import VERIFIER_VERSION
+    from .book_segments import require_directory_placement
+
+    require_directory_placement(session)
+    ids = sorted(manifests)
+    found = {}
+    for offset in range(0, len(ids), 1000):
+        _checkpoint(check_budget)
+        rows = session.execute(text("""
+            SELECT s.manifest_id,s.digest,s.byte_count,a.object_key,a.object_sha256,a.byte_count AS raw_bytes,
+                   encode(sha256(record_send(s)), 'hex') AS directory,
+                   encode(sha256(record_send(b)), 'hex') AS owner,
+                   encode(sha256(record_send(c)), 'hex') AS certificate,
+                   d.storage_day IS NOT NULL AS retired, to_char(s.storage_day,'YYYY-MM-DD') AS storage_day,
+                   c.receipt->'checkpoint_ids' AS checkpoint_ids,
+                   h.tableoid::bigint AS body_relation,pg_relation_filenode(h.tableoid) AS body_filenode,
+                   h.ctid::text AS body_pos,h.xmin::text AS body_tx
+            FROM market.book_segments s
+            JOIN market.book_segment_sessions b ON b.session_id=s.session_id AND b.series_id=s.series_id
+            JOIN market.book_segment_certificates c ON c.manifest_id=s.manifest_id
+              AND c.digest=s.digest AND c.verifier_version=:version AND c.receipt->>'digest'=s.digest
+            JOIN market.raw_archive_manifests a ON a.id=s.manifest_id AND a.session_id=s.session_id
+              AND a.definition_id=b.definition_id AND a.connection_epoch=s.connection_epoch
+              AND a.object_sha256=c.receipt->>'raw_sha256'
+            LEFT JOIN market.book_segment_bodies h ON h.storage_day=s.storage_day AND h.manifest_id=s.manifest_id
+            LEFT JOIN market.cold_fact_retired_days d ON d.storage_day=s.storage_day
+            WHERE s.manifest_id=ANY(:ids) AND (d.storage_day IS NULL)=(h.manifest_id IS NOT NULL)
+        """), {"ids": ids[offset:offset + 1000], "version": VERIFIER_VERSION}).mappings()
+        for row in rows:
+            found[row["manifest_id"]] = dict(row)
+    if set(found) != set(ids):
+        raise RuntimeError("canonical_book_source_certification_incomplete")
+    return found
+
+
+def _verify_segment_sources(session, groups, expected, objects, check_budget, handoff, manifest_id):
+    from .book_segments import committed_segment, object_key
+
+    witnesses = certified_book_placements(session, groups, check_budget)
+    placements = []
+    for key, ids in groups.items():
+        _checkpoint(check_budget)
+        witness = witnesses[key]
+        if objects is not None:
+            objects.verify(object_key(witness["digest"]), witness["digest"], expected_bytes=witness["byte_count"])
+            objects.verify(witness["object_key"], witness["object_sha256"], expected_bytes=witness["raw_bytes"])
+        # Decode one bounded authoritative segment and match all requested rows
+        # to the exact hashes in the independently verified feature catalog.
+        segment = committed_segment(session, manifest_id=key, store=objects.object_store if objects else None)
+        if (segment is None or segment.digest != witness["digest"]
+                or segment.evidence["checkpoint_ids"] != witness["checkpoint_ids"]):
+            raise RuntimeError("canonical_book_source_missing")
+        actual = {record.fact_version_id: record.row_hash for record in segment.records if record.fact_version_id in ids}
+        if actual != {identity: expected[identity] for identity in ids}:
+            raise RuntimeError("canonical_source_dependency_hash_mismatch: managed book")
+        placements.append({"id": key, "tier": "managed_book", "placement": witness})
+    if handoff is not None:
+        handoff.capture_book_sources(manifest_id, sum(map(len, groups.values())), witnesses)
+    return placements
+
+
 def verify_canonical_source_placements(session, dependencies, *, objects=None, check_budget=None,
                                        handoff=None, manifest_id=None, source_verification=None):
     """Recheck exact source headers and cold bytes while lifecycle-fenced.
@@ -590,8 +707,9 @@ def verify_canonical_source_placements(session, dependencies, *, objects=None, c
     expected = {item["fact_version_id"]: item["row_hash"] for item in dependencies}
     if len(expected) != len(dependencies):
         raise RuntimeError("canonical_source_dependency_duplicate")
-    placements = []
-    identities = sorted(expected)
+    identities, segments = _segment_groups(session, sorted(expected), check_budget)
+    placements = (_verify_segment_sources(session, segments, expected, objects, check_budget, handoff, manifest_id)
+                  if segments else [])
     cold_catalog = None
     for offset in range(0, len(identities), 1000):
         if check_budget is not None:
