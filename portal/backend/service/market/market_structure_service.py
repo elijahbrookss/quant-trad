@@ -2632,12 +2632,18 @@ class MarketStructureService:
             with contextlib.suppress(Exception):
                 self.repository.release(claim)
 
-    def advance_book_quotes(self, *, session_id: str, storage_root: Path,
-                            publish_source: bool = False) -> dict | None:
-        """Resolve at most one retained quote decision for this explicit source owner."""
+    def advance_book_quotes(self, *, storage_root: Path, session_id: str | None = None,
+                            definition_id: str | None = None, publish_source: bool = False) -> dict | None:
+        """Resolve at most one decision for a retained definition or explicit session."""
         from .book_projection import VERIFIER_VERSION
 
-        head = self.repository.book_quote_head(session_id=session_id, verifier=VERIFIER_VERSION)
+        if (session_id is None) == (definition_id is None):
+            raise ValueError("market_book_quote_owner_required")
+        if definition_id is not None:
+            head = self.repository.next_book_quote_head(definition_id=definition_id, verifier=VERIFIER_VERSION)
+            session_id = head.session_id
+        else:
+            head = self.repository.book_quote_head(session_id=session_id, verifier=VERIFIER_VERSION)
         target = dict(session_id=session_id, storage_root=storage_root)
         if head.ordinal and not head.completed:
             return self.retain_book_quotes(**target, ordinal=head.ordinal)

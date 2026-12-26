@@ -1670,7 +1670,25 @@ the same second can publish a correction without changing the old receipt.
 This isolated component rejects source-only sessions. No live collector
 invokes it. Retained enrollment and response delivery remain closed.
 
-In isolation, `advance_book_quotes` takes one explicit retained session.
+In isolation, `advance_book_quotes` takes either an explicit retained
+session or a stream definition. After a restart, use the definition. Find
+its unique last binding by predecessor links, independent of timestamps.
+Walk back through sessions without a pin, stopping at the first pinned
+owner or the root. The first pin already checked all earlier handoffs.
+Read only the latest pin and matching completion hash for each owner.
+The number of head reads grows with the unstarted suffix. Missing or
+ambiguous links, cycles and inconsistent bindings found on this walk
+block discovery.
+
+Take one decision for the earliest remaining source. Pending writes, open
+seconds, later spools and unseen interruptions stay with their owner.
+Only interrupted empty predecessors can be skipped. A successor link
+alone never closes a source. Its predecessor can finish already admitted
+source work, but an open predecessor blocks handoff. Discovery reserves
+nothing. The first pin still checks the handoff in its write transaction.
+An explicit session request bypasses discovery only. Neither form grants
+a collector lease or enrolls a live delivery producer.
+
 Use the next original finalized spool in connection and receive order.
 The continuous collector computes response over exactly that spool's fresh
 valid states. Combining adjacent spools could create a response the

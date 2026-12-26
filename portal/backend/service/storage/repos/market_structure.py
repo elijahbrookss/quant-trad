@@ -5144,25 +5144,61 @@ class PostgresMarketStructureRepository:
         return publish_retained_input(db, storage_root=storage_root, day=day,
                                       session_id=session_id, manifest_id=manifest_id)
 
+    def next_book_quote_head(self, *, definition_id, verifier):
+        """Find the oldest outstanding source since the last admitted handoff."""
+        latest = self.latest_book_session(definition_id=definition_id)
+        if latest is None:
+            raise ValueError("market_book_retained_contract_required")
+        current = selected = self.book_quote_head(session_id=latest["session_id"], verifier=verifier)
+        # A first pin already required the preceding source and delivery to finish.
+        # Only an unstarted suffix can still have work behind it.
+        visited = set()
+        while current.ordinal is None and current.predecessor is not None:
+            visited.add(current.session_id)
+            if current.predecessor in visited:
+                raise RuntimeError("market_book_quote_binding_changed")
+            prior = self.book_quote_head(session_id=current.predecessor, verifier=verifier)
+            if (prior.definition_id != definition_id or prior.source_id != current.source_id
+                    or prior.series_id != current.series_id or prior.contract != current.contract):
+                raise RuntimeError("market_book_quote_binding_changed")
+            if not prior.manifest_id:
+                if not prior.interruption:
+                    raise RuntimeError("market_book_quote_predecessor_open")
+            elif (not prior.completed or prior.unfinished is not None or prior.anchor != prior.manifest_id
+                  or prior.previous["interruption_hash"] != prior.interruption):
+                selected = prior
+            elif not (prior.terminal or prior.interruption):
+                raise RuntimeError("market_book_quote_predecessor_open")
+            elif prior.previous["through_prefix_hash"] != prior.prefix:
+                raise RuntimeError("market_book_quote_predecessor_unresolved")
+            current = prior
+        return selected
+
     def book_quote_head(self, *, session_id, verifier):
         """One statement snapshot. Never hold it during verification or feature writes."""
         with db.session() as session:
             head = session.execute(text("""
-                SELECT s.manifest_id,s.storage_day,s.digest,c.receipt->>'prefix_hash' AS prefix,
+                SELECT b.session_id,b.definition_id,b.source_id,b.series_id,b.contract,b.predecessor,
+                       s.manifest_id,s.storage_day,s.digest,s.terminal,c.receipt->>'prefix_hash' AS prefix,
                        CAST(c.receipt->>'known_at' AS timestamptz) AS source_at,
                        (SELECT max(high.max_commit_seq) FROM market.book_segments high
                         WHERE high.series_id=b.series_id) AS ceiling,
                        e.evidence_hash AS interruption,e.evidence->>'digest' AS interrupted_digest,
-                       e.known_at AS interrupted_at,p.ordinal,p.evidence->'decision' AS previous,
-                       p.evidence->'unfinished' AS unfinished,r.completed,
+                       e.known_at AS interrupted_at,
+                       e.definition_id=b.definition_id AND e.evidence ? 'digest' AS marker_bound,
+                       latest.ordinal,p.evidence AS pin,p.evidence->'decision' AS previous,
+                       p.evidence->'unfinished' AS unfinished,anchor.manifest_id AS anchor,
+                       r.completed,r.evidence->>'input_hash' AS input_hash,r.manifest_id AS result_manifest,
                        statement_timestamp() AS cutoff,clock_timestamp() AS computed
                 FROM market.book_segment_sessions b
                 LEFT JOIN LATERAL (
-                    SELECT ordinal,evidence,manifest_id FROM market.book_quote_decisions
-                    WHERE session_id=b.session_id AND NOT completed ORDER BY ordinal DESC LIMIT 1
-                ) p ON true
+                    SELECT ordinal FROM market.book_quote_decisions
+                    WHERE session_id=b.session_id ORDER BY ordinal DESC LIMIT 1
+                ) latest ON true
+                LEFT JOIN market.book_quote_decisions p ON p.session_id=b.session_id
+                    AND p.ordinal=latest.ordinal AND NOT p.completed
                 LEFT JOIN market.book_quote_decisions r ON r.session_id=b.session_id
-                    AND r.ordinal=p.ordinal AND r.completed
+                    AND r.ordinal=latest.ordinal AND r.completed
                 LEFT JOIN market.book_segments anchor ON anchor.manifest_id=p.manifest_id
                     AND anchor.session_id=b.session_id
                 LEFT JOIN LATERAL (
@@ -5185,6 +5221,23 @@ class PostgresMarketStructureRepository:
             """), {"sid": session_id, "v": verifier, "event": _BOOK_INTERRUPTION}).one_or_none()
         if head is None:
             raise ValueError("market_book_retained_contract_required")
+        if (head.contract.get("definition_id") != head.definition_id
+                or head.contract.get("series_id") != head.series_id):
+            raise RuntimeError("market_book_quote_binding_changed")
+        if head.interruption is not None and (not head.marker_bound or head.interrupted_digest != head.digest
+                                              or head.interrupted_at > head.cutoff):
+            raise RuntimeError("market_book_quote_interruption_changed")
+        if head.ordinal is not None:
+            pin = head.pin
+            if (not pin or pin.get("version") != "market.book.quotes.v2"
+                    or pin.get("session") != session_id or pin.get("ordinal") != head.ordinal
+                    or pin.get("contract") != _stable_hash(head.contract) or pin.get("verifier") != verifier
+                    or "unfinished" not in pin or not head.anchor or not isinstance(head.previous, dict)
+                    or head.previous.get("through_manifest_id") != head.anchor
+                    or head.unfinished is not None and (not isinstance(head.unfinished, dict)
+                                                        or set(head.unfinished) != {"after", "prefix", "due"})
+                    or head.completed and (head.result_manifest != head.anchor or head.input_hash != _stable_hash(pin))):
+                raise RuntimeError("market_book_quote_receipt_changed")
         return head
 
     def book_quote_context(self, *, session_id, ordinal):
