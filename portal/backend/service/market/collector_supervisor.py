@@ -134,6 +134,7 @@ class CoinbaseLevel2CollectorAdapter(CoinbaseMarketTradeCollectorAdapter):
         self._pending_release: BookDeliveryRelease | None = None
 
     def _request_release(self, release):
+        release.require_producer()
         with self._release_lock:
             if self._pending_release is not None:
                 raise RuntimeError("book_handoff_already_pending")
@@ -188,8 +189,7 @@ class CoinbaseLevel2CollectorAdapter(CoinbaseMarketTradeCollectorAdapter):
         # An enrolled stream may shed deliveries only with a matching release.
         if "book_delivery_release" in config:
             try:
-                release = BookDeliveryRelease(**config["book_delivery_release"])
-                release.successor_config(config, installed=True)
+                release = BookDeliveryRelease.active_for(config)
                 if (release.definition_id, release.series_id) != (definition["id"], definition["series_id"]):
                     reasons.append("config_mismatch:book_delivery_release")
             except (TypeError, ValueError):

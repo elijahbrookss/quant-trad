@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from .market_state import MarketStateValuationContract
+from .stream_enrollment import BookDeliveryRelease
 from .order_book import (
     BOOK_RECONSTRUCTION_VERSION,
     BookStateView,
@@ -43,10 +44,23 @@ def book_contract(claim) -> dict:
         "trade_series_id", "book_delivery_release",
     )
     config = {key: claim.config[key] for key in selected if key in claim.config}
+    delivery = "source_only"
+    if "book_delivery_release" in config:
+        review = BookDeliveryRelease(**config["book_delivery_release"])
+        review.successor_config(claim.config, installed=True)
+        config["book_delivery_release"] = dict(config["book_delivery_release"])
+        delivery = review.delivery
+        if delivery == "retained":
+            # The one-second trade flow is the response input. Keep exactly
+            # that dependency alongside the existing trade series and output IDs.
+            flow = claim.config.get("flow_feature_series_ids")
+            if not isinstance(flow, dict):
+                raise ValueError("market_book_response_inputs_missing")
+            config["flow_feature_series_ids"] = {"1": flow.get("1")}
     contract = {
         "parser": "coinbase.level2.v1",
         "reconstruction": BOOK_RECONSTRUCTION_VERSION,
-        "delivery": "source_only",
+        "delivery": delivery,
         "provider_product_id": claim.provider_product_id,
         "series_id": claim.series_id,
         "definition_id": claim.definition_id,
@@ -61,9 +75,22 @@ def book_contract(claim) -> dict:
 def unpack_book_contract(contract: dict) -> tuple[L2ProductContract, MarketStateValuationContract]:
     if (contract["parser"] != "coinbase.level2.v1"
             or contract["reconstruction"] != BOOK_RECONSTRUCTION_VERSION
-            or contract["delivery"] != "source_only"):
+            or contract["delivery"] not in ("source_only", "retained")):
         raise ValueError("market_book_contract_unsupported")
     config = contract["config"]
+    if "book_delivery_release" in config:
+        review = BookDeliveryRelease(**config["book_delivery_release"])
+        if (review.delivery != contract["delivery"] or review.series_id != contract["series_id"]
+                or review.definition_id != contract["definition_id"]
+                or review.definition_generation >= contract["definition_generation"]):
+            raise ValueError("market_book_contract_delivery_mismatch")
+    elif contract["delivery"] != "source_only":
+        raise ValueError("market_book_contract_delivery_mismatch")
+    if contract["delivery"] == "retained":
+        flow = config.get("flow_feature_series_ids")
+        if (not isinstance(flow, dict) or set(flow) != {"1"}
+                or any(type(v) is not int or v <= 0 for v in (config.get("trade_series_id"), flow["1"]))):
+            raise ValueError("market_book_response_inputs_missing")
     product = L2ProductContract(
         provider_product_id=contract["provider_product_id"],
         product_definition_version_id=config["product_definition_version_id"],
