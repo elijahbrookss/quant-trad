@@ -116,7 +116,12 @@ def test_l2_book_rule_ignores_lease_renewals_and_times_invalidity_in_grafana():
     assert "s.fact_type = 'market.l2_book'" in sql
     assert "LEFT JOIN market.book_reconstruction_state" in sql
     assert "b.series_id = d.series_id AND b.definition_id = d.id" in sql
-    assert "b.lifecycle = 'valid' THEN 0.0 ELSE 1.0" in sql
+    assert "b.lifecycle = 'valid'" in sql and "THEN 0.0 ELSE 1.0" in sql
+    assert "b.session_id = r.session_id" in sql
+    assert "b.connection_epoch = r.connection_epoch" in sql
+    assert "r.last_received_at >= now() - interval '2 minutes'" in sql
+    assert "WHERE definition_id = d.id" in sql
+    assert "ORDER BY first_received_at DESC LIMIT 1" in sql
     assert "updated_at" not in sql and "lease" not in sql
     assert models["C"]["conditions"][0]["evaluator"] == {"params": [0], "type": "gt"}
     assert rule["for"] == "5m" and rule["noDataState"] == "OK"

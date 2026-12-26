@@ -338,14 +338,17 @@ Grafana UI. UI edits to provisioned resources are not the durable source.
 ### L2 book validity response
 
 `qt-collector-book-invalid` checks the current book for each enabled L2
-definition set to run. The check includes missing projections. It waits five
+definition set to run. A valid book must match the session and connection
+epoch of the most recent raw segment. The segment must contain a frame from
+the past two minutes. This catches missing projections and stale capture even
+if the previous connection had a valid book. The rule waits five
 minutes to allow a reconnect and fresh snapshot. An invalid book can still
 receive messages and update its timestamp throughout this interval.
 
 Check Operations for raw capture and the last accepted position. Inspect session
 events and snapshot arrival before requesting a scoped resynchronization. Keep
 the gap in accepted history. Confirm a valid book and advancing accepted batches
-after recovery. A valid but stalled book requires a separate freshness check.
+after recovery. Compare accepted positions when a valid book stops moving within one connection.
 
 ### Collector reconnect-storm response
 
