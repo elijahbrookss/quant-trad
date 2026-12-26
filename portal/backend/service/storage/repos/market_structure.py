@@ -253,19 +253,24 @@ class FeatureIngestionOutcome:
     material_hashes: tuple[str, ...]
 
 
-def _retained_flow_starts(start: datetime, end: datetime) -> int:
-    """Count possible UTC second starts in [start, end) as ceil(end) - ceil(start)."""
-    lo, hi = _utc(start), _utc(end)
-    whole = (hi.replace(microsecond=0) - lo.replace(microsecond=0)) // timedelta(seconds=1)
-    return whole + int(hi.microsecond != 0) - int(lo.microsecond != 0)
+def _retained_response_bounds(states):
+    """Keep the exact fresh extent and bound occupied UTC seconds, including open ones."""
+    first = last = _utc(states[0].effective_at)
+    seconds = set()
+    for state in states:
+        at = _utc(state.effective_at)
+        seconds.add(at.replace(microsecond=0))
+        if len(seconds) > 63:
+            raise ValueError("book_response_limit: too many fresh quote seconds")
+        first, last = min(first, at), max(last, at)
+    return first, last
 
 
-def _retained_response_flows(flows, first, last, *, extended):
-    # The original padded 65 starts allowed at most 61 between rounded-up
-    # endpoints, hence 62 complete bucket ends in (first, last] at most.
+def _retained_response_flows(flows, first, last):
+    # Up to 62 eligible one-second buckets, each with at most two directions.
     eligible = [flow for flow in flows if flow.bucket_end > first
                 and flow.bucket_start + timedelta(seconds=1) <= last]
-    if extended and len(eligible) > 62:
+    if len(eligible) > 62:
         raise ValueError("book_response_limit: too many eligible flow buckets")
     return eligible
 
@@ -5214,6 +5219,8 @@ class PostgresMarketStructureRepository:
 
     def _retained_book_responses(self, states, *, contract, saved):
         """Use one short repeatable-read cut for both series. Retry at the original ceilings."""
+        from core.execution_control import ExecutionControl, controlled_execution, current_execution_control
+        from core.settings import get_settings
         from market_data.book_calculation import RESPONSE_MAX_ROWS, check_response_inputs
         from market_data.book_certification import unpack_book_contract
         from market_data.market_state import (TRADE_FLOW_FEATURE_FACT_TYPE, TRADE_FLOW_FEATURE_FACT_VERSION,
@@ -5226,30 +5233,18 @@ class PostgresMarketStructureRepository:
         release = BookDeliveryRelease(**config["book_delivery_release"])
         if release.delivery != "retained":
             raise ValueError("market_book_retained_contract_required")
-        first = min(s.effective_at for s in states)
-        last = max(s.effective_at for s in states)
+        first, last = _retained_response_bounds(states)
         start, end = first - timedelta(seconds=2), last + timedelta(seconds=2)
-        # Older pins bounded only ranked rows. Retain their exact admission rules.
-        # A wider provider interval also needs a bound on pre-ranking work.
-        max_revisions, attempt = None, nullcontext()
-        extended = _retained_flow_starts(start, end) > 65
-        if extended:
-            from core.execution_control import ExecutionControl, controlled_execution, current_execution_control
-            from core.settings import get_settings
-
-            # An interval with 62 bucket ends can touch 63 fresh quote seconds.
-            # Charge occupied seconds only. Earlier carry has its own bounds.
-            if len({s.effective_at.replace(microsecond=0) for s in states}) > 63:
-                raise ValueError("book_response_limit: too many fresh quote seconds")
-            max_revisions = RESPONSE_MAX_ROWS
-            control = current_execution_control()
-            if control is None:
-                control = ExecutionControl()
-                policy = get_settings().market_data_lifecycle.canonical_retention
-                control.limit(seconds=policy.execution_statement_timeout_ms / 1000)
-                attempt = controlled_execution(control)
-            elif control.remaining_seconds() is None:
-                raise RuntimeError("market_book_response_attempt_deadline_required")
+        # Reuse a bounded caller without changing its deadline or resetting its clock.
+        control = current_execution_control()
+        attempt = nullcontext()
+        if control is None:
+            control = ExecutionControl()
+            policy = get_settings().market_data_lifecycle.canonical_retention
+            control.limit(seconds=policy.execution_statement_timeout_ms / 1000)
+            attempt = controlled_execution(control)
+        elif control.remaining_seconds() is None:
+            raise RuntimeError("market_book_response_attempt_deadline_required")
         with attempt, market_storage_lifecycle_repository.dataset_snapshot_session(database=db) as session:
             # Even an empty decision needs actual, correctly scoped input series.
             declared = book_output_series(release.series_id, release.bbo_series_id, release.depth_series_id,
@@ -5279,7 +5274,7 @@ class PostgresMarketStructureRepository:
                 rows = market_data_repo._iter_canonical_rows_with_session(
                     session, series_id=series, start=start, end=end, as_of_commit_seq=ceiling,
                     known_at_lte=clock, storage_repository=canonical_fact_storage_repository,
-                    max_revisions=max_revisions,
+                    max_revisions=RESPONSE_MAX_ROWS,
                 )
                 facts, revisions = [], []
                 for row in rows:
@@ -5298,13 +5293,12 @@ class PostgresMarketStructureRepository:
             trades = read("trades", config["trade_series_id"], decode_market_trade_record)
             flows = read("flow", config["flow_feature_series_ids"]["1"], decode_trade_flow_feature_record)
 
-        if extended:
-            control.check()  # Include a final empty read and snapshot release.
+        control.check()  # Include a final empty read and snapshot release.
         if saved is not None and inputs != saved:
             raise RuntimeError("market_book_response_inputs_changed")
         # The original two-second margins can clip irrelevant edge buckets.
         # A response needs a pre-state and a post-state at least one second later.
-        eligible = _retained_response_flows(flows, first, last, extended=extended)
+        eligible = _retained_response_flows(flows, first, last)
         check_response_inputs(states, trades, eligible, contract=valuation, require_complete=False)
         responses = derive_response_features(
             states, trades, eligible, contract=valuation, series_id=release.response_feature_series_id,

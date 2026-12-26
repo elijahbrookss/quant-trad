@@ -306,19 +306,32 @@ def test_retained_ladder_budget_charges_peak_and_preserves_ties_and_late_updates
         selection.append([], first)
 
 
-@pytest.mark.parametrize("start_us,end_us", [
-    (0, 65_000_000), (0, 65_000_001), (1, 65_000_001), (1, 66_000_000),
-    (-1, 64_999_999), (-1, 65_000_001), (999_999, 1_000_000), (1, 999_999),
-])
-def test_retained_flow_starts_match_exact_half_open_utc_enumeration(start_us, end_us):
-    from datetime import UTC, datetime, timezone
-    from portal.backend.service.storage.repos.market_structure import _retained_flow_starts
+def test_response_bounds_count_occupied_utc_seconds_across_offsets_and_out_of_order_states():
+    from datetime import timezone
+    from portal.backend.service.storage.repos.market_structure import _retained_response_bounds
 
-    base = datetime(1970, 1, 1, tzinfo=UTC)
-    start = (base + timedelta(microseconds=start_us)).astimezone(timezone(timedelta(hours=-5)))
-    end = (base + timedelta(microseconds=end_us)).astimezone(timezone(timedelta(hours=9)))
-    assert _retained_flow_starts(start, end) == sum(
-        start <= base + timedelta(seconds=i) < end for i in range(-1, 68))
+    base = BASE_TIME.replace(microsecond=0)
+    # In this offset each pair straddles a local second. Only the UTC bucket matters.
+    offset = timezone(timedelta(milliseconds=500))
+    states = [SimpleNamespace(effective_at=(base + timedelta(seconds=i, milliseconds=ms)).astimezone(offset))
+              for i in reversed(range(63)) for ms in (750, 250)]
+    assert _retained_response_bounds(states) == (base + timedelta(milliseconds=250),
+                                                  base + timedelta(seconds=62, milliseconds=750))
+
+
+def test_response_bounds_keep_both_occurrences_of_a_repeated_hour():
+    from datetime import UTC, datetime
+    from zoneinfo import ZoneInfo
+    from portal.backend.service.storage.repos.market_structure import _retained_response_bounds
+
+    zone = ZoneInfo("America/New_York")
+    first = datetime(2026, 11, 1, 5, 5, tzinfo=UTC)
+    last = first + timedelta(hours=1)
+    for times in ((first, last), (last, first)):
+        states = [SimpleNamespace(effective_at=t.astimezone(zone)) for t in times]
+        assert _retained_response_bounds(states) == (first, last)
+    mixed = [SimpleNamespace(effective_at=first.replace(tzinfo=None)), SimpleNamespace(effective_at=last)]
+    assert _retained_response_bounds(mixed) == (first, last)
 
 
 def test_retained_flow_admission_does_not_extend_research_response_window():
@@ -343,10 +356,10 @@ def test_response_work_counts_actual_eligible_flow_ends_including_aligned_last()
                              bucket_end=base + timedelta(seconds=i + 1)) for i in range(-1, 65)]
     # Original maximum of 62 complete ends. Padded edge rows cannot contribute.
     first = base + timedelta(microseconds=1)
-    assert _retained_response_flows(flows, first, base + timedelta(seconds=62), extended=True) == flows[1:63]
-    assert _retained_response_flows(flows[::2], first, base + timedelta(days=1), extended=True) == flows[2::2]
+    assert _retained_response_flows(flows, first, base + timedelta(seconds=62)) == flows[1:63]
+    assert _retained_response_flows(flows[::2], first, base + timedelta(days=1)) == flows[2::2]
     with pytest.raises(ValueError, match="book_response_limit"):
-        _retained_response_flows(flows, first, base + timedelta(seconds=63), extended=True)
+        _retained_response_flows(flows, first, base + timedelta(seconds=63))
 
 
 def test_response_refuses_excess_fresh_winners_before_opening_snapshot(monkeypatch):

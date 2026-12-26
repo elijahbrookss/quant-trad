@@ -189,16 +189,7 @@ def test_response_pin_replays_original_trade_and_flow_cut(storage, tmp_path, mon
                     submit()
             assert f.repo.book_quote_context(session_id=f.claim.session_id, ordinal=1)[2] == rows
 
-    if tail_us is None:
-        # A pending narrow pin still resumes under a caller with no deadline.
-        from core.execution_control import ExecutionControl, controlled_execution
-
-        outer = ExecutionControl()
-        with controlled_execution(outer):
-            receipt = submit()
-            assert outer.remaining_seconds() is None
-    else:
-        receipt = submit()
+    receipt = submit()
     assert submit() == receipt
     assert receipt["response_count"] == int(not late)
     assert receipt["inserted"] == len(receipt["versions"])
@@ -368,11 +359,8 @@ def test_retained_response_reads_exact_interval_with_sparse_flows(storage, tmp_p
 
     def observe(session, **kwargs):
         from core.execution_control import current_execution_control
-        if tail_us > 62_000_000:
-            assert kwargs["max_revisions"] == 50_000
-            assert current_execution_control().remaining_seconds() > 0
-        else:
-            assert kwargs.get("max_revisions") is None
+        assert kwargs["max_revisions"] == 50_000
+        assert current_execution_control().remaining_seconds() > 0
         reads.append((kwargs["series_id"], kwargs["start"], kwargs["end"]))
         yield from read(session, **kwargs)
 
@@ -417,11 +405,12 @@ def test_response_candidate_cap_precedes_hot_hydration(storage, tmp_path, monkey
         read(1)
 
 
-def test_wide_empty_input_deadline_and_ambient_control(storage, tmp_path, monkeypatch):
+@pytest.mark.parametrize("tail_us", [62_000_000, 62_000_001])
+def test_empty_input_deadline_and_ambient_control(storage, tmp_path, monkeypatch, tail_us):
     from core import execution_control as control
 
     f, _, feature, day, _, archive = _response_source(
-        storage, tmp_path, monkeypatch, ends=(5,), tail_us=62_000_001, late=True)
+        storage, tmp_path, monkeypatch, ends=(5,), tail_us=tail_us, late=True)
     assert _archive_day(archive, day)["status"] == "partition_verified"
     _placement(monkeypatch, storage.today - timedelta(days=1))
     owner = dict(session_id=f.claim.session_id, storage_root=tmp_path)
