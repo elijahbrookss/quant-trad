@@ -228,3 +228,153 @@ def test_restart_after_object_cert_and_pin_then_normal_mixed_day(storage, tmp_pa
     assert advance()["versions"] == []
     assert advance() is None
     assert f.service.retain_book_quotes(**owner, ordinal=1) == receipt
+
+
+def test_reuse_is_one_decision_and_rechecks_current_source(storage, tmp_path, monkeypatch):
+    f, flow, _, _, _, _ = _response_source(storage, tmp_path, monkeypatch, ends=(1, 2, 3, 4), terminal=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(raw, "BASE", flow.start)
+        _capture(f, tmp_path, [(5, "heartbeats", 0, None, [])], ordinal=4, terminal=True)
+    _policy(storage, tmp_path, monkeypatch)
+    _placement(monkeypatch, storage.today)
+    owner = dict(session_id=f.claim.session_id, storage_root=tmp_path)
+    restore, mapped = book_projection._restore_previous, book_projection._mapped_frames
+    restores, reads = [], []
+
+    def load(scope, segment, *args, **kwargs):
+        if kwargs.get("restored") is None:
+            restores.append(segment.first_receive_ordinal)
+        return restore(scope, segment, *args, **kwargs)
+
+    def check(store, segment, *args):
+        reads.append(segment.first_receive_ordinal)
+        return mapped(store, segment, *args)
+
+    monkeypatch.setattr(book_projection, "_restore_previous", load)
+    monkeypatch.setattr(book_projection, "_mapped_frames", check)
+
+    def advance():
+        reads.clear()
+        restores.clear()
+        return f.service.advance_book_quotes(**owner, publish_source=True)
+
+    assert advance() and restores == [1, 1]
+    # A newly recorded checkpoint still crosses the stored levels and opening.
+    assert advance() and restores == [2, 2]
+
+    with monkeypatch.context() as patch:
+        def lose_completion(**kwargs):
+            raise RuntimeError("lost after pin")
+
+        patch.setattr(f.repo, "ingest_market_state_features", lose_completion)
+        with pytest.raises(RuntimeError, match="lost after pin"):
+            advance()
+    # The third spool is read and reconciled twice. Its prefix is rebuilt once.
+    assert restores == [3] and reads == [1, 2, 3] * 2
+    assert _counts(storage) == (5, 3, 3, 2)
+    pin = f.repo.book_quote_context(session_id=f.claim.session_id, ordinal=3)[2][3, False]
+    assert advance() and restores == [3] and reads == [1, 2, 3]
+    assert f.repo.book_quote_context(session_id=f.claim.session_id, ordinal=3)[2][3, False] == pin
+
+    publish = f.repo.publish_book_quote_source
+
+    def stale(**kwargs):
+        publication = publish(**kwargs)
+        # A stale in-memory predecessor cannot stand in for the current receipt.
+        publication.predecessor[0]["prefix_hash"] = "0" * 64
+        return publication
+
+    with monkeypatch.context() as patch:
+        patch.setattr(f.repo, "publish_book_quote_source", stale)
+        assert advance() and restores == [4, 4] and reads == [1, 2, 3, 4] * 2
+
+    # A large predecessor must not force an extra ladder allocation or
+    # prevent a control-only publication that needs no feature levels.
+    monkeypatch.setattr("market_data.book_calculation.RESPONSE_MAX_LEVELS", 1)
+    assert advance()["versions"] == [] and restores == [5, 5]
+    assert _counts(storage) == (5, 5, 5, 5)
+
+
+def test_publication_reuse_rejects_other_scopes_and_cannot_repeat():
+    expected = [("current", {"digest": "abc"})]
+    prior = ({"digest": "prior"}, object(), b"guard")
+    for sid, selected in (("session", expected), ("other", expected),
+                          ("session", [("other", {"digest": "abc"})]),
+                          ("session", [("current", {"digest": "def"})]),
+                          ("session", expected + expected)):
+        offered = book_projection.RetainedInput("session", "current", prior, {"digest": "abc"})
+        assert (offered.take_predecessor(sid, selected) is prior) == (sid == "session" and selected == expected)
+        assert offered.take_predecessor("session", expected) is None
+
+
+@pytest.mark.parametrize("missing", ["checkpoint", "prior", "current"])
+def test_retained_decision_reopens_all_inputs_after_publication(storage, tmp_path, monkeypatch, missing):
+    f, _, _, _, _, _ = _response_source(
+        storage, tmp_path, monkeypatch, ends=(1, 2, 3, 4), source_day=storage.today)
+    _policy(storage, tmp_path, monkeypatch)
+    owner = dict(session_id=f.claim.session_id, storage_root=tmp_path, publish_source=True)
+    for _ in range(2):
+        assert f.service.advance_book_quotes(**owner)
+    with storage.database.session() as tx:
+        keys = tx.scalars(text("""
+            SELECT a.object_key FROM market.book_segments s
+            JOIN market.raw_archive_manifests a ON a.id=s.manifest_id ORDER BY s.first_receive_ordinal
+        """)).all()
+        checkpoint = tx.scalars(text("SELECT object_key FROM market.book_checkpoint_manifests")).one()
+    target = f.store.local_path({"checkpoint": checkpoint, "prior": keys[1], "current": keys[2]}[missing])
+    held = target.with_suffix(".unavailable")
+    publish = f.repo.publish_book_quote_source
+
+    def interrupt(**kwargs):
+        result = publish(**kwargs)
+        target.rename(held)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(f.repo, "publish_book_quote_source", interrupt)
+        try:
+            with pytest.raises(FileNotFoundError):
+                f.service.advance_book_quotes(**owner)
+        finally:
+            if held.exists():
+                held.rename(target)
+    assert _counts(storage) == (4, 3, 2, 2)
+    assert f.service.advance_book_quotes(**owner)
+    assert _counts(storage) == (4, 3, 3, 3)
+
+
+def test_retained_historical_duplicate_disables_tail_reuse(storage, tmp_path, monkeypatch):
+    f, flow, _, _, _, _ = _response_source(storage, tmp_path, monkeypatch, ends=(1, 2), terminal=False)
+    with monkeypatch.context() as patch:
+        # Repeat the second provider event in a new transport position.
+        patch.setattr(raw, "BASE", flow.start - timedelta(milliseconds=1600))
+        _capture(f, tmp_path, [(3, "l2_data", 1, "update", [("bid", "99.98", "9")])], ordinal=2)
+        patch.setattr(raw, "BASE", flow.start)
+        _capture(f, tmp_path, [(4, "heartbeats", 0, None, [])], ordinal=3, terminal=True)
+    _policy(storage, tmp_path, monkeypatch)
+    owner = dict(session_id=f.claim.session_id, storage_root=tmp_path, publish_source=True)
+    for _ in range(2):
+        assert f.service.advance_book_quotes(**owner)
+    publish = f.repo.publish_book_quote_source
+    copied = []
+
+    def observe(**kwargs):
+        result = publish(**kwargs)
+        copied.append(result.predecessor is not None)
+        if len(copied) == 1:
+            previous, reducer, _ = result.predecessor
+            result.predecessor = previous, reducer, b"changed"
+        return result
+
+    monkeypatch.setattr(f.repo, "publish_book_quote_source", observe)
+    with pytest.raises(RuntimeError, match="checkpoint_inputs_changed"):
+        f.service.advance_book_quotes(**owner)
+    assert _counts(storage) == (4, 3, 2, 2)
+    assert f.service.advance_book_quotes(**owner)["versions"] == []
+    assert f.service.advance_book_quotes(**owner)["versions"] == []
+    assert copied == [True, False]
+    with storage.database.session() as tx:
+        assert tx.scalar(text("""
+            SELECT classification FROM market.stream_quality_events
+            WHERE session_id=:sid AND receive_ordinal=3 AND classification='duplicate'
+        """), {"sid": f.claim.session_id}) == "duplicate"

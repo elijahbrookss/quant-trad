@@ -675,7 +675,7 @@ class BookCertificationScope:
         params = {"day": day, "v": version}
         target = ""
         if retained_input is not None:
-            params["sid"], params["id"] = retained_input
+            params["sid"], params["id"] = retained_input.session_id, retained_input.manifest_id
             target = """AND s.manifest_id=:id AND s.session_id=:sid AND EXISTS (
                 SELECT FROM market.book_segment_sessions b
                 WHERE b.session_id=s.session_id AND b.contract->>'delivery'='retained')"""
@@ -5126,7 +5126,8 @@ class PostgresMarketStructureRepository:
         """Certify an explicit retained input without sealing or transferring authority."""
         from .book_segment_retention import publish_retained_input
 
-        publish_retained_input(db, storage_root=storage_root, day=day, session_id=session_id, manifest_id=manifest_id)
+        return publish_retained_input(db, storage_root=storage_root, day=day,
+                                      session_id=session_id, manifest_id=manifest_id)
 
     def book_quote_head(self, *, session_id, verifier):
         """One statement snapshot. Never hold it during verification or feature writes."""

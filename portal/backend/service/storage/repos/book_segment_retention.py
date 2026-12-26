@@ -19,6 +19,7 @@ def publish_retained_input(database, *, storage_root, day, session_id, manifest_
     from core.settings import get_settings
     from core.storage_mounts import configured_archive_root
     from market_data.archive import FilesystemRawArchiveObjectStore
+    from ...market.book_projection import RetainedInput
     from ..history_policy import _archive_policy, _read
     from .cold_history import cold_layout_active
     from .fact_archival import PostgresCanonicalFactArchiveRepository
@@ -47,7 +48,9 @@ def publish_retained_input(database, *, storage_root, day, session_id, manifest_
             filesystem=canonical_fact_retention_repository._filesystem(root))
         if blockers:
             raise RuntimeError(f"market_book_publication_blocked: {blockers}")
-        publish_next(archive, session, day, None, retained_input=(session_id, manifest_id))
+        publication = RetainedInput(session_id, manifest_id)
+        publish_next(archive, session, day, None, retained_input=publication)
+    return publication
 
 
 def publish_next(archive, session, day, continuation, *, retained_input=None):

@@ -1,6 +1,7 @@
 """Apply the same ordered transport and book decisions on receipt and verification."""
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
 import json
 import logging
@@ -730,7 +731,7 @@ def _delivery_lookup(reducer, highwater, store, prior_segments, sequences=None):
     return hydrate
 
 
-def _restore_previous(scope, segment, product, previous):
+def _restore_previous(scope, segment, product, previous, *, capture=None, restored=None):
     from market_data.book_archive import restore_book_checkpoint_parquet
 
     if not previous or previous["lifecycle"] != BookLifecycle.VALID.value:
@@ -747,6 +748,20 @@ def _restore_previous(scope, segment, product, previous):
         scope.store.local_path(row["object_key"]), expected=row, opening=opening,
         definition_id=segment.definition_id, contract=product,
     )
+    # Even for in-call reuse, reopen the checkpoint, every accepted body
+    # and all mapped raw frames. Only the deterministic state reduction can
+    # be skipped, and only for exactly the same ordered inputs.
+    proof = None
+    if capture is not None or restored is not None:
+        proof = hashlib.sha256(json.dumps([dict(row), dict(opening)], default=str, sort_keys=True).encode())
+
+    def history(sequence):
+        nonlocal proof
+        # Duplicate resolution can consult objects outside the checkpoint
+        # tail. Avoid retaining an additional dependency set for that case.
+        proof = None
+        return scope.prior_segments(prior, sequence=sequence)
+
     cursor = checkpoint.source_position.receive_ordinal
     cut = (cursor, checkpoint.source_position.event_ordinal)
     for prior, raw, mapped in scope.prior_segments(segment, first=cursor):
@@ -757,19 +772,44 @@ def _restore_previous(scope, segment, product, previous):
         prefix = scope.previous(prior)
         highwater = (prefix["sequence_highwater"] if prefix
                      and prefix["connection_epoch"] == prior.connection_epoch else None)
-        reduce_frames(
-            reducer, frames, stored=prior.evidence, skip_through=cut, include_states=False,
-            hydrate=_delivery_lookup(
-                reducer, highwater, scope.store, lambda seq: scope.prior_segments(prior, sequence=seq),
-            ),
-        )
-        reducer.release_delivery_hashes()
+        if proof is not None:
+            proof.update(json.dumps([prior.digest, raw["object_sha256"], highwater], sort_keys=True).encode())
+        if restored is None:
+            reduce_frames(
+                reducer, frames, stored=prior.evidence, skip_through=cut, include_states=False,
+                hydrate=_delivery_lookup(reducer, highwater, scope.store, history),
+            )
+            reducer.release_delivery_hashes()
         cursor = prior.last_receive_ordinal + 1
         cut = None
+    if restored is not None:
+        if proof.digest() != restored[2]:
+            raise RuntimeError("market_book_checkpoint_inputs_changed")
+        reducer = restored[1]
     if (cursor != segment.first_receive_ordinal or previous["state_hash"] != reducer.current_state_hash
             or previous["lifecycle"] != reducer.lifecycle.value):
         raise RuntimeError("market_book_checkpoint_tail_changed")
+    if capture is not None and proof is not None:
+        from market_data.book_calculation import RESPONSE_MAX_LEVELS
+
+        if len(reducer.bids) + len(reducer.asks) <= RESPONSE_MAX_LEVELS:
+            capture.predecessor = previous, deepcopy(reducer), proof.digest()
     return reducer
+
+
+@dataclass
+class RetainedInput:
+    """One publication call. Only its matching decision can consume the restored predecessor."""
+    session_id: str
+    manifest_id: str
+    predecessor: tuple[dict, Level2BookReconstructor, bytes] | None = None
+    receipt: dict | None = None
+
+    def take_predecessor(self, session_id, selected):
+        prior, self.predecessor = self.predecessor, None
+        if self.session_id == session_id and selected == [(self.manifest_id, self.receipt)]:
+            return prior
+        return None
 
 
 def certify_next_book_segment(session, *, store, day, continuation=None, retained_input=None):
@@ -781,9 +821,11 @@ def certify_next_book_segment(session, *, store, day, continuation=None, retaine
     if scope.pending is None:
         return None
     segment, _, _, reducer, receipt = _verify_segment(
-        scope, scope.pending, include_states=False, continuation=continuation,
+        scope, scope.pending, include_states=False, continuation=continuation, retained_input=retained_input,
     )
     scope.save(segment, receipt)
+    if retained_input is not None:
+        retained_input.receipt = receipt
     return segment.manifest_id, receipt, reducer
 
 
@@ -792,7 +834,8 @@ def prefix_hash(previous, digest):
     return hashlib.sha256(((previous or "") + digest).encode("ascii")).hexdigest()
 
 
-def _verify_segment(scope, manifest_id, *, include_states, continuation=None, quote_selection=None):
+def _verify_segment(scope, manifest_id, *, include_states, continuation=None, quote_selection=None,
+                    retained_input=None, restored=None):
     from market_data.book_certification import unpack_book_contract
 
     store = scope.store
@@ -805,14 +848,17 @@ def _verify_segment(scope, manifest_id, *, include_states, continuation=None, qu
     # position, policy and evidence. Always resolve the current predecessor first.
     # Cross a newly recorded checkpoint through its persisted opening and
     # typed levels once, even if the checkpoint was the last event of a span.
-    if (continuation is not None and prefix and not prefix["checkpoint_ids"]
-            and prefix == continuation[0]
-            and prefix["lifecycle"] == BookLifecycle.VALID.value
+    reusable = prefix and not prefix["checkpoint_ids"] and prefix["lifecycle"] == BookLifecycle.VALID.value
+    if (continuation is not None and reusable and prefix == continuation[0]
             and continuation[1].current_state_hash == prefix["state_hash"]
             and continuation[1].lifecycle == BookLifecycle.VALID):
         reducer = continuation[1]
     else:
-        reducer = _restore_previous(scope, segment, product, prefix)
+        reducer = _restore_previous(
+            scope, segment, product, prefix,
+            capture=retained_input if reusable else None,
+            restored=restored if reusable and restored and restored[0] == prefix else None,
+        )
     frames = _mapped_frames(store, segment, raw, mapped)
     checkpoints = scope.checkpoints(evidence["checkpoint_ids"])
     sequences = []
@@ -920,7 +966,7 @@ def _delivery_manifests(rows, delivery, marker):
 
 
 def certified_window(repository, *, definition_id, session_id, store, window, delivery=None, quote_retry=None,
-                     quote_selection=None):
+                     quote_selection=None, publication=None):
     """Use the same verifier for a research window or an exact decision slice."""
     marker = repository.book_interruption(
         session_id=session_id, through_manifest_id=delivery.through_manifest_id if delivery else None)
@@ -950,13 +996,16 @@ def certified_window(repository, *, definition_id, session_id, store, window, de
         )
         return
 
-    continuation = None
+    continuation = restored = None
+    if publication is not None and delivery is not None and quote_retry is None and not marker:
+        restored = publication.take_predecessor(session_id, selected)
     for manifest_id, expected in selected:
         # One transaction per span. Never retain a database snapshot while
         # the caller calculates features or reopens a frozen result.
         with repository.book_replay_scope(**scope_args) as scope:
             segment, project, frames, reducer, actual = _verify_segment(
-                scope, manifest_id, include_states=True, continuation=continuation, quote_selection=quote_selection,
+                scope, manifest_id, include_states=True, continuation=continuation,
+                quote_selection=quote_selection, restored=restored,
             )
             if segment.definition_id != definition_id or segment.session_id != session_id or actual != expected:
                 raise RuntimeError("market_book_window_receipt_changed")

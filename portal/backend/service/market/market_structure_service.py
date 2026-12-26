@@ -2647,6 +2647,7 @@ class MarketStructureService:
             return None
         prior = BookDeliveryRange.from_bounds(head.previous) if head.previous else None
         due = head.unfinished and datetime.fromisoformat(head.unfinished["due"]) <= head.computed
+        publication = None
         if not head.prefix or not head.source_at:
             if due and prior and prior.through_manifest_id != head.manifest_id:
                 # A missing certificate on the next spool cannot expand an
@@ -2657,7 +2658,8 @@ class MarketStructureService:
             if publish_source is True:
                 # Publish only this original spool, then sample both clocks
                 # again after commit. A concurrent decision gets its own turn.
-                self.repository.publish_book_quote_source(**target, day=head.storage_day, manifest_id=head.manifest_id)
+                publication = self.repository.publish_book_quote_source(
+                    **target, day=head.storage_day, manifest_id=head.manifest_id)
                 fresh = self.repository.book_quote_head(session_id=session_id, verifier=VERIFIER_VERSION)
                 if (fresh.ordinal, fresh.manifest_id) != (head.ordinal, head.manifest_id):
                     raise RuntimeError("market_book_quote_head_changed")
@@ -2688,10 +2690,11 @@ class MarketStructureService:
             as_of_commit_seq=ceiling, source_cutoff=head.cutoff, computed_at=head.computed,
             interruption_hash=head.interruption,
         )
-        return self.retain_book_quotes(**target, ordinal=(head.ordinal or 0) + 1, decision=cut)
+        return self.retain_book_quotes(**target, ordinal=(head.ordinal or 0) + 1, decision=cut,
+                                       _publication=publication)
 
     def retain_book_quotes(self, *, session_id: str, ordinal: int | None, storage_root: Path,
-                           decision: BookDeliveryRange | None = None) -> dict:
+                           decision: BookDeliveryRange | None = None, _publication=None) -> dict:
         """Publish or resume an exact retained range. This is not a consumer acknowledgement."""
         from market_data.book_calculation import RESPONSE_MAX_LEVELS
         from market_data.book_segments import MAX_EVENTS
@@ -2753,7 +2756,8 @@ class MarketStructureService:
             for span in self.certified_book_spans(definition_id=contract["definition_id"], session_id=session_id,
                                                   storage_root=storage_root, delivery=decision,
                                                   _quote_retry=ordinal if saved is not None else None,
-                                                  _quote_selection=selection):
+                                                  _quote_selection=selection,
+                                                  _publication=_publication if not carry and not saved else None):
                 count += len(span.states)
                 if count > MAX_EVENTS:
                     raise ValueError("market_book_quote_limit: reduce selected range")
@@ -2792,6 +2796,7 @@ class MarketStructureService:
         self, *, definition_id: str, session_id: str, storage_root: Path = DEFAULT_STORAGE_ROOT,
         window: dict | None = None, delivery: BookDeliveryRange | None = None,
         _quote_retry: int | None = None, _quote_selection: RetainedBookSelection | None = None,
+        _publication=None,
     ) -> Iterator[CertifiedBookSpan]:
         """Stream a verified prefix of one managed book without generating research outputs."""
         from .book_projection import VERIFIER_VERSION, certified_projections, certified_window, prefix_hash
@@ -2800,7 +2805,8 @@ class MarketStructureService:
         scope = dict(definition_id=definition_id, session_id=session_id, store=store)
         projections = (certified_projections(self.repository, **scope) if window is None and delivery is None else
                        certified_window(self.repository, **scope, window=window, delivery=delivery,
-                                        quote_retry=_quote_retry, quote_selection=_quote_selection))
+                                        quote_retry=_quote_retry, quote_selection=_quote_selection,
+                                        publication=_publication))
         chain = None
         for segment, project, records, _, high_water, at in projections:
             chain = project.prefix_hash or prefix_hash(chain, segment.digest)

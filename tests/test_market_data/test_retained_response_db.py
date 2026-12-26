@@ -190,8 +190,13 @@ def test_response_excludes_quote_carry_and_timer(storage, quotes, tmp_path):
     first, _, last = f.spans
     session = f.claim.session_id
 
+    class NoReuse:
+        def take_predecessor(self, *args):
+            pytest.fail("carry and timer must restore their own original range")
+
     def submit(n, decision):
-        receipt = f.service.retain_book_quotes(session_id=session, ordinal=n, storage_root=tmp_path, decision=decision)
+        receipt = f.service.retain_book_quotes(session_id=session, ordinal=n, storage_root=tmp_path, decision=decision,
+                                               _publication=NoReuse() if n > 1 else None)
         _, _, rows = f.repo.book_quote_context(session_id=session, ordinal=n)
         return receipt, rows[n, False]
 

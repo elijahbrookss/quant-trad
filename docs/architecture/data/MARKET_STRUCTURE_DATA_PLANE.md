@@ -1705,6 +1705,19 @@ and the next attempt takes a fresh decision. A committed pin still fixes
 the retry. Whole-day verification reuses the certificate and retains all
 current custody checks.
 
+A single advance may avoid calculating a valid predecessor book twice.
+Before applying the selected spool, keep a private copy within the existing
+ladder limit. In the decision pass, reopen and verify the checkpoint and
+its opening, every accepted body and all mapped raw frames as usual.
+Reuse the calculation once only for the same session, manifest, committed
+certificate, predecessor receipt, state hash and connection epoch. Require
+the same checkpoint evidence and the same ordered segment digests, raw
+object hashes and sequence bounds. Always reconcile the current spool.
+
+Use ordinary replay across a new checkpoint, a duplicate requiring
+historical lookup, a carry, timer, interruption, pending retry or change
+of scope. No book copy or mutable cursor passes to the next decision.
+
 No collector, spool acknowledgement, scheduling loop or consumer invokes
 this step. Enrollment stays closed. Before dispatch, prove timely progress
 outside the capture loop and recover the oldest outstanding owner across
