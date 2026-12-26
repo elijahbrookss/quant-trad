@@ -1719,6 +1719,11 @@ longer load a whole checkpoint file into a bytes buffer merely to hash it. A
 read still returns one complete bounded checkpoint because reconstruction needs
 that state; bounded Arrow batches are not a claim of constant total state memory.
 
+For each accepted L2 event, the reducer orders each side of the validated
+book once. The v1 state hash, state view and any snapshot or checkpoint use
+the same immutable levels. Each replay builds its own levels and checks its
+own state hashes. No derived state carries across events as a hash cache.
+
 Collector recovery and retention share `restore_book_checkpoint_parquet` for
 immutable manifest/validity hydration and `Level2BookReconstructor.from_checkpoint`
 for state validation. This verifies checkpoint state consistency, not a second

@@ -28,6 +28,7 @@ from market_data.order_book import (
     L2Mutation,
     L2ProductContract,
     Level2BookReconstructor,
+    book_state_hash,
     checkpoint_canonical_rows,
     translate_coinbase_l2_event,
 )
@@ -161,6 +162,49 @@ def test_snapshot_and_absolute_update_are_atomic() -> None:
     assert result.batch.unknown_zero_delete_count == 1
     assert [item.classification for item in result.quality] == ["unknown_zero_delete"]
     assert result.validity_versions == ()
+
+
+def test_snapshot_and_later_checkpoint_reproduce_v1_levels_and_hashes() -> None:
+    reducer = Level2BookReconstructor(series_id=1, contract=_contract())
+    opening = reducer.process(_snapshot())
+    updated = reducer.process(_event(
+        event_type=L2EventType.UPDATE,
+        receive_ordinal=301,
+        sequence_num=2,
+        updates=[
+            (BookSide.BID, "99", "12"),
+            (BookSide.ASK, "102", "0"),
+            (BookSide.ASK, "103", "5"),
+            (BookSide.BID, "95", "0"),
+        ],
+    ))
+
+    # Pinned v1 values include the source position and the original unsorted
+    # snapshot. A later update cannot mutate the opening view or checkpoint.
+    assert opening.state.bids == ((Decimal(98), Decimal(20)), (Decimal(99), Decimal(10)))
+    assert opening.snapshot.bids == opening.state.bids
+    assert opening.snapshot.asks == opening.state.asks
+    assert updated.batch.before_state_hash == opening.state.state_hash
+    assert updated.batch.after_state_hash == updated.state.state_hash
+    for result, expected_hash, expected_fingerprint in (
+        (opening, "eab74ac3bde2f0154728d88aaf5209c72dbec9d7d93632ed11346285795747a7",
+         "31351747d71de7e1e8ce6d57e4b1f37da2384467d0cbdb6b42c5a2c6e9b620ba"),
+        (updated, "8209b724a62de5d4199fda7fb1600908c5f19df7b8386e1940d0d920aa91b4a2",
+         "12532d8f1e7318435a325648573f5f941a479c623c04d55b612a1f91b7558de5"),
+    ):
+        state = result.state
+        checkpoint, = result.checkpoints
+        assert state.bids == checkpoint.bids
+        assert state.asks == checkpoint.asks
+        assert state.state_hash == checkpoint.state_hash == expected_hash
+        assert checkpoint.content_fingerprint == expected_fingerprint
+        assert book_state_hash(
+            contract=reducer.contract,
+            position=state.source_position,
+            ordering_assurance=reducer.ordering_assurance,
+            bids=dict(reversed(state.bids)),
+            asks=dict(reversed(state.asks)),
+        ) == expected_hash
 
 
 def test_update_before_snapshot_is_suppressed_without_claiming_validity() -> None:
