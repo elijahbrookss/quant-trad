@@ -183,13 +183,36 @@ def _assert_partition(executor, name, oid, bound, parent):
         raise RuntimeError(f"cold_fact_retirement_partition_binding_invalid: relation={name}")
 
 
-def prune_cold_identities(session, day, *, max_rows):
-    """Delete exact matching obsolete registry rows in a bounded transaction."""
-    if type(day) is not date or type(max_rows) is not int or not 1 <= max_rows <= 100_000:
+def _prune_candidates(session, day, max_rows):
+    """Do the bounded historical probes before excluding active writers.
+
+    This list is a read hint. The guarded DELETE must match every identity
+    again against current authority, including the day's visible cold page.
+    """
+    if type(day) is not date or type(max_rows) is not int or not 1 <= max_rows <= 1024:
         raise ValueError("cold_fact_identity_prune_scope_invalid")
+    rows = session.execute(text("""
+        WITH chosen AS MATERIALIZED (
+            SELECT id,series_id,revision,observation_key FROM market.fact_identities
+            WHERE storage_day=:day ORDER BY id LIMIT :limit
+        )
+        SELECT chosen.id, EXISTS (
+            SELECT FROM market.cold_fact_locators loc JOIN market.cold_fact_pages page ON page.id=loc.page_id
+            WHERE loc.id=chosen.id AND page.staged_storage_day=:day
+              AND loc.series_id=chosen.series_id AND loc.revision=chosen.revision
+              AND loc.key_digest=sha256(convert_to(chosen.observation_key,'UTF8'))
+        ) AS matched FROM chosen
+    """), {"day": day, "limit": max_rows}).all()
+    if not all(row.matched for row in rows):
+        raise RuntimeError(f"cold_fact_identity_prune_missing_locator: storage_day={day}")
+    return [row.id for row in rows]
+
+
+def _prune_cold_identities(session, day, candidates):
     session.execute(text("LOCK TABLE market.fact_identities IN ACCESS EXCLUSIVE MODE NOWAIT"))
     if not session.scalar(text("""
-        SELECT EXISTS (SELECT FROM market.cold_fact_retired_days WHERE storage_day=:day)
+        SELECT EXISTS (SELECT FROM market.cold_fact_retired_days WHERE storage_day=:day
+                       AND handoff_kind='recurring')
           AND NOT EXISTS (SELECT FROM market.fact_header_partitions WHERE storage_day=:day)
     """), {"day": day}):
         raise RuntimeError(f"cold_fact_identity_prune_day_not_retired: storage_day={day}")
@@ -197,26 +220,28 @@ def prune_cold_identities(session, day, *, max_rows):
     states = _matching_delete_guards(session, table, {
         "trg_guard_fact_identities": "A", "trg_reject_mutation_fact_identities": "O",
     })
-    count = _delete_with_guards(session, table, states, "", {"day": day, "limit": max_rows}, sql="""
-        WITH candidates AS MATERIALIZED (
-            SELECT id,series_id,revision,observation_key FROM market.fact_identities
-            WHERE storage_day=:day ORDER BY id LIMIT :limit
-        )
+    if not candidates:
+        return 0
+    # Correlate the unique locator check to each selected ID. A join or
+    # EXISTS can start from every locator in the day while writers wait.
+    count = _delete_with_guards(session, table, states, "", {"day": day, "ids": candidates}, sql="""
         DELETE FROM market.fact_identities AS hot
-        USING candidates AS chosen, market.cold_fact_locators AS loc, market.cold_fact_pages AS page
-        WHERE hot.id=chosen.id AND loc.id=chosen.id AND page.id=loc.page_id
-          AND page.staged_storage_day=:day AND loc.series_id=chosen.series_id AND loc.revision=chosen.revision
-          AND loc.key_digest=sha256(convert_to(chosen.observation_key,'UTF8'))
+        WHERE hot.storage_day=:day AND hot.id=ANY(CAST(:ids AS text[]))
+          AND (
+              SELECT TRUE FROM market.cold_fact_locators AS loc
+              JOIN market.cold_fact_pages AS page ON page.id=loc.page_id
+              WHERE loc.id=hot.id AND page.staged_storage_day=:day
+                AND loc.series_id=hot.series_id AND loc.revision=hot.revision
+                AND loc.key_digest=sha256(convert_to(hot.observation_key,'UTF8'))
+          ) IS TRUE
     """).rowcount
-    if count == 0 and session.scalar(text(
-        "SELECT EXISTS (SELECT FROM market.fact_identities WHERE storage_day=:day)"
-    ), {"day": day}):
-        raise RuntimeError(f"cold_fact_identity_prune_missing_locator: storage_day={day}")
+    if count != len(candidates):
+        raise RuntimeError(f"cold_fact_identity_prune_scope_changed: storage_day={day}")
     return count
 
 
-def prune_oldest_retired_identities(database, *, deadline):
-    """Own one bounded cleanup batch with a short, retryable writer fence."""
+def prune_oldest_retired_identities(database, *, deadline, max_rows=32):
+    """Commit one bounded cleanup batch with a short, retryable writer fence."""
     from .cold_history import cold_layout_active
     from .market_lifecycle import _LIFECYCLE_LOCK_NAME, MarketStorageLifecycleBusyError
 
@@ -234,6 +259,8 @@ def prune_oldest_retired_identities(database, *, deadline):
         """))
         if day is None:
             return None
+        candidates = _prune_candidates(session, day, max_rows)
+        deadline()
         if not session.scalar(text("SELECT pg_try_advisory_xact_lock(hashtextextended(:name,0))"),
                               {"name": _LIFECYCLE_LOCK_NAME}):
             raise MarketStorageLifecycleBusyError("cold_fact_identity_prune_lifecycle_busy")
@@ -241,10 +268,12 @@ def prune_oldest_retired_identities(database, *, deadline):
             "SELECT EXISTS (SELECT FROM market.cold_fact_pruned_days WHERE storage_day=:day)"
         ), {"day": day}):
             return None
-        removed = prune_cold_identities(session, day, max_rows=10_000)
+        removed = _prune_cold_identities(session, day, candidates)
         finished = not session.scalar(text(
             "SELECT EXISTS (SELECT FROM market.fact_identities WHERE storage_day=:day)"
         ), {"day": day})
+        if not removed and not finished:
+            raise RuntimeError(f"cold_fact_identity_prune_scope_changed: storage_day={day}")
         if finished:
             session.execute(text("INSERT INTO market.cold_fact_pruned_days VALUES (:day)"), {"day": day})
         deadline()

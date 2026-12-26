@@ -633,6 +633,23 @@ parent in one transaction. A committed reversal uses the same sequence
 in the opposite direction. Remove this operator with the compatibility
 window.
 
+For a retired recurring day, the same worker clears redundant SQL identities
+in short transactions. It selects a bounded set from the oldest unfinished
+day before requesting exclusive access. Each transaction then rechecks the
+retirement receipt and absence of the header, matches every selected identity
+to its exact cold locator and day under the lock, and rolls back on any
+mismatch. Only an empty day earns the completion receipt. Earlier commits
+survive interruption. Freed identity space can be reused by PostgreSQL.
+Measure dropped partition blocks separately from identity cleanup.
+
+The executor starts with one identity. A full batch committed in under
+100 ms can double the next target up to 1,024. A confirmed statement timeout
+halves it, down to one, and defers cleanup for the rest of this visit.
+An external cancellation propagates. A lock refusal
+yields to other work. Each turn stops at day completion, 32 commits, 10,000
+rows, or the first commit after four seconds, within the usual run budget.
+The one-second per-statement limit remains in force.
+
 The worker retains only in-process **scheduling hints**, never an executable
 plan. It revisits a partially processed day and advances beyond a failed/busy
 day or fully blocked candidate page so later days are not starved. A failed or

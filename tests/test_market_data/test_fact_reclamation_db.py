@@ -220,6 +220,22 @@ def test_cold_daily_retirement_publishes_and_prunes_exactly(storage, tmp_path, m
     assert _ingest(storage, same).noop_count == 1
     _ingest(storage, replace(same, known_at=BASE + timedelta(seconds=2), accepted_at=BASE + timedelta(seconds=2),
                              payload={**same.payload, "rate": "0.3", "raw_rate": "0.3"}))
+    from portal.backend.service.storage.repos import cold_retirement
+    candidates = cold_retirement._prune_candidates
+
+    def stale_probe(session, day, max_rows):
+        return candidates(session, day, max_rows) + ["not-a-retired-identity"]
+
+    for probe in (stale_probe, lambda *_: []):
+        with monkeypatch.context() as patch:
+            patch.setattr(cold_retirement, "_prune_candidates", probe)
+            with pytest.raises(RuntimeError, match="cold_fact_identity_prune_scope_changed"):
+                prune_oldest_retired_identities(storage.database, deadline=lambda: None)
+    with storage.database.session() as session:
+        assert session.scalar(text("SELECT count(*) FROM market.fact_identities WHERE storage_day=:day"),
+                              {"day": day}) == len(identities)
+        assert not session.scalar(text("SELECT EXISTS (SELECT FROM market.cold_fact_pruned_days WHERE storage_day=:day)"),
+                                  {"day": day})
     cleanup = prune_oldest_retired_identities(storage.database, deadline=lambda: None)
     assert cleanup["day_complete"] and cleanup["rows_removed"] == len(identities)
     with storage.database.session() as session:
