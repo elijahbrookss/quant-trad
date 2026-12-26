@@ -104,3 +104,20 @@ def test_collector_reconnect_storm_rule_is_bounded_sustained_and_actionable():
         "severity": "warning",
     }
     assert {"summary", "first_action", "recovery"} <= set(rule["annotations"])
+
+
+def test_l2_book_rule_ignores_lease_renewals_and_times_invalidity_in_grafana():
+    config = ROOT / "docker/grafana/provisioning/alerting/collector-safety.yml"
+    rules = yaml.safe_load(config.read_text(encoding="utf-8"))["groups"][0]["rules"]
+    rule = next(item for item in rules if item["uid"] == "qt-collector-book-invalid")
+    models = {item["refId"]: item["model"] for item in rule["data"]}
+    sql = models["A"]["rawSql"]
+    assert "d.enabled AND d.desired_state = 'running'" in sql
+    assert "s.fact_type = 'market.l2_book'" in sql
+    assert "LEFT JOIN market.book_reconstruction_state" in sql
+    assert "b.series_id = d.series_id AND b.definition_id = d.id" in sql
+    assert "b.lifecycle = 'valid' THEN 0.0 ELSE 1.0" in sql
+    assert "updated_at" not in sql and "lease" not in sql
+    assert models["C"]["conditions"][0]["evaluator"] == {"params": [0], "type": "gt"}
+    assert rule["for"] == "5m" and rule["noDataState"] == "OK"
+    assert rule["execErrState"] == "Alerting"

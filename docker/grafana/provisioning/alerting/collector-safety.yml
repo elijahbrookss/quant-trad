@@ -186,3 +186,69 @@ groups:
           owner: qt-infra
           severity: warning
         isPaused: false
+      - uid: qt-collector-book-invalid
+        title: Collector has no valid L2 book
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: quanttrad-postgres
+            model:
+              datasource:
+                type: grafana-postgresql-datasource
+                uid: quanttrad-postgres
+              editorMode: code
+              format: table
+              rawQuery: true
+              rawSql: >-
+                SELECT d.id AS definition_id,
+                       CASE WHEN b.lifecycle = 'valid' THEN 0.0 ELSE 1.0 END::double precision AS value
+                FROM market.stream_definitions d
+                JOIN market.series s ON s.id = d.series_id
+                LEFT JOIN market.book_reconstruction_state b
+                  ON b.series_id = d.series_id AND b.definition_id = d.id
+                WHERE d.enabled AND d.desired_state = 'running'
+                  AND s.fact_type = 'market.l2_book'
+          - refId: C
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: __expr__
+            model:
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              reducer: last
+              type: threshold
+              conditions:
+                - evaluator:
+                    params: [0]
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params: [C]
+                  reducer:
+                    params: []
+                    type: last
+                  type: query
+        noDataState: OK
+        execErrState: Alerting
+        for: 5m
+        annotations:
+          first_action: >-
+            Check Operations for the last valid book, snapshot, disconnects and
+            raw capture. Preserve the gap even if a fresh snapshot recovers.
+          recovery: >-
+            Confirm the book is valid and accepted updates have resumed.
+          summary: >-
+            Collector {{ $labels.definition_id }} has lacked a valid L2 book
+            for five minutes.
+        labels:
+          component: market-data-collector
+          owner: qt-infra
+          severity: warning
+        isPaused: false
