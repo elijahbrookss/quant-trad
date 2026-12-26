@@ -393,15 +393,12 @@ def _book_source_id(position):
                          position["receive_ordinal"], position["event_ordinal"])
 
 
-def _managed_book_sources(session, positions):
-    """Resolve the batch once per immutable session, including repeated feature inputs."""
+def _book_source_bindings(session, session_ids):
+    """Select immutable managed owners, never the stream's present configuration."""
     from market_data.book_certification import unpack_book_contract
     from .book_segments import installed
 
-    groups = defaultdict(list)
-    for position in positions:
-        groups[position["session_id"]].append(position)
-    if not groups or not installed(session):
+    if not session_ids or not installed(session):
         return {}
     owners = session.execute(text("""
         SELECT b.session_id,b.definition_id,b.series_id,b.source_id,b.contract,
@@ -410,7 +407,7 @@ def _managed_book_sources(session, positions):
         LEFT JOIN market.sources src ON src.id=b.source_id
         LEFT JOIN market.series series ON series.id=b.series_id
         WHERE b.session_id=ANY(:sessions)
-    """), {"sessions": list(groups)}).mappings()
+    """), {"sessions": list(session_ids)}).mappings()
     result = {}
     for owner in owners:
         contract = owner["contract"]
@@ -421,7 +418,17 @@ def _managed_book_sources(session, positions):
                 or contract["series_id"] != owner["series_id"]):
             raise RuntimeError("market_feature_book_binding_mismatch")
         product, _ = unpack_book_contract(contract)
-        sid = owner["session_id"]
+        result[owner["session_id"]] = owner, product
+    return result
+
+
+def _managed_book_sources(session, positions):
+    """Resolve the batch once per immutable session, including repeated feature inputs."""
+    groups = defaultdict(list)
+    for position in positions:
+        groups[position["session_id"]].append(position)
+    result = {}
+    for sid, (owner, product) in _book_source_bindings(session, groups).items():
         ids = {_book_source_id(p) for p in groups[sid]}
         rows = canonical_fact_storage_repository.read_rows_by_ids(session, sorted(ids))
         result[sid] = owner, product, rows

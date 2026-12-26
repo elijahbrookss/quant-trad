@@ -323,11 +323,13 @@ def admit_segment(session, *, claim, manifest_id, facts, evidence):
     return True, segment.max_commit_seq
 
 
-def rows_by_id(session, ids, store_factory):
-    """Resolve exact positions, decode each relevant segment once per input batch."""
+def group_event_ids(session, ids, *, check_budget=None):
+    """Locate candidate segments without fetching their bodies or asserting acceptance."""
     groups = defaultdict(set)
     keys = list(ids)
     for start in range(0, len(keys), 1000):
+        if check_budget is not None:
+            check_budget()
         batch = keys[start:start + 1000]
         positions = [parse_event_id(key) for key in batch]
         rows = session.execute(text("""
@@ -345,6 +347,13 @@ def rows_by_id(session, ids, store_factory):
             if not row.covered:
                 raise RuntimeError("book_identity_missing")
             groups[row.manifest_id].add(batch[row.idx-1])
+    return groups
+
+
+def rows_by_id(session, ids, store_factory):
+    """Resolve exact positions, decode each relevant segment once per input batch."""
+    keys = list(ids)
+    groups = group_event_ids(session, keys)
     found = {}
     buffered = _can_release_body_lock(session)
     for manifest, selected in groups.items():
