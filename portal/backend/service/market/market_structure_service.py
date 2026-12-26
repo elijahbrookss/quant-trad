@@ -102,6 +102,7 @@ from market_data.structure import (
     translate_coinbase_market_trade,
 )
 from market_data.stream_enrollment import (
+    BookDeliveryRelease,
     book_output_series,
     QualificationEvidence,
     StreamEnrollment,
@@ -188,6 +189,29 @@ MARKET_STRUCTURE_PAIRS: Mapping[str, MarketStructurePairContract] = {
         spot_product_id="SOL-USD",
     ),
 }
+
+
+def _pair_contract(pair_id: str) -> MarketStructurePairContract:
+    pair = MARKET_STRUCTURE_PAIRS.get(str(pair_id or "").strip().lower())
+    if pair is None:
+        raise ValueError(f"market_structure_pair_invalid: allowed={','.join(MARKET_STRUCTURE_PAIRS)}")
+    return pair
+
+
+def _pair_definition_ids(product_id: str) -> tuple[str, str]:
+    slug = product_id.lower().replace("-", "_")
+    return f"ms_coinbase_{slug}", f"ms_coinbase_l2_{slug}"
+
+
+def _pair_mapping(pair: MarketStructurePairContract, spot_id: str) -> dict[str, Any]:
+    return dict(
+        primary_instrument_id=pair.futures_instrument_id,
+        related_instrument_id=spot_id,
+        role="spot_reference",
+        effective_from=AUTHENTICATED_STREAM_PROOF_EFFECTIVE_AT,
+        mapping_reason="operator-approved futures/spot market-structure relationship",
+        mapping_source="market_structure_authenticated_stream_proof.v1",
+    )
 
 
 def _trade_fleet_manifest() -> StreamEnrollmentManifest:
@@ -636,6 +660,75 @@ class MarketStructureService:
             "definitions": definitions,
         }
 
+    def _pair_definitions(self, pair: MarketStructurePairContract):
+        """Read both sides together. Never substitute another product or venue."""
+        expected = {}
+        products = (pair.futures_product_id, pair.spot_product_id)
+        for product in products:
+            trades, book = _pair_definition_ids(product)
+            expected[trades] = product, ("market_trades", "heartbeats"), MARKET_TRADE_FACT_VERSION
+            expected[book] = product, ("level2", "heartbeats"), L2_BOOK_FACT_VERSION
+        instruments = {pair.futures_product_id: pair.futures_instrument_id}
+        found = {}
+        for row in self.repository.list_stream_definitions():
+            key = row["id"]
+            coinbase = row["provider"] == "COINBASE" and row["venue"] == "COINBASE_DIRECT"
+            if key not in expected:
+                # Definition upsert resolves by identity, even under an alias.
+                if (coinbase and row["provider_product_id"] in products
+                        and tuple(row["channels"]) in (("market_trades", "heartbeats"), ("level2", "heartbeats"))):
+                    raise RuntimeError(f"market_structure_pair_definition_alias: definition_id={key}")
+                continue
+            product, channels, contract = expected[key]
+            instrument = instruments.setdefault(product, row["instrument_id"])
+            if (key in found or not coinbase or row["source_kind"] != "stream"
+                    or row["provider_product_id"] != product or row["instrument_symbol"] != product
+                    or tuple(row["channels"]) != channels or row["contract_version"] != contract
+                    or row["instrument_id"] != instrument):
+                raise RuntimeError(f"market_structure_pair_definition_mismatch: definition_id={key}")
+            found[key] = row
+        return found
+
+    def _pair_feature_inputs(self, pair: MarketStructurePairContract, known_at: datetime):
+        """Use only registered identities. Current delivery is separate from historical BBO."""
+        definitions = self._pair_definitions(pair)
+        bbo_ids = []
+        for product in (pair.futures_product_id, pair.spot_product_id):
+            _, key = _pair_definition_ids(product)
+            if key not in definitions:
+                raise RuntimeError(f"market_structure_pair_book_missing: definition_id={key}")
+            row = definitions[key]
+            cfg = row["config"]
+            bbo = market_data_repo.resolve_series_id(
+                instrument_id=row["instrument_id"], fact_type=BBO_FACT_TYPE,
+                contract_version=BBO_FACT_VERSION, timeframe_seconds=1)
+            if (row["series_fact_type"] != L2_BOOK_FACT_TYPE or row["timeframe_seconds"] is not None
+                    or cfg.get("schema_version") != "market_structure_l2_stream_config.v1"
+                    or type(cfg.get("bbo_series_id")) is not int or cfg["bbo_series_id"] != bbo):
+                raise RuntimeError(f"market_structure_pair_bbo_mismatch: definition_id={key}")
+            if "book_delivery_release" in cfg:
+                release = BookDeliveryRelease(**cfg["book_delivery_release"])
+                release.successor_config(cfg, installed=True)
+                if (release.definition_id, release.series_id) != (key, row["series_id"]):
+                    raise RuntimeError(f"market_structure_pair_release_mismatch: definition_id={key}")
+            elif {"enrollment_id", "manifest_hash", "output_series"} & cfg.keys():
+                expected = book_output_series(row["series_id"], bbo, cfg.get("depth_series_id"),
+                                              cfg.get("response_feature_series_id"))
+                if not cfg.get("enrollment_id") or not cfg.get("manifest_hash") or cfg.get("output_series") != expected:
+                    raise RuntimeError(f"market_structure_pair_outputs_mismatch: definition_id={key}")
+            elif cfg.get("pair_id") != pair.pair_id:
+                raise RuntimeError(f"market_structure_pair_owner_mismatch: definition_id={key}")
+            bbo_ids.append(bbo)
+        spot_id = definitions[_pair_definition_ids(pair.spot_product_id)[1]]["instrument_id"]
+        mapping_id = self.repository.require_instrument_mapping(**_pair_mapping(pair, spot_id), known_at=known_at)
+        basis = market_data_repo.resolve_series_id(
+            instrument_id=pair.futures_instrument_id, fact_type=BASIS_FACT_TYPE,
+            contract_version=BASIS_FACT_VERSION, timeframe_seconds=1)
+        derivative = market_data_repo.resolve_series_id(
+            instrument_id=pair.futures_instrument_id, fact_type=DERIVATIVE_STATE_FACT_TYPE,
+            contract_version=DERIVATIVE_STATE_FACT_VERSION, timeframe_seconds=None)
+        return bbo_ids[0], bbo_ids[1], mapping_id, basis, derivative
+
     def configure_pair(
         self,
         *,
@@ -644,14 +737,22 @@ class MarketStructureService:
         max_spool_bytes: int = DEFAULT_SPOOL_BYTES,
         max_segment_bytes: int = DEFAULT_SEGMENT_BYTES,
     ) -> dict[str, Any]:
-        normalized_pair = str(pair_id or "").strip().lower()
-        pair = MARKET_STRUCTURE_PAIRS.get(normalized_pair)
-        if pair is None:
-            raise ValueError(
-                f"market_structure_pair_invalid: allowed={','.join(MARKET_STRUCTURE_PAIRS)}"
-            )
+        pair = _pair_contract(pair_id)
+        normalized_pair = pair.pair_id
+        # Pair setup writes trade and book definitions separately. Reject the
+        # entire request before the first write if any sibling has another owner.
+        installed = self._pair_definitions(pair)
+        for row in installed.values():
+            cfg = row["config"]
+            if (row["enabled"] or row["lease_current"] or row["desired_state"] != "stopped"
+                    or cfg.get("pair_id") != pair.pair_id
+                    or {"manifest_hash", "enrollment_id", "book_delivery_release", "output_series"} & cfg.keys()):
+                raise RuntimeError(f"market_structure_pair_definition_owned: definition_id={row['id']}")
+        if installed and len(installed) != 4:
+            raise RuntimeError("market_structure_pair_incomplete: reconcile partial configuration")
         futures = get_instrument_record(pair.futures_instrument_id)
-        if str(futures.get("symbol")) != pair.futures_product_id:
+        if (str(futures.get("id")) != pair.futures_instrument_id
+                or str(futures.get("symbol")) != pair.futures_product_id):
             raise RuntimeError(
                 "market_structure_catalog_conflict: futures instrument/product mismatch"
             )
@@ -666,6 +767,10 @@ class MarketStructureService:
             raise RuntimeError(
                 f"market_structure_spot_registration_failed: product_id={pair.spot_product_id} error={error}"
             )
+        if (spot.get("symbol") != pair.spot_product_id or not spot.get("id")
+                or any(row["instrument_id"] != spot["id"] for row in installed.values()
+                       if row["provider_product_id"] == pair.spot_product_id)):
+            raise RuntimeError("market_structure_catalog_conflict: spot instrument/product mismatch")
         trade_source = SourceIdentity(
             provider="COINBASE",
             venue="COINBASE_DIRECT",
@@ -811,7 +916,7 @@ class MarketStructureService:
                     "quantity_semantics": "provider_proven",
                 },
             )
-            definition_id = f"ms_coinbase_{product_id.lower().replace('-', '_')}"
+            definition_id, l2_definition_id = _pair_definition_ids(product_id)
             definition = self.repository.upsert_stream_definition(
                 definition_id=definition_id,
                 source_id=source_id,
@@ -840,9 +945,6 @@ class MarketStructureService:
                 },
             )
             definitions.append(definition)
-            l2_definition_id = (
-                f"ms_coinbase_l2_{product_id.lower().replace('-', '_')}"
-            )
             l2_definition = self.repository.upsert_stream_definition(
                 definition_id=l2_definition_id,
                 source_id=l2_source_id,
@@ -917,14 +1019,7 @@ class MarketStructureService:
                     ).material_hash,
                 }
             )
-        mapping_id = self.repository.register_instrument_mapping(
-            primary_instrument_id=str(futures["id"]),
-            related_instrument_id=str(spot["id"]),
-            role="spot_reference",
-            effective_from=AUTHENTICATED_STREAM_PROOF_EFFECTIVE_AT,
-            mapping_reason="operator-approved futures/spot market-structure relationship",
-            mapping_source="market_structure_authenticated_stream_proof.v1",
-        )
+        mapping_id = self.repository.register_instrument_mapping(**_pair_mapping(pair, str(spot["id"])))
         return {
             "schema_version": "market_structure_pair_configuration.v1",
             "pair_id": normalized_pair,
@@ -951,13 +1046,8 @@ class MarketStructureService:
             raise ValueError(
                 "market_feature_materialization_invalid: end must follow start"
             )
-        configured = self.configure_pair(pair_id=pair_id)
-        pair = MARKET_STRUCTURE_PAIRS[str(configured["pair_id"])]
-        series_by_product = {
-            str(row["product_id"]): dict(row) for row in configured["series"]
-        }
-        futures = series_by_product[pair.futures_product_id]
-        spot = series_by_product[pair.spot_product_id]
+        pair = _pair_contract(pair_id)
+        futures_bbo_id, spot_bbo_id, mapping_id, basis_id, derivative_id = self._pair_feature_inputs(pair, decision_time)
 
         source_series = market_data_repo.list_series_metadata(
             instrument_id=pair.futures_instrument_id
@@ -980,8 +1070,8 @@ class MarketStructureService:
             )
         lookback_start = start_at - timedelta(seconds=60)
         source_commit_seq = self.repository.cross_stream_input_commit_seq(
-            futures_bbo_series_id=int(futures["bbo_series_id"]),
-            spot_bbo_series_id=int(spot["bbo_series_id"]),
+            futures_bbo_series_id=futures_bbo_id,
+            spot_bbo_series_id=spot_bbo_id,
             oi_series_id=int(oi_series[0]["id"]) if oi_series else None,
             funding_series_id=(
                 int(funding_series[0]["id"]) if funding_series else None
@@ -992,14 +1082,14 @@ class MarketStructureService:
         )
 
         futures_bbo = self.repository.read_bbo_features(
-            series_id=int(futures["bbo_series_id"]),
+            series_id=futures_bbo_id,
             start=start_at,
             end=end_at,
             known_at=decision_time,
             as_of_commit_seq=source_commit_seq,
         )
         spot_bbo = self.repository.read_bbo_features(
-            series_id=int(spot["bbo_series_id"]),
+            series_id=spot_bbo_id,
             start=start_at - timedelta(seconds=2),
             end=end_at,
             known_at=decision_time,
@@ -1008,10 +1098,13 @@ class MarketStructureService:
         basis_facts = derive_basis_features(
             futures_bbo,
             spot_bbo,
-            mapping_id=str(configured["mapping_id"]),
+            mapping_id=mapping_id,
             computed_at=decision_time,
-            series_id=int(futures["basis_series_id"]),
+            series_id=basis_id,
         )
+
+        if any(row.effective_at < AUTHENTICATED_STREAM_PROOF_EFFECTIVE_AT for row in basis_facts):
+            raise ValueError("market_structure_pair_mapping_not_effective")
 
         oi_records = (
             market_data_repo.read_open_interest(
@@ -1052,7 +1145,7 @@ class MarketStructureService:
                 oi_records=oi_records,
                 funding_records=funding_records,
                 oi_gaps=oi_gaps,
-                series_id=int(futures["derivative_state_series_id"]),
+                series_id=derivative_id,
                 expected_oi_interval_seconds=DERIVATIVE_OI_INTERVAL_SECONDS,
                 computed_at=decision_time,
             )

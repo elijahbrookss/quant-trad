@@ -112,10 +112,7 @@ def test_pair_materialization_does_not_execute_book_replay_locals(monkeypatch):
         ingest_market_state_features=lambda **_: SimpleNamespace(inserted_count=0, noop_count=0, max_commit_seq=7))
     monkeypatch.setattr(market_structure_module, "market_data_repo", SimpleNamespace(list_series_metadata=lambda **_: []))
     service = MarketStructureService(repository=repository)
-    monkeypatch.setattr(service, "configure_pair", lambda **_: {"pair_id": pair.pair_id, "mapping_id": "mapping",
-        "series": [{"product_id": pair.futures_product_id, "bbo_series_id": 1,
-                    "basis_series_id": 3, "derivative_state_series_id": 4},
-                   {"product_id": pair.spot_product_id, "bbo_series_id": 2}]})
+    monkeypatch.setattr(service, "_pair_feature_inputs", lambda *_: (1, 2, "mapping", 3, 4))
     at = datetime(2026, 8, 9, 12, 0, tzinfo=UTC)
     report = service.materialize_pair_features(pair_id=pair.pair_id, start=at, end=at + timedelta(seconds=1),
                                                known_at=at + timedelta(seconds=2))
@@ -900,6 +897,9 @@ def test_bounded_collector_quarantines_unknown_trade_sides_without_failing(
 
 
 class _FakeConfigurationRepository:
+    def list_stream_definitions(self):
+        return []
+
     def register_product_definition(self, **_kwargs) -> None:
         return None
 
@@ -940,7 +940,7 @@ def test_configure_pair_registers_derivative_state_without_timeframe(
 ) -> None:
     pair = market_structure_module.MARKET_STRUCTURE_PAIRS["bip_btc"]
     futures = {
-        "id": "future-instrument",
+        "id": pair.futures_instrument_id,
         "symbol": pair.futures_product_id,
         "tick_size": "0.01",
         "qty_step": "1",

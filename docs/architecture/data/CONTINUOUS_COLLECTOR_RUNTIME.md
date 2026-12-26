@@ -686,6 +686,19 @@ valid book. Record the coverage gap until a fresh valid snapshot. The
 existing acknowledged resync path treats a fallback heartbeat position
 as transport progress only.
 
+Pair materialization resolves the registered one-second BBO inputs, futures
+basis and derivative-state outputs, and the exact spot mapping already known
+at the decision time. It can reuse historical BBO after release. It never
+asks the provider to provision a symbol, changes a stream definition or
+fills an absent BBO. Missing or conflicting bindings stop the request.
+Only the requested derived facts can be published.
+
+Keep explicit pair setup separate and offline. Serialize it with enrollment
+and collector controls. It is a multi-step provisioning operation for new or
+stopped, unowned ordinary pairs. It refuses partial configurations, aliases
+and supervised definitions before writing either side. Its preflight does
+not lock out another administrator.
+
 Keep the old feature series keys for historical tape replay. Reapplying
 the same base enrollment preserves the release. Restart recovers the
 bound spool and follows only the managed predecessor. Once bound, even
