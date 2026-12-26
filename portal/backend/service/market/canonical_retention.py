@@ -692,6 +692,7 @@ class CanonicalFactRetentionExecutor:
         retry_followthrough = False
         budget_followthrough = {}
         staged_day = None
+        fresh_day = None
         if not explicit_cursor and self._retry_states:
             due = [state for state in self._retry_states.values()
                    if state.next_eligible_at <= started]
@@ -703,7 +704,7 @@ class CanonicalFactRetentionExecutor:
                 # The existing cooldown, fresh-plan admission and one selected
                 # retry per run remain unchanged; storage day breaks ties.
                 retry_day = min(due, key=lambda item: (
-                    item.reason != "cold_page_admitted", item.next_eligible_at, item.storage_day,
+                    item.reason not in {"cold_page_admitted", "whole_day_ready"}, item.next_eligible_at, item.storage_day,
                 )).storage_day
                 cursor = retry_day - timedelta(days=1)
             elif cursor is None:
@@ -781,7 +782,9 @@ class CanonicalFactRetentionExecutor:
                     planning_outcome, planning_elapsed, scans, cursor,
                 )
             cold_cleanup = plan.get("cold_layout") and not explicit_cursor
-            prune_attempted = cold_cleanup and self._prefer_cold_prune
+            fresh_visit = (not retry_attempted and retry_day in self._retry_states
+                           and self._retry_states[retry_day].reason == "whole_day_ready")
+            prune_attempted = cold_cleanup and self._prefer_cold_prune and not fresh_visit
             if prune_attempted:
                 try:
                     if prune_one():
@@ -898,6 +901,15 @@ class CanonicalFactRetentionExecutor:
                         budget_followthrough[day] = "partition_followthrough"
                 logger.info("canonical_retention_step_finished | storage_day=%s action=%s status=%s",
                             day, item["action"], result["status"])
+                # A final current-byte pass cannot carry evidence over a
+                # visit boundary. Give it a fresh visit after the last page.
+                # The next plan and reclaimer still re-resolve the full day.
+                if cold_cleanup and (
+                        (result["status"] == "cold_page_admitted" and result.get("last_hidden_page"))
+                        or (result["status"] == "page_verified" and item.get("page_count")
+                            and item.get("verified_page_count", 0) + 1 == item["page_count"])):
+                    fresh_day = day
+                    break
             except CanonicalRetentionBudgetExceeded as exc:
                 outcomes.append(retain_prerequisite_progress(
                     {"action": item["action"], "storage_day": day.isoformat(),
@@ -1004,13 +1016,13 @@ class CanonicalFactRetentionExecutor:
                 # Durable state still owns the actual resume point. This hint
                 # lets fresh discovery advance while unfinished work cools.
                 cursor = max(cursor, max(queued)) if cursor is not None else max(queued)
-            # A successfully staged hidden page is durable progress, not
-            # a failed attempt. Replan it on the next regular worker tick.
-            state = self._retry_states.get(staged_day)
+            # Committed progress can resume at the next natural worker tick.
+            state = self._retry_states.get(fresh_day or staged_day)
             if state is not None and state.reason in {"partition_followthrough", "time_budget"}:
-                state.reason = "cold_page_admitted"
+                state.reason = "whole_day_ready" if fresh_day else "cold_page_admitted"
                 state.next_eligible_at = monotonic()
-                logger.info("canonical_retention_staging_continue | storage_day=%s", staged_day)
+                logger.info("canonical_retention_staging_continue | storage_day=%s reason=%s",
+                            state.storage_day, state.reason)
         self._cursor = cursor
         failures = sum(item["status"] == "failed" for item in outcomes)
         prerequisite_commits = sum(item.get("prerequisite_commit_count", 0) for item in outcomes)

@@ -198,3 +198,62 @@ def test_cold_registry_cleanup_uses_spare_run_when_the_archive_scan_is_complete(
     policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_steps_per_run=2)
     executor.run(policy=policy, storage_root=tmp_path, execute=True)
     assert calls == ["prune", "prune"]
+
+
+@pytest.mark.parametrize("stage, ready", [("verify_page", "verify_partition"), ("reclaim_partition", "reclaim_partition")])
+def test_last_page_reserves_next_visit_for_current_whole_day(tmp_path, monkeypatch, stage, ready):
+    clock = [1.]
+    actions, cleanup = [], []
+    day = date(2026, 11, 7)
+
+    def plan(**kwargs):
+        action = stage if not actions else ready
+        item = {**_item(action, day=day), "page_count": 100, "verified_page_count": 99}
+        return _plan([item]) | {"cold_layout": True}
+
+    executor = module.CanonicalFactRetentionExecutor(repository=SimpleNamespace(plan=plan, database=object()))
+    executor._prefer_cold_prune = False
+
+    def step(**kwargs):
+        actions.append((kwargs["item"]["action"], kwargs["remaining_seconds"]()))
+        if len(actions) == 1:
+            clock[0] += 580
+            if stage == "verify_page":
+                return {"status": "page_verified"}
+            return {"status": "cold_page_admitted", "last_hidden_page": True}
+        clock[0] += min(599, kwargs["remaining_seconds"]())
+        kwargs["check_budget"]()
+        return {"status": "partition_verified" if ready == "verify_partition" else "partition_reclaimed"}
+
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", lambda *a, **k: cleanup.append(clock[0]))
+    monkeypatch.setattr(executor, "_execute_step", step)
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_run_seconds=600, max_steps_per_run=16)
+    result = executor.run(policy=policy, storage_root=tmp_path, execute=True)
+    assert len(result["outcomes"]) == 1
+    assert result["retry_schedule"][0]["reason"] == "whole_day_ready"
+    assert result["retry_schedule"][0]["next_eligible_in_seconds"] == 0
+    clock[0] += 60
+    one_step = CanonicalFactRetentionPolicy(execution_enabled=True, max_run_seconds=600, max_steps_per_run=1)
+    executor.run(policy=one_step, storage_root=tmp_path, execute=True)
+    assert actions == [(stage, 600), (ready, 600)]
+    assert not cleanup
+
+
+def test_reserved_whole_day_visit_honors_a_new_blocker_and_releases_cleanup(tmp_path, monkeypatch):
+    day = date(2026, 9, 21)
+    clock, cleanup = [600.0], []
+    plan = _plan([_item("verify_partition", day=day, eligible=False)]) | {"cold_layout": True}
+    executor = module.CanonicalFactRetentionExecutor(
+        repository=SimpleNamespace(database=None, plan=lambda **_: plan))
+    executor._retry_states[day] = module._RetryState(day, 0, 0, 600, 0, "whole_day_ready")
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", lambda *a, **k: cleanup.append(clock[0]))
+    monkeypatch.setattr(executor, "_execute_step", lambda **kw: pytest.fail("fresh blocker ignored"))
+    result = executor.run(
+        policy=CanonicalFactRetentionPolicy(execution_enabled=True, max_steps_per_run=16, max_run_seconds=600),
+        storage_root=tmp_path, execute=True,
+    )
+    assert result["outcomes"] == [] and cleanup == [600]
+    assert result["retry_schedule"][0]["reason"] == "fresh_plan_not_eligible"
+    assert result["retry_schedule"][0]["next_eligible_in_seconds"] == 600

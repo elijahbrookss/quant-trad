@@ -646,6 +646,15 @@ Every retry starts from a fresh plan, and a changed blocker delays rather than
 bypasses admission. The run result and supervisor snapshot expose retry age,
 failure-attempt count, reason and next-eligibility delay.
 
+The automatic cold worker ends a visit on the last successful page
+verification or last hidden locator admission. Its existing bounded queue
+marks that committed step `whole_day_ready` for the next regular visit.
+A fresh plan rechecks eligibility before any whole-day work. The first step
+gets priority over optional identity cleanup for this visit only. Planning,
+fresh checks and handoff still share the ordinary limits. Failed and blocked
+days retain their cooldowns. The hint grants no authority and cannot make an
+oversized day fit.
+
 A process restart loses these hints deliberately and restarts the bounded scan
 from its oldest committed PostgreSQL progress, so it cannot lose durable work or
 leave an old failure hidden. Manual callers can still supply `lifecycle-run

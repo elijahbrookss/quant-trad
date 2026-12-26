@@ -145,13 +145,19 @@ def test_cold_daily_retirement_publishes_and_prunes_exactly(storage, tmp_path, m
     with storage.database.session() as session:
         assert session.scalar(text("SELECT count(*) FROM market.cold_fact_pages")) == 0
         session.execute(text("UPDATE public.portal_storage_targets SET roles='[\"history\"]' WHERE id='activation-fixture'"))
-    assert reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True)["status"] == "cold_page_admitted"
+    staged = reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True)
+    assert staged["status"] == "cold_page_admitted" and staged["last_hidden_page"] is True
     with storage.database.session() as session:
         assert not cold_storage.cold_history(session).read_by_ids(session, identities, require_all=False)
         with pytest.raises(RuntimeError, match="cold_fact_exact_identity_missing"):
             cold_storage.cold_history(session).placement_claims(
                 session, identities, expected_staged_days=dict.fromkeys(identities, day),
             )
+    with pytest.raises(RuntimeError, match="archive_verification_byte_budget_exceeded"):
+        reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True,
+                                    verification_limits=ArchiveVerificationLimits(max_bytes=1))
+    assert _physical(storage, day)["header_rows"] == len(identities)
+    assert archive.inspect_partition(day)["state"] == "verified"
     original_drop = fact_reclamation.drop_verified_header
 
     def interrupt_after_drop(executor, **scope):
