@@ -127,6 +127,38 @@ def _version_id(prefix: str, payload: Mapping[str, Any]) -> str:
     return f"{prefix}_{_stable_hash(payload)}"
 
 
+def _instrument_mapping_parameters(
+    *,
+    primary_instrument_id: str,
+    related_instrument_id: str,
+    role: str,
+    effective_from: datetime,
+    mapping_reason: str,
+    mapping_source: str,
+) -> dict[str, Any]:
+    effective = _utc(effective_from)
+    material = {
+        "schema_version": "market.instrument_role_mapping.v1",
+        "primary_instrument_id": primary_instrument_id,
+        "related_instrument_id": related_instrument_id,
+        "role": role,
+        "effective_from": effective.isoformat(),
+        "mapping_reason": mapping_reason,
+        "mapping_source": mapping_source,
+    }
+    return {
+        "id": _version_id("mirm", material),
+        "primary": primary_instrument_id,
+        "related": related_instrument_id,
+        "role": role,
+        "reason": mapping_reason,
+        "source": mapping_source,
+        "effective": effective,
+        "material_hash": _stable_hash(material),
+        "provenance_hash": _stable_hash({"mapping_source": mapping_source}),
+    }
+
+
 def _book_observation_key(position: Mapping[str, Any]) -> str:
     return (
         f"{position['definition_id']}:{position['session_id']}:"
@@ -1982,18 +2014,14 @@ class PostgresMarketStructureRepository:
         mapping_reason: str,
         mapping_source: str,
     ) -> str:
-        effective = _utc(effective_from)
-        material = {
-            "schema_version": "market.instrument_role_mapping.v1",
-            "primary_instrument_id": primary_instrument_id,
-            "related_instrument_id": related_instrument_id,
-            "role": role,
-            "effective_from": effective.isoformat(),
-            "mapping_reason": mapping_reason,
-            "mapping_source": mapping_source,
-        }
-        mapping_id = _version_id("mirm", material)
-        material_hash = _stable_hash(material)
+        params = _instrument_mapping_parameters(
+            primary_instrument_id=primary_instrument_id,
+            related_instrument_id=related_instrument_id,
+            role=role,
+            effective_from=effective_from,
+            mapping_reason=mapping_reason,
+            mapping_source=mapping_source,
+        )
         with db.session() as session:
             session.execute(
                 text(
@@ -2010,18 +2038,46 @@ class PostgresMarketStructureRepository:
                     ) ON CONFLICT (id) DO NOTHING
                     """
                 ),
-                {
-                    "id": mapping_id,
-                    "primary": primary_instrument_id,
-                    "related": related_instrument_id,
-                    "role": role,
-                    "reason": mapping_reason,
-                    "source": mapping_source,
-                    "effective": effective,
-                    "material_hash": material_hash,
-                    "provenance_hash": _stable_hash({"mapping_source": mapping_source}),
-                },
+                params,
             )
+        return params["id"]
+
+    def require_instrument_mapping(
+        self,
+        *,
+        primary_instrument_id: str,
+        related_instrument_id: str,
+        role: str,
+        effective_from: datetime,
+        mapping_reason: str,
+        mapping_source: str,
+    ) -> str:
+        """Resolve a previously registered exact mapping without creating a version."""
+        params = _instrument_mapping_parameters(
+            primary_instrument_id=primary_instrument_id,
+            related_instrument_id=related_instrument_id,
+            role=role,
+            effective_from=effective_from,
+            mapping_reason=mapping_reason,
+            mapping_source=mapping_source,
+        )
+        with db.session() as session:
+            mapping_id = session.scalar(
+                text(
+                    """
+                    SELECT id FROM market.instrument_role_mapping_versions
+                    WHERE id=:id AND primary_instrument_id=:primary
+                      AND related_instrument_id=:related AND role=:role
+                      AND mapping_reason=:reason AND mapping_source=:source
+                      AND effective_from=:effective AND effective_to IS NULL
+                      AND revision=1 AND material_hash=:material_hash
+                      AND provenance_hash=:provenance_hash
+                    """
+                ),
+                params,
+            )
+        if mapping_id is None:
+            raise ValueError("market_instrument_mapping_missing_or_changed")
         return mapping_id
 
     def commit_archive(
