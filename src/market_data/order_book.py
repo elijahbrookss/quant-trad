@@ -109,7 +109,7 @@ def _decimal(
 
 def _canonical_decimal(value: Decimal) -> str:
     normalized = value.normalize()
-    return "0" if normalized == 0 else format(normalized, "f")
+    return f"{normalized:f}" if normalized else "0"
 
 
 def _canonical_time(value: Optional[datetime]) -> Optional[str]:

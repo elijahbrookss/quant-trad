@@ -5,7 +5,7 @@ import json
 import random
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, Rounded, localcontext
 from pathlib import Path
 
 import pytest
@@ -28,6 +28,7 @@ from market_data.order_book import (
     L2Mutation,
     L2ProductContract,
     Level2BookReconstructor,
+    _canonical_decimal,
     book_state_hash,
     checkpoint_canonical_rows,
     translate_coinbase_l2_event,
@@ -162,6 +163,19 @@ def test_snapshot_and_absolute_update_are_atomic() -> None:
     assert result.batch.unknown_zero_delete_count == 1
     assert [item.classification for item in result.quality] == ["unknown_zero_delete"]
     assert result.validity_versions == ()
+
+
+def test_book_decimal_text_keeps_fixed_point_zero_and_context_traps() -> None:
+    with localcontext() as context:
+        context.prec = 4
+        context.traps[Rounded] = True
+        assert _canonical_decimal(Decimal("-0E-12")) == "0"
+        assert _canonical_decimal(Decimal("1E+3")) == "1000"
+        assert _canonical_decimal(Decimal("1.20E-9")) == "0.0000000012"
+        assert _canonical_decimal(Decimal("1.2")) == "1.2"
+        # The same numerical value with extra places still signals rounding.
+        with pytest.raises(Rounded):
+            _canonical_decimal(Decimal("1.2000"))
 
 
 def test_snapshot_and_later_checkpoint_reproduce_v1_levels_and_hashes() -> None:
