@@ -1,0 +1,79 @@
+"""Immutable replay outputs and the exact historical book delivery contract."""
+from dataclasses import dataclass
+from datetime import datetime
+
+from .market_state import MarketStateValuationContract
+from .order_book import (
+    BOOK_RECONSTRUCTION_VERSION,
+    BookStateView,
+    BookValidityIntervalVersion,
+    L2ProductContract,
+)
+
+
+@dataclass(frozen=True)
+class CertifiedBookSpan:
+    series_id: int
+    session_id: str
+    connection_epoch: int
+    first_receive_ordinal: int
+    last_receive_ordinal: int
+    first_received_at: datetime
+    last_received_at: datetime
+    known_at: datetime
+    states: tuple[BookStateView, ...]
+    closures: tuple[BookValidityIntervalVersion, ...]
+    max_commit_seq: int
+    source_hash: str
+    contract_hash: str
+    valuation_hash: str
+    prefix_hash: str
+    verifier_version: str
+    trade_series_id: int | None = None
+    interruption: BookValidityIntervalVersion | None = None
+    interrupted_at: datetime | None = None
+    interruption_hash: str | None = None
+
+
+def book_contract(claim) -> dict:
+    """Freeze only the inputs to this policy. Never store credentials or current lease state."""
+    selected = (
+        "product_definition_version_id", "provider_size_unit", "price_increment",
+        "quantity_increment", "base_currency", "quote_currency", "contract_size",
+        "trade_series_id", "book_delivery_release",
+    )
+    config = {key: claim.config[key] for key in selected if key in claim.config}
+    contract = {
+        "parser": "coinbase.level2.v1",
+        "reconstruction": BOOK_RECONSTRUCTION_VERSION,
+        "delivery": "source_only",
+        "provider_product_id": claim.provider_product_id,
+        "series_id": claim.series_id,
+        "definition_id": claim.definition_id,
+        "definition_generation": claim.definition_generation,
+        "contract_version": claim.contract_version,
+        "config": config,
+    }
+    unpack_book_contract(contract)
+    return contract
+
+
+def unpack_book_contract(contract: dict) -> tuple[L2ProductContract, MarketStateValuationContract]:
+    if (contract["parser"] != "coinbase.level2.v1"
+            or contract["reconstruction"] != BOOK_RECONSTRUCTION_VERSION
+            or contract["delivery"] != "source_only"):
+        raise ValueError("market_book_contract_unsupported")
+    config = contract["config"]
+    product = L2ProductContract(
+        provider_product_id=contract["provider_product_id"],
+        product_definition_version_id=config["product_definition_version_id"],
+        provider_size_unit=config["provider_size_unit"],
+        price_increment=config.get("price_increment"),
+        quantity_increment=config.get("quantity_increment"),
+    )
+    return product, MarketStateValuationContract(
+        product_definition_version_id=product.product_definition_version_id,
+        provider_size_unit=product.provider_size_unit,
+        base_currency=config["base_currency"], quote_currency=config["quote_currency"],
+        contract_size=config.get("contract_size"),
+    )

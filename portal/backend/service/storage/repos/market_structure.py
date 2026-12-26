@@ -9,6 +9,7 @@ import secrets
 import uuid
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -73,6 +74,7 @@ from market_data.order_book import (
     L2MutationBatchFact,
     L2SnapshotFact,
 )
+from market_data.stream_enrollment import BookDeliveryRelease
 from market_data.structure import (
     MARKET_TRADE_FACT_VERSION,
     MarketSide,
@@ -153,6 +155,7 @@ class StreamClaim:
     lease_generation: int
     lease_expires_at: datetime
     session_id: str
+    segmented_book: bool = False
 
     def public_dict(self) -> dict[str, Any]:
         return {
@@ -523,6 +526,255 @@ def _book_position_from_material(value: Mapping[str, Any]) -> BookSourcePosition
     )
 
 
+class BookCertificationScope:
+    """Bounded replay inputs under the existing maintenance transaction."""
+
+    def __init__(self, session, *, day, version, store):
+        self.session, self.version, self.store = session, version, store
+        self.reader = day is None
+        self.pending = None if day is None else session.scalar(text("""
+            SELECT s.manifest_id FROM market.book_segments s
+            WHERE s.storage_day=:day AND NOT EXISTS (
+                SELECT FROM market.book_segment_certificates c
+                WHERE c.manifest_id=s.manifest_id AND c.verifier_version=:v AND c.digest=s.digest)
+            ORDER BY s.session_id,s.connection_epoch,s.first_receive_ordinal LIMIT 1
+        """), {"day": day, "v": version})
+
+    def load(self, manifest_id):
+        from .book_segments import _raw_scope, committed_segment
+
+        segment = committed_segment(self.session, manifest_id=manifest_id, store=self.store, reader=self.reader)
+        raw, mapped = _raw_scope(self.session, segment, manifest_id)
+        if any(raw[field] != getattr(segment, field) for field in (
+                "connection_epoch", "first_receive_ordinal", "last_receive_ordinal")):
+            raise RuntimeError("market_book_raw_scope_changed")
+        return segment, raw, mapped
+
+    def previous(self, segment):
+        row = self.session.execute(text("""
+            SELECT s.*, c.receipt FROM market.book_segments s
+            LEFT JOIN market.book_segment_certificates c ON s.manifest_id=c.manifest_id
+                AND c.digest=s.digest AND c.verifier_version=:v
+            WHERE s.session_id=:sid AND (s.connection_epoch,s.first_receive_ordinal)<(:ep,:first)
+            ORDER BY s.connection_epoch DESC,s.first_receive_ordinal DESC LIMIT 1
+        """), {"sid": segment.session_id, "ep": segment.connection_epoch,
+               "first": segment.first_receive_ordinal, "v": self.version}).mappings().one_or_none()
+        if row is None:
+            if segment.first_receive_ordinal != 1:
+                raise RuntimeError("market_book_missing_prefix")
+            return None
+        if not row["receipt"] or row["receipt"]["digest"] != row["digest"]:
+            raise RuntimeError("market_book_predecessor_uncertified")
+        if row["connection_epoch"] == segment.connection_epoch:
+            contiguous = not row["terminal"] and row["last_receive_ordinal"] + 1 == segment.first_receive_ordinal
+        else:
+            require_empty_book_epochs(
+                self.session, session_id=segment.session_id, previous_epoch=row["connection_epoch"],
+                current_epoch=segment.connection_epoch,
+            )
+            contiguous = row["terminal"] and segment.first_receive_ordinal == 1
+        if not contiguous:
+            raise RuntimeError("market_book_segment_discontinuity")
+        return row["receipt"]
+
+    def checkpoint(self, checkpoint_id):
+        row = self.checkpoints([checkpoint_id])[checkpoint_id]
+        opening = self.session.execute(text("""
+            SELECT * FROM market.book_validity_interval_versions
+            WHERE interval_id=:interval AND revision=1
+        """), {"interval": row["validity_interval_id"]}).mappings().one()
+        return row, opening
+
+    def checkpoints(self, ids):
+        if not ids:
+            return {}
+        rows = self.session.execute(text("""
+            SELECT * FROM market.book_checkpoint_manifests WHERE id=ANY(:ids)
+        """), {"ids": ids}).mappings()
+        return {row["id"]: row for row in rows}
+
+    def prior_segments(self, segment, *, first=1, sequence=None):
+        predicate = "" if sequence is None else """
+            AND (c.receipt->>'min_sequence')::bigint <= :seq
+            AND (c.receipt->>'max_sequence')::bigint >= :seq"""
+        rows = self.session.execute(text(f"""
+            SELECT s.manifest_id FROM market.book_segments s
+            JOIN market.book_segment_certificates c ON s.manifest_id=c.manifest_id
+                AND s.digest=c.digest AND c.verifier_version=:v
+            WHERE s.session_id=:sid AND s.connection_epoch=:ep
+                AND s.last_receive_ordinal>=:start AND s.first_receive_ordinal<:stop
+                {predicate} ORDER BY s.first_receive_ordinal
+        """).execution_options(yield_per=4), {
+            "sid": segment.session_id, "ep": segment.connection_epoch, "start": first,
+            "stop": segment.first_receive_ordinal, "v": self.version, "seq": sequence,
+        })
+        try:
+            for manifest_id in rows.scalars():
+                yield self.load(manifest_id)
+        finally:
+            rows.close()
+
+    def ordered_receipts(self, *, session_id):
+        """Read only compact evidence. Close this cursor before opening any archive."""
+        rows = self.session.execute(text("""
+            SELECT s.manifest_id,s.digest,c.receipt
+            FROM market.book_segments s
+            LEFT JOIN market.book_segment_certificates c ON s.manifest_id=c.manifest_id
+                AND s.digest=c.digest AND c.verifier_version=:v
+            WHERE s.session_id=:sid ORDER BY s.connection_epoch,s.first_receive_ordinal
+        """).execution_options(yield_per=128), {"sid": session_id, "v": self.version})
+        try:
+            yield from rows
+        finally:
+            rows.close()
+
+    def save(self, segment, receipt):
+        self.session.execute(text("""
+            INSERT INTO market.book_segment_certificates(manifest_id,verifier_version,digest,receipt)
+            VALUES (:id,:v,:digest,CAST(:receipt AS jsonb)) ON CONFLICT DO NOTHING
+        """), {"id": segment.manifest_id, "v": self.version, "digest": segment.digest,
+               "receipt": json.dumps(receipt)})
+        saved = self.session.scalar(text("""
+            SELECT receipt FROM market.book_segment_certificates
+            WHERE manifest_id=:id AND verifier_version=:v AND digest=:digest
+        """), {"id": segment.manifest_id, "v": self.version, "digest": segment.digest})
+        if saved != receipt:
+            raise RuntimeError("market_book_certificate_conflict")
+
+
+def _insert_book_validity(session, validity):
+    return int(
+        bool(
+            session.execute(
+                text(
+                    """
+                    INSERT INTO market.book_validity_interval_versions (
+                        id, interval_id, revision, series_id, status,
+                        ordering_assurance, reconstruction_version,
+                        opening_snapshot_id, opening_session_id,
+                        opening_connection_epoch, opening_sequence_num,
+                        opening_receive_ordinal, opening_event_ordinal,
+                        opening_effective_at, opening_known_at,
+                        last_session_id, last_connection_epoch,
+                        last_sequence_num, last_receive_ordinal,
+                        last_event_ordinal, last_valid_effective_at,
+                        last_state_hash, closing_session_id,
+                        closing_connection_epoch, closing_sequence_num,
+                        closing_receive_ordinal, closing_event_ordinal,
+                        closing_effective_at, closing_quality_hash,
+                        reason, known_at
+                    ) VALUES (
+                        :id, :interval_id, :revision, :series_id,
+                        :status, :ordering_assurance,
+                        :reconstruction_version, :opening_snapshot_id,
+                        :opening_session_id, :opening_epoch,
+                        :opening_sequence, :opening_receive,
+                        :opening_event, :opening_effective,
+                        :opening_known, :last_session_id, :last_epoch,
+                        :last_sequence, :last_receive, :last_event,
+                        :last_effective, :last_state_hash,
+                        :closing_session_id, :closing_epoch,
+                        :closing_sequence, :closing_receive,
+                        :closing_event, :closing_effective,
+                        :closing_quality_hash, :reason, :known_at
+                    ) ON CONFLICT (id) DO NOTHING RETURNING id
+                    """
+                ),
+                {
+                    "id": validity.version_id,
+                    "interval_id": validity.interval_id,
+                    "revision": validity.revision,
+                    "series_id": validity.series_id,
+                    "status": validity.status.value,
+                    "ordering_assurance": validity.ordering_assurance.value,
+                    "reconstruction_version": BOOK_RECONSTRUCTION_VERSION,
+                    "opening_snapshot_id": validity.opening_snapshot_id,
+                    "opening_session_id": validity.opening_position.session_id,
+                    "opening_epoch": validity.opening_position.connection_epoch,
+                    "opening_sequence": validity.opening_position.provider_sequence_num,
+                    "opening_receive": validity.opening_position.receive_ordinal,
+                    "opening_event": validity.opening_position.event_ordinal,
+                    "opening_effective": validity.opening_effective_at,
+                    "opening_known": validity.opening_known_at,
+                    "last_session_id": validity.last_valid_position.session_id,
+                    "last_epoch": validity.last_valid_position.connection_epoch,
+                    "last_sequence": validity.last_valid_position.provider_sequence_num,
+                    "last_receive": validity.last_valid_position.receive_ordinal,
+                    "last_event": validity.last_valid_position.event_ordinal,
+                    "last_effective": validity.last_valid_effective_at,
+                    "last_state_hash": validity.last_state_hash,
+                    "closing_session_id": (
+                        validity.closing_position.session_id
+                        if validity.closing_position else None
+                    ),
+                    "closing_epoch": (
+                        validity.closing_position.connection_epoch
+                        if validity.closing_position else None
+                    ),
+                    "closing_sequence": (
+                        validity.closing_position.provider_sequence_num
+                        if validity.closing_position else None
+                    ),
+                    "closing_receive": (
+                        validity.closing_position.receive_ordinal
+                        if validity.closing_position else None
+                    ),
+                    "closing_event": (
+                        validity.closing_position.event_ordinal
+                        if validity.closing_position else None
+                    ),
+                    "closing_effective": validity.closing_effective_at,
+                    "closing_quality_hash": validity.closing_quality_hash,
+                    "reason": validity.reason,
+                    "known_at": validity.known_at,
+                },
+            ).scalar_one_or_none()
+        )
+    )
+
+
+_BOOK_INTERRUPTION = "book_session_interrupted"
+
+
+def require_empty_book_epochs(session, *, session_id, previous_epoch, current_epoch):
+    """An established but empty websocket can advance the connection counter."""
+    if current_epoch <= previous_epoch:
+        raise RuntimeError("market_book_epoch_reordered")
+    if current_epoch == previous_epoch + 1:
+        return
+    evidence = session.scalar(text("""
+        WITH boundaries AS (
+            SELECT connection_epoch,
+                min(event_ordinal) FILTER (WHERE event_type IN ('connected','reconnected')) AS opened,
+                max(event_ordinal) FILTER (WHERE event_type='provider_disconnected'
+                    AND evidence->>'raw_record_count'='0') AS closed
+            FROM market.stream_session_events
+            WHERE session_id=:sid AND connection_epoch>:prev AND connection_epoch<:next
+            GROUP BY connection_epoch HAVING
+                count(*) FILTER (WHERE event_type IN ('connected','reconnected'))=1 AND
+                bool_and(event_type<>'provider_disconnected'
+                         OR coalesce(evidence->>'raw_record_count','')='0')
+        )
+        SELECT count(*) FROM boundaries b WHERE opened<closed AND NOT EXISTS (
+            SELECT FROM market.raw_archive_manifests r WHERE r.session_id=:sid
+            AND r.connection_epoch=b.connection_epoch)
+    """), {"sid": session_id, "prev": previous_epoch, "next": current_epoch})
+    if evidence != current_epoch - previous_epoch - 1:
+        raise RuntimeError("market_book_unproven_empty_epoch")
+
+
+def _book_interruption(session, session_id):
+    return session.execute(text("""
+        SELECT id, evidence_hash, evidence, known_at FROM market.stream_session_events
+        WHERE session_id=:sid AND event_type=:event
+    """), {"sid": session_id, "event": _BOOK_INTERRUPTION}).mappings().one_or_none()
+
+
+def interrupted_book_session(session, *, session_id, digest):
+    marker = _book_interruption(session, session_id)
+    return bool(marker and marker["evidence"]["digest"] == digest)
+
+
 class PostgresMarketStructureRepository:
     """One transactional authority for stream facts and projections."""
 
@@ -583,6 +835,8 @@ class PostgresMarketStructureRepository:
             "contract_version": str(contract_version),
         }
         identity_key = _stable_hash(identity)
+        if "book_delivery_release" in (config or {}):
+            raise ValueError("market_book_delivery_requires_fenced_handoff")
         insert_enabled = bool(enabled) if enabled is not None else False
         material = {
             "auth_mode": normalized_auth,
@@ -671,6 +925,13 @@ class PostgresMarketStructureRepository:
                         and operational_key not in next_config
                     ):
                         next_config[operational_key] = existing_config[operational_key]
+                if "book_delivery_release" in existing_config:
+                    # Re-applying the same base enrollment may not undo an
+                    # approved session transition or silently change its terms.
+                    release = BookDeliveryRelease(**existing_config["book_delivery_release"])
+                    next_config = release.successor_config(next_config)
+                    if next_config != existing_config:
+                        raise ValueError("market_book_managed_enrollment_changed")
                 prior_slots = (existing_config.get("runtime_policy") or {}).get(
                     "max_inflight_segments", ContinuousStreamPolicy.max_inflight_segments
                 )
@@ -1029,6 +1290,68 @@ class PostgresMarketStructureRepository:
             "observed_at": observed_at,
         }
 
+    def handoff_closed_book(self, claim, *, completion_id, spool_root, lease_seconds, release):
+        """One quiesced, reconciled predecessor. No background or automatic enrollment.
+
+        The caller owns the stopped transport and its entire spool root. A terminal
+        completion is immutable and already pins the old session, epoch, generation,
+        manifest, source position and actual publication high water.
+        """
+        from pathlib import Path
+        from market_data.archive import discover_spool_segments
+        if (not isinstance(release, BookDeliveryRelease) or not release.releases(claim)
+                or not Path(spool_root).is_dir()):
+            raise ValueError("book_handoff_predecessor_required")
+        successor_config = release.successor_config(claim.config)
+        with db.session() as session:
+            from .cold_history import cold_layout_active
+            if not cold_layout_active(session):
+                raise RuntimeError("market_book_handoff_requires_authoritative_cold")
+            # Same definition-before-lease lock order as ordinary claims.
+            row = session.execute(text("""
+                SELECT enabled, desired_state, control_generation FROM market.stream_definitions
+                WHERE id=:d FOR UPDATE
+            """), {"d": claim.definition_id}).one()
+            if tuple(row) != (True, "running", release.control_generation):
+                raise MarketStructureOwnershipError("market_book_handoff_control_changed")
+            self._require_fence(session, claim, raw_mapping_access=True)
+            session.execute(text("SELECT pg_advisory_xact_lock(:series)"), {"series": claim.series_id})
+            if discover_spool_segments(spool_root, definition_id=claim.definition_id):
+                raise RuntimeError("book_handoff_pending_spool")
+            valid = session.scalar(text("""
+                SELECT EXISTS (
+                    SELECT FROM market.stream_session_events e
+                    JOIN market.raw_archive_manifests m ON m.id=e.evidence->>'manifest_id'
+                        AND (m.session_id,m.definition_id,m.connection_epoch)=
+                            (e.session_id,e.definition_id,e.connection_epoch)
+                    WHERE e.definition_id=:d AND e.session_id=:sid AND e.owner_id=:owner
+                        AND e.lease_generation=:generation AND e.id=:eid
+                        AND e.event_type='book_segment_canonicalized'
+                        AND e.evidence @> '{"terminal": true}'::jsonb
+                        AND e.evidence ? 'book_ingest_commit_seq'
+                        AND m.record_count=(e.evidence->>'record_count')::bigint
+                        AND NOT EXISTS (
+                            SELECT FROM market.stream_session_events tail WHERE tail.session_id=e.session_id
+                            AND tail.event_ordinal>e.event_ordinal AND tail.event_type='book_segment_canonicalized')
+                        AND NOT EXISTS (
+                            SELECT FROM market.raw_archive_manifests a WHERE a.session_id=e.session_id
+                            AND (a.connection_epoch,a.last_receive_ordinal)>(m.connection_epoch,m.last_receive_ordinal))
+                )
+            """), {"eid": completion_id, "sid": claim.session_id, "d": claim.definition_id,
+                   "owner": claim.owner_id, "generation": claim.lease_generation})
+            if not valid:
+                raise RuntimeError("book_handoff_terminal_mismatch")
+            self._require_fence(session, claim)
+            session.execute(text("""
+                UPDATE market.stream_definitions SET config=CAST(:config AS jsonb), generation=generation+1
+                WHERE id=:d
+            """), {"d": claim.definition_id, "config": _json(successor_config)})
+            session.execute(text("UPDATE market.stream_lease_state SET expires_at=now() "
+                                 "WHERE definition_id=:d"), {"d": claim.definition_id})
+            return self.claim_stream(definition_id=claim.definition_id, owner_id=claim.owner_id,
+                                     lease_seconds=lease_seconds, bounded=False, segment_source_only=True,
+                                     _handoff=(session, completion_id))
+
     def claim_stream(
         self,
         *,
@@ -1037,6 +1360,9 @@ class PostgresMarketStructureRepository:
         lease_seconds: float,
         bounded: bool,
         resume_session_id: Optional[str] = None,
+        segment_source_only: bool = False,
+        predecessor: str | None = None,
+        _handoff=None,
     ) -> StreamClaim:
         owner = str(owner_id or "").strip()
         ttl = float(lease_seconds)
@@ -1046,7 +1372,7 @@ class PostgresMarketStructureRepository:
         token_hash = _token_hash(token)
         requested_session_id = str(resume_session_id or "").strip() or None
         session_id = requested_session_id or f"mss_{uuid.uuid4().hex}"
-        with db.session() as session:
+        with (nullcontext(_handoff[0]) if _handoff else db.session()) as session:
             definition = session.execute(
                 text(
                     """
@@ -1085,6 +1411,13 @@ class PostgresMarketStructureRepository:
                         "session_id": requested_session_id,
                     },
                 ).first()
+                if resumable is None and "level2" in definition["channels"]:
+                    from .book_segments import installed
+                    if installed(session):
+                        resumable = session.scalar(text("""
+                            SELECT 1 FROM market.book_segment_sessions
+                            WHERE definition_id=:d AND session_id=:sid
+                        """), {"d": definition_id, "sid": requested_session_id})
                 if resumable is None:
                     raise ValueError(
                         "market_stream_resume_invalid: session does not belong to definition"
@@ -1134,27 +1467,198 @@ class PostgresMarketStructureRepository:
                     "expires_at": expires_at,
                 },
             )
-        channels = tuple(str(value) for value in definition["channels"])
-        return StreamClaim(
-            definition_id=str(definition["id"]),
-            definition_generation=int(definition["generation"]),
-            source_id=int(definition["source_id"]),
-            series_id=int(definition["series_id"]),
-            provider=str(definition["provider"]),
-            venue=str(definition["venue"]),
-            provider_product_id=str(definition["provider_product_id"]),
-            channels=channels,
-            auth_mode=str(definition["auth_mode"]),
-            contract_version=str(definition["contract_version"]),
-            max_spool_bytes=int(definition["max_spool_bytes"]),
-            max_segment_bytes=int(definition["max_segment_bytes"]),
-            config=dict(definition["config"] or {}),
-            owner_id=owner,
-            lease_token=token,
-            lease_generation=lease_generation,
-            lease_expires_at=expires_at,
-            session_id=session_id,
-        )
+            segmented = False
+            if segment_source_only or "level2" in definition["channels"]:
+                from .book_segments import has_segment_owner, is_segment_session
+                segmented = segment_source_only or is_segment_session(session, session_id=session_id)
+                if not segmented and has_segment_owner(session, definition_id=definition_id):
+                    raise MarketStructureOwnershipError("market_book_cannot_revert_managed_session")
+                if segment_source_only:
+                    config = definition["config"] or {}
+                    if not bounded and "book_delivery_release" not in config:
+                        raise ValueError("market_book_delivery_release_required")
+                    if "book_delivery_release" in config:
+                        release = BookDeliveryRelease(**config["book_delivery_release"])
+                        release.successor_config(config, installed=True)
+                        if (release.definition_id != definition_id or release.series_id != definition["series_id"]
+                                or not (_handoff or predecessor)):
+                            raise ValueError("market_book_managed_predecessor_required")
+                    elif any(k in config for k in (
+                            "output_series", "bbo_series_id", "depth_series_id", "response_feature_series_id")):
+                        raise ValueError("book_delivery_commitments_unresolved")
+                if segment_source_only and (
+                    definition["contract_version"] != L2_BOOK_FACT_VERSION
+                    or "level2" not in definition["channels"]
+                    or definition["provider"].upper() != "COINBASE"
+                    or requested_session_id is not None
+                ):
+                    raise ValueError("market_book_binding_requires_fresh_managed_session")
+                if segmented and _book_interruption(session, session_id):
+                    raise MarketStructureOwnershipError("market_book_session_already_interrupted")
+            channels = tuple(str(value) for value in definition["channels"])
+            claim = StreamClaim(
+                definition_id=str(definition["id"]),
+                definition_generation=int(definition["generation"]),
+                source_id=int(definition["source_id"]),
+                series_id=int(definition["series_id"]),
+                provider=str(definition["provider"]),
+                venue=str(definition["venue"]),
+                provider_product_id=str(definition["provider_product_id"]),
+                channels=channels,
+                auth_mode=str(definition["auth_mode"]),
+                contract_version=str(definition["contract_version"]),
+                max_spool_bytes=int(definition["max_spool_bytes"]),
+                max_segment_bytes=int(definition["max_segment_bytes"]),
+                config=dict(definition["config"] or {}),
+                owner_id=owner,
+                lease_token=token,
+                lease_generation=lease_generation,
+                lease_expires_at=expires_at,
+                session_id=session_id, segmented_book=segmented,
+            )
+            if segmented:
+                from market_data.book_certification import book_contract
+                from .book_segments import bind_session
+                bind_session(session, claim=claim, contract=book_contract(claim), predecessor=predecessor,
+                             legacy_completion_id=_handoff[1] if _handoff else None)
+            return claim
+
+    def require_empty_book_epochs(self, **scope):
+        with db.session() as session:
+            require_empty_book_epochs(session, **scope)
+
+    def book_interruption(self, *, session_id):
+        with db.session() as session:
+            return _book_interruption(session, session_id)
+
+    def latest_book_session(self, *, definition_id):
+        with db.session() as session:
+            return session.execute(text("""
+                SELECT b.session_id, tail.digest, tail.terminal FROM market.book_segment_sessions b
+                LEFT JOIN LATERAL (
+                    SELECT s.digest,s.terminal FROM market.book_segments s WHERE s.session_id=b.session_id
+                    ORDER BY s.connection_epoch DESC,s.first_receive_ordinal DESC LIMIT 1
+                ) tail ON true
+                WHERE b.definition_id=:d AND NOT EXISTS (
+                    SELECT FROM market.book_segment_sessions n WHERE n.definition_id=b.definition_id
+                     AND n.predecessor=b.session_id)
+            """), {"d": definition_id}).mappings().one_or_none()
+
+    def interrupt_book_session(self, claim, *, at, evidence, result, spool_root):
+        """Close the proven end of a crashed transport. Never rewrite the committed tail."""
+        from market_data.archive import discover_spool_segments
+
+        if not claim.segmented_book:
+            raise ValueError("market_book_interruption_requires_managed_session")
+        with db.session() as session:
+            self._require_fence(session, claim)
+            if list(discover_spool_segments(spool_root, definition_id=claim.definition_id)):
+                raise RuntimeError("market_book_interruption_pending_spool")
+            row = session.execute(text("""
+                SELECT digest,terminal FROM market.book_segments WHERE session_id=:sid
+                ORDER BY connection_epoch DESC,first_receive_ordinal DESC LIMIT 1
+            """), {"sid": claim.session_id}).mappings().one_or_none()
+            if (row and row["terminal"] or _book_interruption(session, claim.session_id)
+                    or (row["digest"] if row else None) != evidence["digest"]
+                    or bool(row) != bool(result) or session.scalar(text("""
+                        SELECT EXISTS (SELECT FROM market.raw_archive_manifests r
+                            WHERE r.session_id=:sid AND NOT EXISTS (
+                                SELECT FROM market.book_segments s
+                                WHERE s.session_id=:sid AND s.manifest_id=r.id))
+                    """), {"sid": claim.session_id})):
+                raise RuntimeError("market_book_interruption_scope_changed")
+            if result:
+                quality, = result.quality
+                quality_id = self.record_quality_event(
+                    claim, connection_epoch=quality.position.connection_epoch,
+                    receive_ordinal=quality.position.receive_ordinal, channel="level2",
+                    classification=quality.classification, reason=quality.reason,
+                    detected_at=quality.known_at, raw_record_id=quality.raw_record_id,
+                    sequence_before=quality.position.provider_sequence_num,
+                    evidence=dict(quality.evidence, book_quality_evidence_hash=quality.evidence_hash),
+                    _session=session,
+                )
+                for validity in result.validity_versions:
+                    if not _insert_book_validity(session, validity):
+                        raise RuntimeError("market_book_interruption_validity_conflict")
+                    self.link_book_quality_event(
+                        claim, quality_event_id=quality_id, validity_interval_id=validity.interval_id,
+                        link_role="invalidated", known_at=at, _session=session,
+                    )
+                session.execute(text("""
+                    UPDATE market.book_reconstruction_state SET lifecycle='invalid',
+                        validity_interval_id=NULL,state_hash=NULL,updated_at=now()
+                    WHERE session_id=:sid AND series_id=:series
+                """), {"sid": claim.session_id, "series": claim.series_id})
+            ordinal = session.scalar(text("""
+                SELECT COALESCE(max(event_ordinal),-1)+1 FROM market.stream_session_events
+                WHERE session_id=:sid
+            """), {"sid": claim.session_id})
+            self.append_session_event(
+                claim, event_ordinal=ordinal, connection_epoch=evidence["connection_epoch"],
+                event_type=_BOOK_INTERRUPTION, occurred_at=at,
+                reason="Transport continuity ended at the last committed source position",
+                evidence=evidence, _session=session,
+            )
+            self.release(claim, _session=session)
+
+    def committed_book_segment(self, *, manifest_id):
+        from .book_segments import committed_segment
+        with db.session() as session:
+            return committed_segment(session, manifest_id=manifest_id)
+
+    def book_segment_session(self, *, session_id):
+        from .book_segments import is_segment_session
+        with db.session() as session:
+            return is_segment_session(session, session_id=session_id)
+
+    @contextmanager
+    def book_replay_scope(self, *, version, store):
+        with db.session() as session:
+            yield BookCertificationScope(session, day=None, store=store, version=version)
+
+    def prior_book_deliveries(self, *, record, sequence, store):
+        """Only ambiguous redeliveries revisit earlier raw in this exact session and epoch.
+
+        Raw channel bounds are true min/max, including rejected L2 updates. An
+        incomplete set of ranges cannot rule out a delivery. Read it in full.
+        """
+        with db.session() as session:
+            rows = session.execute(text("""
+                SELECT s.manifest_id FROM market.book_segments s
+                JOIN market.book_segment_sessions b USING(session_id)
+                LEFT JOIN market.raw_archive_ranges r ON r.manifest_id=s.manifest_id
+                    AND r.provider_product_id=:product
+                WHERE s.session_id=:sid AND b.definition_id=:definition AND s.connection_epoch=:epoch
+                  AND s.last_receive_ordinal<:first
+                GROUP BY s.manifest_id
+                HAVING NOT EXISTS (
+                    SELECT FROM pg_trigger
+                    WHERE tgrelid='market.raw_archive_ranges'::regclass
+                      AND tgname='trg_reject_mutation_raw_archive_ranges'
+                      AND tgfoid='market.reject_immutable_mutation()'::regprocedure
+                      AND (tgenabled='A' OR tgenabled='O' AND current_setting('session_replication_role')='origin'))
+                    OR coalesce(sum(r.record_count),0)<>s.last_receive_ordinal-s.first_receive_ordinal+1
+                    OR bool_or(r.first_provider_sequence_num IS NULL OR r.last_provider_sequence_num IS NULL
+                        OR r.last_provider_sequence_num<r.first_provider_sequence_num
+                        OR :seq BETWEEN r.first_provider_sequence_num AND r.last_provider_sequence_num)
+                ORDER BY s.first_receive_ordinal
+            """).execution_options(yield_per=4), {
+                "sid": record.session_id, "epoch": record.connection_epoch,
+                "definition": record.definition_id, "product": record.provider_product_id,
+                "first": record.receive_ordinal, "seq": sequence,
+            })
+            scope = BookCertificationScope(session, day=None, version=None, store=store)
+            try:
+                for manifest_id in rows.scalars():
+                    yield scope.load(manifest_id)
+            finally:
+                rows.close()
+
+    def iter_book_segments(self, *, session_id, store=None):
+        from .book_segments import session_segments
+        with db.session() as session:
+            yield from session_segments(session, session_id=session_id, store=store)
 
     def next_session_event_ordinal(self, claim: StreamClaim) -> int:
         """Return the next append-only event ordinal for a claimed session."""
@@ -1261,8 +1765,8 @@ class PostgresMarketStructureRepository:
             ).one()
         return _utc(row[0])
 
-    def release(self, claim: StreamClaim) -> None:
-        with db.session() as session:
+    def release(self, claim: StreamClaim, *, _session=None) -> None:
+        with (db.session() if _session is None else nullcontext(_session)) as session:
             self._require_fence(session, claim)
             session.execute(
                 text("DELETE FROM market.stream_lease_state WHERE definition_id = :definition_id"),
@@ -1280,7 +1784,10 @@ class PostgresMarketStructureRepository:
         received_at: Optional[datetime] = None,
         reason: Optional[str] = None,
         evidence: Optional[Mapping[str, Any]] = None,
+        _session=None,
     ) -> str:
+        if event_type == _BOOK_INTERRUPTION and _session is None:
+            raise ValueError("market_book_interrupt_requires_fenced_close")
         occurred = _utc(occurred_at)
         received = _utc(received_at or occurred)
         known_at = max(occurred, received)
@@ -1296,7 +1803,7 @@ class PostgresMarketStructureRepository:
         }
         evidence_hash = _stable_hash(material)
         event_id = _version_id("mse", material)
-        with db.session() as session:
+        with (db.session() if _session is None else nullcontext(_session)) as session:
             self._require_fence(session, claim)
             session.execute(
                 text(
@@ -1727,6 +2234,11 @@ class PostgresMarketStructureRepository:
                     except (UnicodeDecodeError, json.JSONDecodeError):
                         continue
                     sequence = payload.get("sequence_num") if isinstance(payload, Mapping) else None
+                    if claim.segmented_book:
+                        # Coinbase also accepts numeric strings. Unparsed source
+                        # sequences here would permit false negatives on retries.
+                        from data_providers.streams.coinbase import _coerce_int
+                        sequence = _coerce_int(sequence)
                     if isinstance(sequence, int):
                         sequences.append(sequence)
                     raw_time = payload.get("timestamp") if isinstance(payload, Mapping) else None
@@ -1764,6 +2276,15 @@ class PostgresMarketStructureRepository:
                         "record_count": len(channel_records),
                     },
                 )
+                if claim.segmented_book and not inserted_manifest:
+                    prior = session.execute(text("""
+                        SELECT first_provider_sequence_num,last_provider_sequence_num,record_count
+                        FROM market.raw_archive_ranges
+                        WHERE manifest_id=:id AND provider_product_id=:product AND channel=:channel
+                    """), {"id": manifest_id, "product": claim.provider_product_id, "channel": channel}).one()
+                    if tuple(prior) != (min(sequences, default=None), max(sequences, default=None),
+                                        len(channel_records)):
+                        raise RuntimeError("market_book_retried_raw_range_mismatch")
             inserted_mappings = 0
             for index, record in enumerate(records):
                 inserted_mappings += int(
@@ -2123,6 +2644,7 @@ class PostgresMarketStructureRepository:
         sequence_before: Optional[int] = None,
         sequence_after: Optional[int] = None,
         evidence: Optional[Mapping[str, Any]] = None,
+        _session=None,
     ) -> str:
         normalized = normalize_stream_quality_classification(classification)
         detected = _utc(detected_at)
@@ -2141,7 +2663,7 @@ class PostgresMarketStructureRepository:
         }
         evidence_hash = _stable_hash(material)
         event_id = _version_id("msq", material)
-        with db.session() as session:
+        with (db.session() if _session is None else nullcontext(_session)) as session:
             self._require_fence(session, claim)
             session.execute(
                 text(
@@ -2673,6 +3195,7 @@ class PostgresMarketStructureRepository:
         final_receive_ordinal: int,
         final_event_ordinal: int,
         final_sequence_num: Optional[int],
+        source_segment: dict | None = None,
     ) -> BookIngestionOutcome:
         """Persist canonical book Facts and operational state atomically."""
 
@@ -2733,177 +3256,137 @@ class PostgresMarketStructureRepository:
             from .market_lifecycle import market_storage_lifecycle_repository
             market_storage_lifecycle_repository.acquire_publication_lock(session)
             self._require_fence(session, claim, raw_mapping_access=True)
-            for fact in (*snapshot_rows, *batch_rows):
-                if fact.series_id != claim.series_id:
-                    raise ValueError(
-                        "market_l2_ingest_invalid: canonical Fact series mismatch"
-                    )
-                mapped = session.execute(
-                    text(
-                        "SELECT 1 FROM market.raw_archive_record_mappings "
-                        "WHERE raw_record_id = :raw_record_id LIMIT 1"
-                    ),
-                    {"raw_record_id": fact.event.raw_record_id},
-                ).scalar_one_or_none()
-                if mapped is None:
-                    raise ValueError(
-                        "market_l2_archive_incomplete: raw record is not acknowledged"
-                    )
+            from .book_segments import admit_segment, is_segment_session
+            segmented = is_segment_session(session, session_id=claim.session_id)
+            if segmented != claim.segmented_book or segmented != (source_segment is not None):
+                raise MarketStructureOwnershipError("market_book_segment_policy_changed")
+            if segmented:
+                from market_data.book_certification import book_contract
+                evidence = source_segment["evidence"]
+                if evidence["contract"] != book_contract(claim):
+                    raise MarketStructureOwnershipError("market_book_source_contract_changed")
+                facts = sorted((*canonical_snapshots, *canonical_batches), key=lambda fact: (
+                    fact.provenance["_qt_l2_evidence"]["receive_ordinal"],
+                    fact.provenance["_qt_l2_evidence"]["event_ordinal"],
+                ))
+                if (any(row.series_id != claim.series_id for row in (*snapshot_rows, *batch_rows))
+                        or evidence["state_hash"] != final_state_hash
+                        or evidence["lifecycle"] != lifecycle.value
+                        or evidence["checkpoint_ids"] != [item["checkpoint"].checkpoint_id
+                                                          for item in source_segment["checkpoints"]]
+                        or sorted(evidence["validity_ids"]) != sorted(row.version_id for row in validity_rows)):
+                    raise ValueError("market_book_segment_evidence_conflict")
+                for item in source_segment["checkpoints"]:
+                    self.commit_book_checkpoint(claim, **item, _session=session)
+                inserted, max_commit_seq = admit_segment(
+                    session, claim=claim, manifest_id=source_segment["manifest_id"],
+                    facts=tuple(facts), evidence=evidence,
+                )
+                if not inserted:
+                    return BookIngestionOutcome(0, len(snapshot_rows), 0, len(batch_rows), 0, max_commit_seq)
+                inserted_snapshots, inserted_batches = len(snapshot_rows), len(batch_rows)
+            else:
+                for fact in (*snapshot_rows, *batch_rows):
+                    if fact.series_id != claim.series_id:
+                        raise ValueError(
+                            "market_l2_ingest_invalid: canonical Fact series mismatch"
+                        )
+                    mapped = session.execute(
+                        text(
+                            "SELECT 1 FROM market.raw_archive_record_mappings "
+                            "WHERE raw_record_id = :raw_record_id LIMIT 1"
+                        ),
+                        {"raw_record_id": fact.event.raw_record_id},
+                    ).scalar_one_or_none()
+                    if mapped is None:
+                        raise ValueError(
+                            "market_l2_archive_incomplete: raw record is not acknowledged"
+                        )
 
-            if canonical_snapshots:
-                outcome = market_data_repo.ingest_l2_book_facts_in_session(
-                    session,
-                    series_id=claim.series_id,
-                    source_id=claim.source_id,
-                    facts=canonical_snapshots,
-                    request={
-                        "operation": "market_l2_snapshot_stream_canonicalization",
-                        "definition_id": claim.definition_id,
-                        "session_id": claim.session_id,
-                    },
-                    source_revision=claim.contract_version,
-                    allow_corrections=False,
-                    collection_fence=self._collection_fence(claim),
-                )
-                if (
-                    outcome.corrected_count != 0
-                    or outcome.inserted_count + outcome.noop_count
-                    != len(canonical_snapshots)
-                ):
-                    raise RuntimeError(
-                        "market_l2_ingest_corrupt: canonical snapshot outcome mismatch"
+                if canonical_snapshots:
+                    outcome = market_data_repo.ingest_l2_book_facts_in_session(
+                        session,
+                        series_id=claim.series_id,
+                        source_id=claim.source_id,
+                        facts=canonical_snapshots,
+                        request={
+                            "operation": "market_l2_snapshot_stream_canonicalization",
+                            "definition_id": claim.definition_id,
+                            "session_id": claim.session_id,
+                        },
+                        source_revision=claim.contract_version,
+                        allow_corrections=False,
+                        collection_fence=self._collection_fence(claim),
                     )
-                inserted_snapshots = outcome.inserted_count
-                noop_snapshots = outcome.noop_count
-                max_commit_seq = max(max_commit_seq, outcome.max_commit_seq)
+                    if (
+                        outcome.corrected_count != 0
+                        or outcome.inserted_count + outcome.noop_count
+                        != len(canonical_snapshots)
+                    ):
+                        raise RuntimeError(
+                            "market_l2_ingest_corrupt: canonical snapshot outcome mismatch"
+                        )
+                    inserted_snapshots = outcome.inserted_count
+                    noop_snapshots = outcome.noop_count
+                    max_commit_seq = max(max_commit_seq, outcome.max_commit_seq)
 
-            if canonical_batches:
-                batch_outcome = market_data_repo.ingest_l2_book_facts_in_session(
-                    session,
-                    series_id=claim.series_id,
-                    source_id=claim.source_id,
-                    facts=canonical_batches,
-                    request={
-                        "operation": "market_l2_mutation_stream_canonicalization",
-                        "definition_id": claim.definition_id,
-                        "session_id": claim.session_id,
-                    },
-                    source_revision=claim.contract_version,
-                    allow_corrections=False,
-                    collection_fence=self._collection_fence(claim),
-                )
-                if (
-                    batch_outcome.corrected_count != 0
-                    or batch_outcome.inserted_count + batch_outcome.noop_count
-                    != len(canonical_batches)
-                ):
-                    raise RuntimeError(
-                        "market_l2_ingest_corrupt: canonical mutation outcome mismatch"
+                if canonical_batches:
+                    batch_outcome = market_data_repo.ingest_l2_book_facts_in_session(
+                        session,
+                        series_id=claim.series_id,
+                        source_id=claim.source_id,
+                        facts=canonical_batches,
+                        request={
+                            "operation": "market_l2_mutation_stream_canonicalization",
+                            "definition_id": claim.definition_id,
+                            "session_id": claim.session_id,
+                        },
+                        source_revision=claim.contract_version,
+                        allow_corrections=False,
+                        collection_fence=self._collection_fence(claim),
                     )
-                inserted_batches = batch_outcome.inserted_count
-                noop_batches = batch_outcome.noop_count
-                max_commit_seq = max(
-                    max_commit_seq,
-                    batch_outcome.max_commit_seq,
-                )
+                    if (
+                        batch_outcome.corrected_count != 0
+                        or batch_outcome.inserted_count + batch_outcome.noop_count
+                        != len(canonical_batches)
+                    ):
+                        raise RuntimeError(
+                            "market_l2_ingest_corrupt: canonical mutation outcome mismatch"
+                        )
+                    inserted_batches = batch_outcome.inserted_count
+                    noop_batches = batch_outcome.noop_count
+                    max_commit_seq = max(
+                        max_commit_seq,
+                        batch_outcome.max_commit_seq,
+                    )
 
             for validity in validity_rows:
-                inserted_validity += int(
-                    bool(
-                        session.execute(
-                            text(
-                                """
-                                INSERT INTO market.book_validity_interval_versions (
-                                    id, interval_id, revision, series_id, status,
-                                    ordering_assurance, reconstruction_version,
-                                    opening_snapshot_id, opening_session_id,
-                                    opening_connection_epoch, opening_sequence_num,
-                                    opening_receive_ordinal, opening_event_ordinal,
-                                    opening_effective_at, opening_known_at,
-                                    last_session_id, last_connection_epoch,
-                                    last_sequence_num, last_receive_ordinal,
-                                    last_event_ordinal, last_valid_effective_at,
-                                    last_state_hash, closing_session_id,
-                                    closing_connection_epoch, closing_sequence_num,
-                                    closing_receive_ordinal, closing_event_ordinal,
-                                    closing_effective_at, closing_quality_hash,
-                                    reason, known_at
-                                ) VALUES (
-                                    :id, :interval_id, :revision, :series_id,
-                                    :status, :ordering_assurance,
-                                    :reconstruction_version, :opening_snapshot_id,
-                                    :opening_session_id, :opening_epoch,
-                                    :opening_sequence, :opening_receive,
-                                    :opening_event, :opening_effective,
-                                    :opening_known, :last_session_id, :last_epoch,
-                                    :last_sequence, :last_receive, :last_event,
-                                    :last_effective, :last_state_hash,
-                                    :closing_session_id, :closing_epoch,
-                                    :closing_sequence, :closing_receive,
-                                    :closing_event, :closing_effective,
-                                    :closing_quality_hash, :reason, :known_at
-                                ) ON CONFLICT (id) DO NOTHING RETURNING id
-                                """
-                            ),
-                            {
-                                "id": validity.version_id,
-                                "interval_id": validity.interval_id,
-                                "revision": validity.revision,
-                                "series_id": validity.series_id,
-                                "status": validity.status.value,
-                                "ordering_assurance": validity.ordering_assurance.value,
-                                "reconstruction_version": BOOK_RECONSTRUCTION_VERSION,
-                                "opening_snapshot_id": validity.opening_snapshot_id,
-                                "opening_session_id": validity.opening_position.session_id,
-                                "opening_epoch": validity.opening_position.connection_epoch,
-                                "opening_sequence": validity.opening_position.provider_sequence_num,
-                                "opening_receive": validity.opening_position.receive_ordinal,
-                                "opening_event": validity.opening_position.event_ordinal,
-                                "opening_effective": validity.opening_effective_at,
-                                "opening_known": validity.opening_known_at,
-                                "last_session_id": validity.last_valid_position.session_id,
-                                "last_epoch": validity.last_valid_position.connection_epoch,
-                                "last_sequence": validity.last_valid_position.provider_sequence_num,
-                                "last_receive": validity.last_valid_position.receive_ordinal,
-                                "last_event": validity.last_valid_position.event_ordinal,
-                                "last_effective": validity.last_valid_effective_at,
-                                "last_state_hash": validity.last_state_hash,
-                                "closing_session_id": (
-                                    validity.closing_position.session_id
-                                    if validity.closing_position else None
-                                ),
-                                "closing_epoch": (
-                                    validity.closing_position.connection_epoch
-                                    if validity.closing_position else None
-                                ),
-                                "closing_sequence": (
-                                    validity.closing_position.provider_sequence_num
-                                    if validity.closing_position else None
-                                ),
-                                "closing_receive": (
-                                    validity.closing_position.receive_ordinal
-                                    if validity.closing_position else None
-                                ),
-                                "closing_event": (
-                                    validity.closing_position.event_ordinal
-                                    if validity.closing_position else None
-                                ),
-                                "closing_effective": validity.closing_effective_at,
-                                "closing_quality_hash": validity.closing_quality_hash,
-                                "reason": validity.reason,
-                                "known_at": validity.known_at,
-                            },
-                        ).scalar_one_or_none()
-                    )
-                )
+                inserted_validity += _insert_book_validity(session, validity)
 
-            _advance_book_fact_rollup(
-                session,
-                series_id=claim.series_id,
-                expected_new_fact_count=(
-                    inserted_snapshots + inserted_batches
-                ),
-            )
+            if segmented:
+                _increment_book_operational_rollup(
+                    session, series_id=claim.series_id, snapshot_delta=inserted_snapshots,
+                    batch_delta=inserted_batches,
+                    mutation_delta=sum(len(row.event.mutations) for row in batch_rows),
+                    fact_high_water_commit_seq=max_commit_seq,
+                )
+                for quality, link in source_segment["quality"]:
+                    quality_id = self.record_quality_event(claim, **quality, _session=session)
+                    if link:
+                        self.link_book_quality_event(
+                            claim, quality_event_id=quality_id, **link, _session=session)
+                self.append_session_event(
+                    claim, event_ordinal=source_segment["event_ordinal"],
+                    connection_epoch=final_connection_epoch, event_type="book_segment_canonicalized",
+                    occurred_at=datetime.fromisoformat(evidence["known_at"]),
+                    evidence={**source_segment["completion"], "book_ingest_commit_seq": max_commit_seq},
+                    _session=session,
+                )
+            else:
+                _advance_book_fact_rollup(
+                    session, series_id=claim.series_id,
+                    expected_new_fact_count=inserted_snapshots + inserted_batches,
+                )
 
             session.execute(
                 text(
@@ -2965,6 +3448,7 @@ class PostgresMarketStructureRepository:
         encoded: EncodedBookCheckpoint,
         acknowledgement: ArchiveObjectAcknowledgement,
         source_manifest_ids: Sequence[str],
+        _session=None,
     ) -> bool:
         if (
             claim.contract_version != L2_BOOK_FACT_VERSION
@@ -2988,7 +3472,7 @@ class PostgresMarketStructureRepository:
         manifests = tuple(dict.fromkeys(str(value) for value in source_manifest_ids))
         if not manifests:
             raise ValueError("market_book_checkpoint_commit_invalid: source manifests required")
-        with db.session() as session:
+        with (db.session() if _session is None else nullcontext(_session)) as session:
             self._require_fence(session, claim)
             _require_book_operational_rollup(
                 session,
@@ -3102,8 +3586,9 @@ class PostgresMarketStructureRepository:
         validity_interval_id: str,
         link_role: str,
         known_at: datetime,
+        _session=None,
     ) -> None:
-        with db.session() as session:
+        with (db.session() if _session is None else nullcontext(_session)) as session:
             self._require_fence(session, claim)
             session.execute(
                 text(

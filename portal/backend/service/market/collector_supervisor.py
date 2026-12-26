@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from typing import Any, Mapping, Protocol, Sequence
 
 from market_data.collector_operations import CollectorAction, CollectorKind
+from market_data.stream_enrollment import BookDeliveryRelease
 
 from ..storage.repos.market_structure import (
     PostgresMarketStructureRepository,
@@ -63,6 +64,7 @@ class CoinbaseMarketTradeCollectorAdapter:
     """Compose Coinbase transport with the market-trade projection."""
 
     adapter_id = "coinbase.market_structure_trades.v1"
+    _take_book_release = None
 
     def __init__(
         self,
@@ -110,6 +112,7 @@ class CoinbaseMarketTradeCollectorAdapter:
             bounded_validation=bounded_validation,
             projection=self.projection,
             transport=self.transport,
+            take_book_release=self._take_book_release,
         )
 
 
@@ -127,6 +130,38 @@ class CoinbaseLevel2CollectorAdapter(CoinbaseMarketTradeCollectorAdapter):
             projection=CoinbaseLevel2BookProjectionAdapter(),
             transport=CoinbaseContinuousTransportAdapter(),
         )
+        self._release_lock = threading.Lock()
+        self._pending_release: BookDeliveryRelease | None = None
+
+    def _request_release(self, release):
+        with self._release_lock:
+            if self._pending_release is not None:
+                raise RuntimeError("book_handoff_already_pending")
+            self._pending_release = release
+
+    async def run(self, **options):
+        try:
+            return await super().run(**options)
+        finally:
+            with self._release_lock:
+                if self._pending_release and self._pending_release.definition_id == options["definition_id"]:
+                    logger.warning("book_handoff_unconsumed | review_id=%s", self._pending_release.review_id)
+                    self._pending_release = None
+
+    def _take_book_release(self, claim):
+        pending = self._pending_release
+        if pending is None or pending.definition_id != claim.definition_id:
+            return None
+        with self._release_lock:
+            if self._pending_release is not pending:
+                return None
+            self._pending_release = None
+        if not pending.releases(claim):
+            logger.warning("book_handoff_stale | definition_id=%s review_id=%s",
+                           claim.definition_id, pending.review_id)
+            return None
+        return pending
+
 
     def supports(self, definition: Mapping[str, Any]) -> bool:
         return self.transport.supports(definition) and tuple(
@@ -236,6 +271,33 @@ class ContinuousCollectorSupervisor:
             "tasks": {},
             "errors": {},
         }
+
+    def request_book_handoff(self, release: BookDeliveryRelease) -> None:
+        """Queue one externally reviewed transition, never an enrollment default.
+
+        The request expires with its exact lease. Only the terminal database
+        transaction can change delivery or assign the successor.
+        """
+        if not isinstance(release, BookDeliveryRelease):
+            raise ValueError("book_delivery_release_required")
+        did = release.definition_id
+        rows = self.repository.list_stream_definitions(definition_id=did)
+        if len(rows) != 1:
+            raise ValueError("book_handoff_definition_missing")
+        definition = rows[0]
+        adapter = self.registry.resolve(definition)
+        task = self.snapshot()["tasks"].get(did)
+        if (not isinstance(adapter, CoinbaseLevel2CollectorAdapter) or self._stop.is_set()
+                or not task or task["done"] or task["control_generation"] != release.control_generation
+                or not definition["enabled"] or definition["desired_state"] != "running"
+                or not definition["lease_current"] or definition["owner_id"] != f"{self.owner_id}:{did}"
+                or definition["generation"] != release.definition_generation
+                or definition["control_generation"] != release.control_generation
+                or definition["lease_generation"] != release.lease_generation
+                or definition["series_id"] != release.series_id):
+            raise RuntimeError("book_handoff_inactive_or_stale")
+        release.successor_config(definition["config"])
+        adapter._request_release(release)
 
     def start(self) -> None:
         self._thread.start()

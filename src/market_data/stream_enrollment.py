@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -92,6 +93,74 @@ class CollectorSafetyPolicy:
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> "CollectorSafetyPolicy":
         return cls(**dict(raw))
+
+
+def book_output_series(series_id, bbo_series_id, depth_series_id, response_feature_series_id):
+    """The exact Coinbase L2 declaration shared by enrollment and release."""
+    from .market_state import (
+        BBO_FACT_TYPE, BBO_FACT_VERSION, DEPTH_FACT_TYPE, DEPTH_FACT_VERSION,
+        RESPONSE_FACT_TYPE, RESPONSE_FACT_VERSION,
+    )
+    from .order_book import L2_BOOK_FACT_TYPE, L2_BOOK_FACT_VERSION
+
+    return [
+        {"fact_type": L2_BOOK_FACT_TYPE, "schema_version": L2_BOOK_FACT_VERSION, "series_id": series_id},
+        *({"fact_type": family, "schema_version": version, "series_id": output, "timeframe_seconds": 1}
+          for family, version, output in (
+              (BBO_FACT_TYPE, BBO_FACT_VERSION, bbo_series_id),
+              (DEPTH_FACT_TYPE, DEPTH_FACT_VERSION, depth_series_id),
+              (RESPONSE_FACT_TYPE, RESPONSE_FACT_VERSION, response_feature_series_id),
+          )),
+    ]
+
+
+@dataclass(frozen=True)
+class BookDeliveryRelease:
+    """Explicitly reviewed exception to one enrollment's three live outputs.
+
+    An operator supplies an existing review reference. No inference from the
+    absence of recent deliveries, research queries or configured consumers.
+    """
+    review_id: str
+    manifest_hash: str
+    definition_id: str
+    definition_generation: int
+    control_generation: int
+    session_id: str
+    lease_generation: int
+    series_id: int
+    bbo_series_id: int
+    depth_series_id: int
+    response_feature_series_id: int
+
+    def __post_init__(self):
+        ids = (self.series_id, self.bbo_series_id, self.depth_series_id, self.response_feature_series_id)
+        if (any(type(v) is not int or v <= 0 for v in (*ids, self.definition_generation, self.lease_generation))
+                or len(set(ids)) != 4 or type(self.control_generation) is not int or self.control_generation < 0
+                or not re.fullmatch("[0-9a-f]{64}", self.manifest_hash)
+                or not re.fullmatch("mss_[0-9a-f]{32}", self.session_id)
+                or not self.definition_id or not re.fullmatch("[a-zA-Z0-9_.:/-]{1,128}", self.review_id)):
+            raise ValueError("book_delivery_release_invalid")
+
+    def releases(self, claim) -> bool:
+        return (not claim.segmented_book and claim.definition_id == self.definition_id
+                and claim.session_id == self.session_id and claim.lease_generation == self.lease_generation
+                and claim.definition_generation == self.definition_generation and claim.series_id == self.series_id)
+
+    def successor_config(self, config, *, installed=False):
+        """Release only the named outputs. Preserve trade inputs, safety and transport."""
+        expected = book_output_series(self.series_id, self.bbo_series_id,
+                                      self.depth_series_id, self.response_feature_series_id)
+        keys = ("bbo_series_id", "depth_series_id", "response_feature_series_id")
+        if (config.get("schema_version") != "market_structure_l2_stream_config.v1"
+                or config.get("manifest_hash") != self.manifest_hash
+                or config.get("output_series") != (expected[:1] if installed else expected)
+                or ("book_delivery_release" in config) != installed
+                or any(type(config.get(key)) is not int or config[key] != getattr(self, key) for key in keys)):
+            raise ValueError("book_delivery_commitments_unresolved")
+        # Legacy tape replay still needs all three historical series keys.
+        # output_series alone advertises the prospective delivery contract.
+        return {**config, "output_series": expected[:1], "book_delivery_release": asdict(self)}
 
 
 @dataclass(frozen=True)
@@ -316,6 +385,8 @@ __all__ = [
     "CollectorSafetyPolicy",
     "QualificationEvidence",
     "SafetyHalt",
+    "BookDeliveryRelease",
+    "book_output_series",
     "StreamEnrollment",
     "StreamEnrollmentManifest",
     "load_stream_enrollment_manifest",

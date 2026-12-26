@@ -42,6 +42,10 @@ _ADMITTED_FACT_TYPES = SELF_CONTAINED_FACT_TYPES | frozenset({
 })
 
 
+class ReclamationHandoffBusy(MarketStorageLifecycleBusyError):
+    """The exclusive lifecycle fence refused a prepared retirement."""
+
+
 def unproven_reclamation_fact_types(fact_types):
     """Shared admission status for planning and the final destructive gate."""
     return sorted(family for family in set(fact_types) - _ADMITTED_FACT_TYPES
@@ -292,6 +296,11 @@ class PostgresCanonicalFactReclamationRepository:
             partition = self.archive._lock(session, day, statement_timeout_ms=self.limits.statement_timeout_ms)
             self._check_selected_scope(session, partition, expected_page_count, expected_manifest_set_hash)
             cold_layout = cold_layout_active(session)
+            from .book_segment_retention import has_segments, _attached, retire_bodies
+            managed = has_segments(session, day)
+            if managed and not cold_layout:
+                raise RuntimeError("book_day_requires_cold_authority")
+            segment_oid = _attached(session, day) if managed and partition["state"] != "reclaimed" else None
             if cold_layout and session.scalar(text("""
                 SELECT EXISTS (SELECT FROM market.cold_fact_retired_days
                     WHERE storage_day=:day AND handoff_kind='initial')
@@ -400,7 +409,7 @@ class PostgresCanonicalFactReclamationRepository:
                 "SELECT pg_try_advisory_xact_lock(hashtextextended(:name,0))"
             ), {"name": _LIFECYCLE_LOCK_NAME}).scalar_one()
             if not acquired:
-                raise MarketStorageLifecycleBusyError(f"canonical_reclaim_lifecycle_busy: storage_day={day}; retry later")
+                raise ReclamationHandoffBusy(f"canonical_reclaim_lifecycle_busy: storage_day={day}; retry later")
             # _lock's shared acquisition is reentrant on THIS connection's
             # already-owned exclusive fence, never a second-connection wait.
             partition = self.archive._lock(session, day, statement_timeout_ms=self.limits.statement_timeout_ms)
@@ -447,6 +456,8 @@ class PostgresCanonicalFactReclamationRepository:
                 lock_header_namespace(session)
                 require_oldest_header_day(session, day)
             # Exact generated daily relation only; no CASCADE or row DELETE.
+            if cold_layout:
+                size += retire_bodies(session, day, segment_oid)
             session.execute(text(f'DROP TABLE market."{name}"'))
             if cold_layout:
                 header_size = drop_verified_header(session, name=fact_header_partition_name(day),

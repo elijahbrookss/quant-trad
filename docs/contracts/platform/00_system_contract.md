@@ -129,3 +129,16 @@ in production or alter scientific results, and remains separate from the static
 image contract. The private read-only Report view is sandboxed, revision-bound,
 and reversible to the original Summary; later interpretations visibly stale
 earlier reports. See the [report pilot boundary](../../architecture/research-memory/RESEARCH_MEMORY_BOUNDARY.md#derived-quarto-study-report-pilot).
+
+## Recorded market evidence and requested computations
+
+QT must distinguish what a provider sent, what QT accepted or rejected,
+what a consumer actually received and what a researcher computes later.
+A managed book event retains its logical identity, source order, original
+availability and exact acceptance evidence across changes of storage.
+A request for recorded history may never substitute a new computation.
+A requested computation pins its inputs, quality, rule and cutoff. It may
+claim simulated availability only under an admitted timing rule and must
+keep actual production and delivery times distinct. Preserve existing
+frozen outputs, native candle sourcing and per-series commit ceilings.
+See [managed L2 history](../../architecture/decisions/0086-manage-l2-by-session-position.md).

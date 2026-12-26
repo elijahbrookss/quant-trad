@@ -116,22 +116,25 @@ _ARCHIVE_LAST_MANIFEST_QUERY = text("""
     ORDER BY page_ordinal DESC LIMIT 1
 """)
 
+# Carry the row through its own ordered byte budget. A fresh partition with
+# no statistics can make a join back to candidates repeat the entire window
+# for every row, even when the requested page fits in one bounded read.
 _ARCHIVE_SOURCE_PAGE_QUERY = text(f"""
     WITH candidates AS MATERIALIZED (
         SELECT {CANONICAL_ROW_COLUMNS} {CANONICAL_ROW_FROM}
         WHERE versions.storage_day=:day AND (versions.market_commit_seq,versions.id) > (:seq,:id)
         ORDER BY versions.market_commit_seq,versions.id LIMIT :limit
     ), documents AS MATERIALIZED (
-        SELECT id, market_commit_seq, to_jsonb(candidates)::text AS document
+        SELECT candidates AS item, to_jsonb(candidates)::text AS document
         FROM candidates
     ), budget AS (
-        SELECT id, sum(octet_length(document)::bigint + 35 + 11::bigint *
+        SELECT item, sum(octet_length(document)::bigint + 35 + 11::bigint *
             char_length(regexp_replace(document COLLATE "C", '[ -~]+', '', 'g')))
-            OVER (ORDER BY market_commit_seq,id) AS cumulative_bytes FROM documents
+            OVER (ORDER BY (item).market_commit_seq,(item).id) AS cumulative_bytes FROM documents
     )
-    SELECT candidates.* FROM candidates JOIN budget USING(id)
-    WHERE budget.cumulative_bytes <= :max_bytes
-    ORDER BY candidates.market_commit_seq,candidates.id
+    SELECT (item).* FROM budget
+    WHERE cumulative_bytes <= :max_bytes
+    ORDER BY (item).market_commit_seq,(item).id
 """)
 
 _ARCHIVE_UNVERIFIED_PAGE_QUERY = text("""
@@ -1628,8 +1631,17 @@ class PostgresCanonicalFactArchiveRepository:
                   ON receipts.manifest_id=pages.id AND receipts.verifier_version=:version
                 WHERE pages.storage_day=:day
             """), {"day": day, "version": FACT_ARCHIVE_VERIFIER_VERSION}).mappings().one()
-            if (counts["page_count"] == counts["verified_page_count"]
-                    and (counts["page_count"] or partition["manifest_set_hash"] == _partition_manifest_set_hash(day, 0, []))):
+            from ...market.book_projection import VERIFIER_VERSION as book_version
+            from .book_segment_retention import has_segments
+            books = has_segments(session, day)
+            missing_book = books and session.scalar(text("""
+                SELECT EXISTS(SELECT FROM market.book_segments s WHERE s.storage_day=:day AND NOT EXISTS (
+                    SELECT FROM market.book_segment_certificates c WHERE c.manifest_id=s.manifest_id
+                        AND c.digest=s.digest AND c.verifier_version=:v))
+            """), {"day": day, "v": book_version})
+            if (not missing_book and counts["page_count"] == counts["verified_page_count"]
+                    and (counts["page_count"] or partition["manifest_set_hash"] == _partition_manifest_set_hash(day, 0, [])
+                         or books)):
                 raise RuntimeError(f"canonical_archive_verification_not_stale: storage_day={day}")
             self._check_budget()
             session.execute(text("""
@@ -2060,8 +2072,13 @@ class PostgresCanonicalFactArchiveRepository:
         if final_handoff:
             logger.info("canonical_reclaim_handoff_progress | storage_day=%s stage=evidence_current pages=%s seconds=%s",
                         day, ordinal, perf_counter() - final_started)
+        from .book_segment_retention import verify_day
+        manifest_hash = verify_day(
+            self, session, day, _partition_manifest_set_hash(day, count, proofs),
+            objects=objects, limits=limits, check_budget=self._check_budget if check_budget is None else check_budget,
+            retired=retired is not None)
         return {"storage_day": day, "page_count": ordinal, "row_count": total_rows,
-                "manifest_set_hash": _partition_manifest_set_hash(day, count, proofs),
+                "manifest_set_hash": manifest_hash,
                 "source_placement_hash": archive_evidence_hash({"pages": source_placements})}
 
     def verify_partition(self, day: date, *, limits: ArchiveVerificationLimits = ArchiveVerificationLimits(),
@@ -2083,10 +2100,7 @@ class PostgresCanonicalFactArchiveRepository:
             type(expected_page_count) is not int or not 0 <= expected_page_count <= limits.max_pages
         ):
             raise ValueError("canonical_archive_verify_page_scope_invalid")
-        with self.database.session() as session:
-            partition = self._lock(session, day)
-            if partition["state"] not in {"sealed", "verified"}:
-                raise RuntimeError(f"canonical_archive_partition_not_sealed: storage_day={day} state={partition['state']}")
+        def require_selected_scope(session, partition):
             if expected_page_count is not None:
                 observed = session.execute(text("""
                     WITH selected AS MATERIALIZED (
@@ -2110,6 +2124,31 @@ class PostgresCanonicalFactArchiveRepository:
                          "version": FACT_ARCHIVE_VERIFIER_VERSION}).one()
                 if partition["state"] != "sealed" or tuple(observed) != (expected_page_count, expected_page_count):
                     raise RuntimeError(f"canonical_archive_verify_page_scope_changed: storage_day={day}")
+
+        from .book_segment_retention import has_segments, publish_next
+        # One commit per fully certified capture unit. A yield never loses the prefix.
+        with self.database.session() as session:
+            managed = has_segments(session, day)
+        if managed:
+            continuation = None
+            for step in range(64):
+                self._check_budget()
+                with self.database.session() as session:
+                    partition = self._lock(session, day)
+                    if step == 0:
+                        require_selected_scope(session, partition)
+                    if partition["state"] != "sealed":
+                        break
+                    continuation = publish_next(self, session, day, continuation)
+                    if continuation is None:
+                        break
+            else:
+                return {"status": "book_segments_published", "storage_day": day, "segments": 64}
+        with self.database.session() as session:
+            partition = self._lock(session, day)
+            if partition["state"] not in {"sealed", "verified"}:
+                raise RuntimeError(f"canonical_archive_partition_not_sealed: storage_day={day} state={partition['state']}")
+            require_selected_scope(session, partition)
             objects = ArchiveVerificationBatch(self.object_store, limits=limits, check_budget=self.check_budget)
             with objects.distinct_references():
                 evidence = self._partition_evidence(

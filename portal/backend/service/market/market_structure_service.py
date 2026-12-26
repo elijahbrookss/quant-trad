@@ -10,7 +10,7 @@ import logging
 import os
 import socket
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -41,6 +41,7 @@ from market_data.archive import (
     publish_spool_archive,
     read_raw_archive_parquet,
 )
+from market_data.book_certification import CertifiedBookSpan, unpack_book_contract
 from market_data.book_archive import (
     publish_book_checkpoint,
     read_book_checkpoint_parquet,
@@ -101,6 +102,7 @@ from market_data.structure import (
     translate_coinbase_market_trade,
 )
 from market_data.stream_enrollment import (
+    book_output_series,
     QualificationEvidence,
     StreamEnrollment,
     StreamEnrollmentManifest,
@@ -564,31 +566,9 @@ class MarketStructureService:
             else:
                 tick_size = _instrument_decimal(instrument, "tick_size")
                 quantity_step = _instrument_decimal(instrument, "qty_step")
-                output_series = [
-                    {
-                        "fact_type": L2_BOOK_FACT_TYPE,
-                        "schema_version": enrollment.contract_version,
-                        "series_id": series_id,
-                    },
-                    {
-                        "fact_type": BBO_FACT_TYPE,
-                        "schema_version": BBO_FACT_VERSION,
-                        "series_id": bbo_series_id,
-                        "timeframe_seconds": 1,
-                    },
-                    {
-                        "fact_type": DEPTH_FACT_TYPE,
-                        "schema_version": DEPTH_FACT_VERSION,
-                        "series_id": depth_series_id,
-                        "timeframe_seconds": 1,
-                    },
-                    {
-                        "fact_type": RESPONSE_FACT_TYPE,
-                        "schema_version": RESPONSE_FACT_VERSION,
-                        "series_id": response_series_id,
-                        "timeframe_seconds": 1,
-                    },
-                ]
+                output_series = book_output_series(
+                    series_id, bbo_series_id, depth_series_id, response_series_id,
+                )
                 runtime_config = {
                     "schema_version": "market_structure_l2_stream_config.v1",
                     "enrollment_id": enrollment.enrollment_id,
@@ -2445,6 +2425,104 @@ class MarketStructureService:
             with contextlib.suppress(Exception):
                 self.repository.release(claim)
 
+    def certified_book_spans(
+        self, *, definition_id: str, session_id: str, storage_root: Path = DEFAULT_STORAGE_ROOT,
+        window: dict | None = None,
+    ) -> Iterator[CertifiedBookSpan]:
+        """Stream a verified prefix of one managed book without generating research outputs."""
+        from .book_projection import VERIFIER_VERSION, certified_projections, certified_window, prefix_hash
+
+        store = FilesystemRawArchiveObjectStore(Path(storage_root).expanduser().resolve() / "objects")
+        scope = dict(definition_id=definition_id, session_id=session_id, store=store)
+        projections = (certified_projections(self.repository, **scope) if window is None else
+                       certified_window(self.repository, **scope, window=window))
+        chain = None
+        for segment, project, records, _, high_water, at in projections:
+            chain = project.prefix_hash or prefix_hash(chain, segment.digest)
+            evidence = segment.evidence
+            contract = evidence["contract"]
+            _, valuation = unpack_book_contract(contract)
+            yield CertifiedBookSpan(
+                series_id=segment.series_id, session_id=session_id,
+                connection_epoch=segment.connection_epoch,
+                first_receive_ordinal=segment.first_receive_ordinal,
+                last_receive_ordinal=segment.last_receive_ordinal,
+                first_received_at=records[0].received_at, last_received_at=records[-1].received_at,
+                known_at=at, states=tuple(project.states),
+                closures=tuple(v for v in project.validity if v.closing_position is not None),
+                max_commit_seq=high_water, source_hash=segment.digest, prefix_hash=chain,
+                verifier_version=VERIFIER_VERSION,
+                contract_hash=_stable_hash(contract), valuation_hash=valuation.material_hash,
+                trade_series_id=contract["config"].get("trade_series_id"),
+                interruption=project.interruption, interrupted_at=project.interrupted_at,
+                interruption_hash=project.interruption_hash,
+            )
+
+    def _replay_segment_session(self, *, definition_id, session_id, storage_root, execution_instrument_id):
+        from .book_projection import certified_projections
+
+        store = FilesystemRawArchiveObjectStore(Path(storage_root).expanduser().resolve() / "objects")
+        states, closures, hashes, manifests = [], [], [], []
+        snapshots = batches = checkpoints = raw_count = invalidations = 0
+        for segment, projection, records, _, _, _ in certified_projections(
+            self.repository, definition_id=definition_id, session_id=session_id, store=store,
+        ):
+            if execution_instrument_id is not None:
+                states.extend(projection.states)
+                closures.extend(row for row in projection.validity if row.closing_position is not None)
+                if projection.interruption:
+                    closures.append(projection.interruption)
+            snapshots += len(projection.snapshots)
+            batches += len(projection.batches)
+            checkpoints += len(projection.checkpoints)
+            invalidations += sum(q.invalidating for q in projection.book_quality)
+            raw_count += len(records)
+            hashes.append(segment.digest)
+            if projection.interruption_hash:
+                hashes.append(projection.interruption_hash)
+                invalidations += 1
+            manifests.append(segment.manifest_id)
+        if not hashes:
+            raise RuntimeError("market_book_segment_session_empty")
+        evidence = segment.evidence
+        trade_records = ()
+        trade_series = evidence["contract"]["config"].get("trade_series_id")
+        if states and trade_series is not None:
+            trade_records = tuple(self.repository.read_trades(
+                series_id=int(trade_series),
+                start=min(row.effective_at for row in states) - timedelta(seconds=2),
+                end=max(row.effective_at for row in states) + timedelta(seconds=2),
+                known_at_lte=max(row.known_at for row in states),
+            ))
+        version = "market.book_session_replay.v2"
+        fingerprint = _stable_hash({
+            "schema_version": version, "definition_id": definition_id, "session_id": session_id,
+            "segments": hashes,
+            "execution_trades": [(row.version_id, row.fact.material_hash) for row in trade_records],
+        })
+        result = {
+            "schema_version": version, "definition_id": definition_id, "session_id": session_id,
+            "raw_manifest_ids": manifests, "raw_record_count": raw_count, "snapshot_count": snapshots,
+            "mutation_batch_count": batches, "checkpoint_count": checkpoints,
+            "checkpoint_delta_equal": True if checkpoints else None, "replay_fingerprint": fingerprint,
+            "final_state_hash": None if projection.interrupted_at else evidence["state_hash"],
+            "transport_invalidation_count": invalidations,
+            "reconciliation": {"equal": True, "certificate": "source_only"},
+            "features": {"bbo_count": 0, "depth_count": 0, "persisted_equal": None},
+        }
+        if execution_instrument_id is not None:
+            if not checkpoints or not states:
+                raise RuntimeError("market_book_tape_missing_certified_states")
+            tape = _build_execution_book_tape_from_replay(
+                states=states, closing_validity=closures, instrument_id=execution_instrument_id,
+                replay_fingerprint=fingerprint, trade_records=trade_records,
+            )
+            result["execution_book_tape"] = tape.to_dict()
+            result["execution_book_tape_bundle"] = ExecutionBookTapeBundle(
+                schema_version=EXECUTION_BOOK_TAPE_BUNDLE_SCHEMA_VERSION, tapes=(tape,),
+            ).to_dict()
+        return result
+
     def replay_book_session(
         self,
         *,
@@ -2455,6 +2533,11 @@ class MarketStructureService:
     ) -> dict[str, Any]:
         """Replay acknowledged raw objects without provider access."""
 
+        if self.repository.book_segment_session(session_id=session_id):
+            return self._replay_segment_session(
+                definition_id=definition_id, session_id=session_id,
+                storage_root=storage_root, execution_instrument_id=execution_instrument_id,
+            )
         definitions = self.repository.list_stream_definitions(
             definition_id=definition_id
         )
