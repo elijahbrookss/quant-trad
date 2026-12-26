@@ -253,10 +253,11 @@ class FeatureIngestionOutcome:
     material_hashes: tuple[str, ...]
 
 
-def _quote_candidate_hash(bbo, depth):
+def _quote_candidate_hash(bbo, depth, responses=()):
     """Bind clocks and provenance with the canonical hash in exact writer order."""
     rows = []
-    for features, adapter in ((bbo, canonicalize_bbo_feature), (depth, canonicalize_depth_feature)):
+    for features, adapter in ((bbo, canonicalize_bbo_feature), (depth, canonicalize_depth_feature),
+                              (responses, canonicalize_response_feature)):
         for feature in features:
             fact = adapter(feature, source=DERIVED_MARKET_STATE_SOURCE)
             rows.append((fact.fact_type, feature.series_id, fact.observation_time.isoformat(),
@@ -5154,9 +5155,90 @@ class PostgresMarketStructureRepository:
             raise RuntimeError("market_book_quote_predecessor_incomplete")
         return ordinal, owner["contract"], records
 
-    def _commit_book_quote(self, *, pin, bbo, depth):
+    def _retained_book_responses(self, states, *, contract, saved):
+        """Use one short repeatable-read cut for both series. Retry at the original ceilings."""
+        from market_data.book_calculation import RESPONSE_MAX_ROWS, RESPONSE_MAX_WINDOW, check_response_inputs
+        from market_data.book_certification import unpack_book_contract
+        from market_data.market_state import (TRADE_FLOW_FEATURE_FACT_TYPE, TRADE_FLOW_FEATURE_FACT_VERSION,
+                                              derive_response_features)
+        from market_data.stream_enrollment import book_output_series
+        from market_data.structure import MARKET_TRADE_FACT_TYPE
+
+        _, valuation = unpack_book_contract(contract)
+        config = contract["config"]
+        release = BookDeliveryRelease(**config["book_delivery_release"])
+        if release.delivery != "retained":
+            raise ValueError("market_book_retained_contract_required")
+        first = min(s.effective_at for s in states)
+        last = max(s.effective_at for s in states)
+        if last - first > RESPONSE_MAX_WINDOW:
+            raise ValueError("book_response_limit: reduce selected range")
+        start, end = first - timedelta(seconds=2), last + timedelta(seconds=2)
+        with market_storage_lifecycle_repository.dataset_snapshot_session(database=db) as session:
+            # Even an empty decision needs actual, correctly scoped input series.
+            declared = book_output_series(release.series_id, release.bbo_series_id, release.depth_series_id,
+                                          release.response_feature_series_id)
+            expected = {r["series_id"]: (r["fact_type"], r["schema_version"], r.get("timeframe_seconds"))
+                        for r in declared}
+            expected[config["trade_series_id"]] = (MARKET_TRADE_FACT_TYPE, MARKET_TRADE_FACT_VERSION, None)
+            expected[config["flow_feature_series_ids"]["1"]] = (
+                TRADE_FLOW_FEATURE_FACT_TYPE, TRADE_FLOW_FEATURE_FACT_VERSION, 1)
+            actual = session.execute(text("""
+                SELECT id, fact_type, contract_version, timeframe_seconds, statement_timestamp()
+                FROM market.series WHERE id=ANY(:series)
+                  AND instrument_id=(SELECT instrument_id FROM market.series WHERE id=:book)
+            """), {"series": list(expected), "book": release.series_id}).all()
+            if len(expected) != 6 or {r[0]: tuple(r[1:4]) for r in actual} != expected:
+                raise ValueError("market_book_response_series_scope_mismatch")
+            now = actual[0][4].astimezone(UTC)
+            clock = datetime.fromisoformat(saved["computed_at"]) if saved else now
+            if clock > now:
+                raise RuntimeError("market_book_quote_uncertified_or_future")
+            inputs = dict(computed_at=clock.isoformat(), start=start.isoformat(), end=end.isoformat(),
+                          response_series_id=release.response_feature_series_id)
+
+            def read(name, series, decode):
+                ceiling = (saved[name]["commit"] if saved else
+                           market_data_repo._series_commit_seq_with_session(session, series))
+                rows = market_data_repo._iter_canonical_rows_with_session(
+                    session, series_id=series, start=start, end=end, as_of_commit_seq=ceiling,
+                    known_at_lte=clock, storage_repository=canonical_fact_storage_repository,
+                )
+                facts, revisions = [], []
+                for row in rows:
+                    if len(facts) >= RESPONSE_MAX_ROWS:
+                        raise ValueError("book_response_limit: reduce selected range")
+                    record = record_from_storage_row(row)
+                    if (record.series_id != series or record.market_commit_seq > ceiling
+                            or record.fact.known_at > clock or not start <= record.fact.observation_time < end):
+                        raise ValueError("book_response_invalid: dependency outside requested position")
+                    revisions.append((record.fact_version_id, record.revision, record.market_commit_seq, record.row_hash))
+                    facts.append(decode(record).fact)
+                inputs[name] = dict(series=series, commit=ceiling, rows=len(revisions),
+                                    revision_hash=_stable_hash({"rows": revisions}))
+                return facts
+
+            trades = read("trades", config["trade_series_id"], decode_market_trade_record)
+            flows = read("flow", config["flow_feature_series_ids"]["1"], decode_trade_flow_feature_record)
+
+        if saved is not None and inputs != saved:
+            raise RuntimeError("market_book_response_inputs_changed")
+        # The original two-second margins can clip irrelevant edge buckets.
+        # A response needs a pre-state and a post-state at least one second later.
+        eligible = [flow for flow in flows if flow.bucket_end > first
+                    and flow.bucket_start + timedelta(seconds=1) <= last]
+        check_response_inputs(states, trades, eligible, contract=valuation, require_complete=False)
+        responses = derive_response_features(
+            states, trades, eligible, contract=valuation, series_id=release.response_feature_series_id,
+            computed_at=clock,
+        )
+        if any(row.effective_at > clock or row.known_at > clock for row in responses):
+            raise ValueError("book_response_invalid: horizon beyond cutoff")
+        return inputs, responses
+
+    def _commit_book_quote(self, *, pin, bbo, depth, responses=()):
         """Durably reserve this verified cut, then commit the exact outputs and receipt together."""
-        pin = {**pin, "candidates": _quote_candidate_hash(bbo, depth)}
+        pin = {**pin, "candidates": _quote_candidate_hash(bbo, depth, responses)}
         params = dict(sid=pin["session"], n=pin["ordinal"], mid=pin["decision"]["through_manifest_id"])
         with db.session() as session:
             if pin["ordinal"] == 1:
@@ -5192,10 +5274,12 @@ class PostgresMarketStructureRepository:
                 return existing
             versions = []
             outcome = self.ingest_market_state_features(
-                bbo_facts=bbo, depth_facts=depth, _session=session, _resolved_ids=versions)
+                bbo_facts=bbo, depth_facts=depth, response_facts=responses, _session=session, _resolved_ids=versions)
             result = dict(input_hash=_stable_hash(pin), max_commit_seq=outcome.max_commit_seq,
                           inserted=outcome.inserted_count, unchanged=outcome.noop_count,
                           order="family.series.observation_time.key.v1", versions=versions)
+            if "response" in pin:
+                result["response_count"] = len(responses)
             session.execute(text("""
                 INSERT INTO market.book_quote_decisions(session_id,ordinal,completed,manifest_id,evidence)
                 VALUES(:sid,:n,true,:mid,CAST(:result AS jsonb))

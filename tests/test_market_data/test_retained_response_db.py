@@ -1,0 +1,183 @@
+"""Retained response decisions over real canonical inputs, isolated owner only."""
+from dataclasses import replace
+from datetime import datetime, timedelta
+import json
+
+import pytest
+from sqlalchemy import text
+
+from market_data.book_certification import book_contract, unpack_book_contract
+from market_data.canonical_adapters import canonicalize_response_feature
+from market_data.market_state import derive_response_features, derive_trade_flow_feature
+from market_data.stream_enrollment import book_output_series
+from portal.backend.service.market import continuous_stream_collector as collector
+from portal.backend.service.storage.repos import market_structure
+from portal.backend.service.storage.repos.fact_archival import PostgresCanonicalFactArchiveRepository
+from portal.backend.service.storage.repos.fact_reclamation import PostgresCanonicalFactReclamationRepository
+from tests.test_market_data import test_continuous_l2_prefix_recovery_db as raw
+from tests.test_market_data.test_book_delivery_range_db import _cut
+from tests.test_market_data.test_book_handoff_db import _review
+from tests.test_market_data.test_book_quote_decision_db import quotes
+from tests.test_market_data.test_fact_derived_retention_db import _archive_day
+from tests.test_market_data.test_fact_flow_retention_db import _flow_fixture
+from tests.test_market_data.test_fact_storage_tiers_db import _placement, storage
+from tests.test_market_data.test_mixed_book_retirement_db import _prepare_day
+from tests.test_market_data.test_source_only_book_db import _capture, _make_book
+
+pytestmark = pytest.mark.db
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_response_pin_replays_original_trade_and_flow_cut(storage, tmp_path, monkeypatch, late):
+    flow = _flow_fixture(storage, tmp_path, monkeypatch)
+    feature_id = storage.repo.register_series(instrument_id="storage-fixture", fact_type="market.trade_flow_feature",
+        contract_version="market.trade_flow_feature.v1", timeframe_seconds=1)
+    feature = derive_trade_flow_feature(series_id=feature_id, source_trade_flow_series_id=flow.flow_series,
+        aggregate=flow.complete, trades=[flow.trades[1]], computed_at=flow.complete.known_at)
+    series = storage.repo.register_series(instrument_id="storage-fixture", fact_type="market.market_response",
+        contract_version="market.market_response.v1", timeframe_seconds=1)
+    f = _make_book(storage, tmp_path, monkeypatch, segmented=False)
+    if not late:
+        assert f.repo.ingest_market_state_features(flow_facts=[feature]).inserted_count == 1
+
+    # Synthetic owner only. The actual enrollment path must still refuse this mode.
+    prior = f.claim
+    outputs = book_output_series(prior.series_id, prior.config["bbo_series_id"], prior.config["depth_series_id"], series)
+    config = dict(prior.config, schema_version="market_structure_l2_stream_config.v1", manifest_hash="a"*64,
+                  response_feature_series_id=series, trade_series_id=flow.trade_series, output_series=outputs,
+                  flow_feature_series_ids={"1": feature_id}, product_definition_version_id="flow-retention.product.v1")
+    review = replace(_review(replace(prior, config=config), 0), delivery="retained")
+    with pytest.raises(ValueError, match="retained_delivery_unavailable"):
+        review.require_producer()
+    f.claim = replace(prior, segmented_book=True, session_id="mss_"+"9"*32,
+                      definition_generation=prior.definition_generation+1, config=review.successor_config(config))
+    with storage.database.session() as tx:
+        tx.execute(text("""
+            UPDATE market.stream_definitions SET generation=:generation,config=CAST(:config AS jsonb)
+            WHERE id=:definition
+        """), dict(definition=prior.definition_id, generation=f.claim.definition_generation,
+                   config=json.dumps(f.claim.config)))
+        tx.execute(text("""
+            INSERT INTO market.book_segment_sessions(session_id,definition_id,series_id,source_id,contract)
+            VALUES(:session,:definition,:series,:source,CAST(:contract AS jsonb))
+        """), dict(session=f.claim.session_id, definition=prior.definition_id, series=prior.series_id,
+                   source=prior.source_id, contract=json.dumps(book_contract(f.claim))))
+    f.writer = collector._SessionEventWriter(f.repo, f.claim)
+
+    def capture(f, root):
+        for ordinal, (seconds, depth) in enumerate(((1, "10"), (1.4, "9"), (1.6, "4"), (2.2, "7")), 1):
+            levels = [("bid", "99.98", depth)]
+            if ordinal == 1:
+                levels.append(("offer", "100.02", "11"))
+            kind = "snapshot" if ordinal == 1 else "update"
+            with monkeypatch.context() as clock:
+                clock.setattr(raw, "BASE", flow.start + timedelta(seconds=seconds - ordinal))
+                _capture(f, root, [(ordinal, "l2_data", ordinal - 1, kind, levels)],
+                         ordinal=ordinal - 1, terminal=ordinal == 4)
+
+    day, reader, _, _, _, scope = _prepare_day(storage, f, tmp_path, monkeypatch, False, capture=capture)
+    monkeypatch.setattr(market_structure, "canonical_fact_storage_repository", reader)
+    monkeypatch.setattr(market_structure, "market_data_repo", storage.repo)
+    archive = PostgresCanonicalFactArchiveRepository(
+        database=storage.database, object_store=f.store, temporary_directory=tmp_path / "staging")
+    assert _archive_day(archive, day)["status"] == "partition_verified"
+    _placement(monkeypatch, storage.today - timedelta(days=1))
+    spans = list(f.service.certified_book_spans(**scope))
+    cut = _cut(spans[-1])
+    states = [state for span in spans for state in span.states]
+    wrong = book_contract(f.claim)
+    wrong["config"]["flow_feature_series_ids"] = {"1": flow.flow_series}
+    with pytest.raises(ValueError, match="response_series_scope_mismatch"):
+        f.repo._retained_book_responses(states, contract=wrong, saved=None)
+
+    def submit(decision=None):
+        return f.service.retain_book_quotes(session_id=f.claim.session_id, storage_root=tmp_path,
+                                             ordinal=1, decision=decision)
+
+    def get(series):
+        return storage.repo.read_facts(series_id=series, start=flow.start, end=flow.start + timedelta(seconds=5))
+
+    with monkeypatch.context() as limit:
+        limit.setattr("market_data.book_calculation.RESPONSE_MAX_LEVELS", 1)
+        with pytest.raises(ValueError, match="book_response_limit"):
+            submit(cut)
+    with monkeypatch.context() as limit:
+        limit.setattr("market_data.book_calculation.RESPONSE_MAX_WINDOW", timedelta(seconds=1))
+        with pytest.raises(ValueError, match="book_response_limit"):
+            submit(cut)
+
+    ingest = f.repo.ingest_market_state_features
+
+    def crash(**kwargs):
+        ingest(**kwargs)
+        raise RuntimeError("lost before receipt")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(f.repo, "ingest_market_state_features", crash)
+        with pytest.raises(RuntimeError, match="lost before receipt"):
+            submit(cut)
+    assert not get(series) and not get(config["bbo_series_id"])
+    _, _, rows = f.repo.book_quote_context(session_id=f.claim.session_id, ordinal=1)
+    pin = rows[1, False]["response"]
+    clock = datetime.fromisoformat(pin["computed_at"])
+    assert clock > cut.computed_at
+    assert pin["trades"]["rows"] == 1 and pin["flow"]["rows"] == int(not late)
+    if late:
+        assert pin["flow"]["commit"] == 0
+        assert ingest(flow_facts=[feature]).inserted_count == 1
+    else:
+        canonical = storage.repo._iter_canonical_rows_with_session
+
+        def altered(session, **kwargs):
+            if kwargs["series_id"] != feature_id:
+                yield from canonical(session, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(storage.repo, "_iter_canonical_rows_with_session", altered)
+            with pytest.raises(RuntimeError, match="response_inputs_changed"):
+                submit()
+        # All inputs can retire while the decision waits for its retry.
+        reclaim = PostgresCanonicalFactReclamationRepository(archive_repository=archive, enabled=True)
+        for date in (day, flow.source_day, flow.flow_day):
+            if date != day:
+                assert _archive_day(archive, date)["status"] == "partition_verified"
+            for _ in range(16):
+                result = reclaim.reclaim_partition(date, eligible_before=storage.today, execute=True)
+                if result["status"] != "cold_page_admitted":
+                    break
+            assert result["status"] == "partition_reclaimed"
+
+    receipt = submit()
+    assert submit() == receipt
+    assert receipt["response_count"] == int(not late)
+    assert receipt["inserted"] == len(receipt["versions"])
+    if late:
+        assert not get(series)
+    else:
+        _, contract = unpack_book_contract(book_contract(f.claim))
+        response, = derive_response_features(states, [flow.trades[0]], [feature], contract=contract,
+                                             series_id=series, computed_at=clock)
+        fact, = get(series)
+        assert fact.fact == canonicalize_response_feature(response)
+        assert receipt["versions"][-1] == fact.fact_version_id
+
+@pytest.mark.parametrize("quotes", ["carry"], indirect=True)
+def test_response_excludes_quote_carry_and_timer(storage, quotes, tmp_path):
+    f = quotes
+    first, _, last = f.spans
+    session = f.claim.session_id
+
+    def submit(n, decision):
+        receipt = f.service.retain_book_quotes(session_id=session, ordinal=n, storage_root=tmp_path, decision=decision)
+        _, _, rows = f.repo.book_quote_context(session_id=session, ordinal=n)
+        return receipt, rows[n, False]
+
+    assert submit(1, _cut(first))[0]["response_count"] == 0
+    decision = _cut(last)
+    receipt, pin = submit(2, decision)
+    assert receipt["response_count"] == 0
+    assert last.states[0].effective_at > first.states[0].effective_at
+    assert datetime.fromisoformat(pin["response"]["start"]) == last.states[0].effective_at - timedelta(seconds=2)
+    receipt, timer = submit(3, replace(decision, computed_at=decision.computed_at + timedelta(seconds=2)))
+    assert receipt["versions"]
+    assert "response" not in timer and "response_count" not in receipt

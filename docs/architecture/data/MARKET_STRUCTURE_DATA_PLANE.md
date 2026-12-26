@@ -1571,6 +1571,25 @@ eligible. New input can still correct a closed second. Candidates preserve
 the existing input watermark and do not prove delivery or establish when a
 consumer observed them.
 
+For a retained decision with fresh valid states, use only those states for
+response. Carry and timer replay cannot open a second response decision.
+Read canonical trades and one-second flow for the declared instrument in
+one short snapshot. Use the original two-second margins around the fresh
+states. The response clock is separate from the quote clock. Bind that
+clock, both series, their commit ceilings, row counts and ordered revision
+hashes in the same decision, including an empty input. A retry must recover
+the same revisions even after physical retirement. A late flow cannot fill
+a previously empty selection. Reconcile every eligible flow with its exact
+trades before using the existing directional one-second response formula.
+
+The isolated path limits fresh states to one minute and 250,000 total
+levels, and selects at most 50,000 rows per input series. Exceeding a
+limit refuses the decision before reservation. Never silently split the
+decision. The same canonical transaction writes quotes and responses.
+The last `response_count` IDs in a completed response decision are its
+exact committed response versions, including unchanged versions. The
+receipt does not establish delivery to a consumer.
+
 A receipt owner can supply its own transaction and an empty output list to
 `ingest_market_state_features`. Source registration and the existing per-series
 writes then share that transaction. The list receives exact version IDs in
