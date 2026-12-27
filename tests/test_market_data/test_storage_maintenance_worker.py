@@ -61,14 +61,14 @@ def test_dedicated_worker_reads_scope_once_after_readiness_before_registration(r
     def scope():
         events.append(("scope",))
         if denied:
-            raise ValueError("book_retained_delivery_unavailable")
+            raise ValueError("market_book_retained_handoff_mismatch")
         return ("book-a", "book-b")
 
     service = SimpleNamespace(market_repository=SimpleNamespace(retained_book_definitions=scope))
     monkeypatch.setattr(worker, "storage_maintenance_runners", lambda *a, **kw: {"service": service})
     monkeypatch.setattr(worker, "wait_for_database_ready", lambda **kw: events.append(("ready",)) or True)
     if denied:
-        with pytest.raises(ValueError, match="unavailable"):
+        with pytest.raises(ValueError, match="handoff_mismatch"):
             worker.run(settings=settings, stop=stop)
         assert events == [("ready",), ("scope",)]
         return

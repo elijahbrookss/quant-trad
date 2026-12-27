@@ -40,15 +40,13 @@ def _response_source(storage, tmp_path, monkeypatch, *, ends, late=False, termin
     if not late:
         assert f.repo.ingest_market_state_features(flow_facts=[feature]).inserted_count == 1
 
-    # Synthetic owner only. The actual enrollment path must still refuse this mode.
+    # Synthetic owner for exact response inputs. Handoff is covered separately.
     prior = f.claim
     outputs = book_output_series(prior.series_id, prior.config["bbo_series_id"], prior.config["depth_series_id"], series)
     config = dict(prior.config, schema_version="market_structure_l2_stream_config.v1", manifest_hash="a"*64,
                   response_feature_series_id=series, trade_series_id=flow.trade_series, output_series=outputs,
                   flow_feature_series_ids={"1": feature_id}, product_definition_version_id="flow-retention.product.v1")
     review = replace(_review(replace(prior, config=config), 0), delivery="retained")
-    with pytest.raises(ValueError, match="retained_delivery_unavailable"):
-        review.require_producer()
     f.claim = replace(prior, segmented_book=True, session_id="mss_"+"9"*32,
                       definition_generation=prior.definition_generation+1, config=review.successor_config(config))
     with storage.database.session() as tx:

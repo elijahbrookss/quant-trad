@@ -580,21 +580,28 @@ does not change raw-object expiry rules or add a timer.
 The dedicated worker reads its fixed delivery scope once after database
 readiness and before worker registration. An ordinary enrollment, a
 source-only session or a layout without delivery receipts gives no
-retained authority. The existing producer gate still rejects retained
-activation. The positive path is qualified only in isolation.
+retained authority. An explicit retained handoff keeps the existing output
+commitments. This path is qualified only in isolation. Production activation
+remains withheld under [ADR 0086](../decisions/0086-manage-l2-by-session-position.md).
 
 A reviewed retained declaration must match the original immutable
 successor contract and its closed predecessor. Check the reviewed
 session and lease against the terminal event, definition generation,
 source, series and delivery inputs. The original successor generation
 must still match. A missing receipt table for a declared stream, a
-changed binding or an unsupported producer blocks startup. A later
+changed binding or an unsupported delivery contract blocks startup. A later
 collector pause changes its control generation and leaves the existing
 delivery promise intact. Current leases do not select the pending owner.
 
-After a future authorized handoff, restart the dedicated worker in its
-normal protected window to pick up the committed definition. A restart
-never issues a release. The worker resolves the actual pending session
+A retained request and its terminal transaction require dedicated
+maintenance ownership, a shared archive group and saved movement enabled.
+A busy storage journal refuses the attempt. The collector cannot establish
+a separate worker's deployment or execution settings. Before handoff,
+confirm its compatible build, enabled lifecycle and canonical execution,
+registered storage and adequate headroom.
+After handoff, restart it in its normal protected window to pick up the
+committed definition. An already running worker keeps its old scope.
+A restart never issues a release. The worker resolves the actual pending session
 on every turn. With a retained scope, only that supervisor thread can
 enter `run_once`, even at startup. Maintenance begins the visit.
 
@@ -733,18 +740,24 @@ authorizes a change.
 The internal supervisor method `request_book_handoff` accepts one externally
 approved `BookDeliveryRelease`. Supply the review reference, base manifest
 hash, exact definition, control and lease generations, current session,
-source series and three released output IDs. Reconcile every consuming
-workflow before supplying this input. A reference identifies the review.
+source series and three output IDs. Specify `delivery="retained"` to keep
+all four series. The existing source-only declaration still requires
+explicit resolution of every released commitment. Reconcile every
+consuming workflow before supplying this input. A reference identifies the review.
 The method cannot authenticate it or decide whether delivery may stop.
 No CLI, environment flag, default or public request endpoint issues it.
 Missing, additional or mismatched output declarations block the transition.
 
+Before queuing a retained request, check active cold authority, placement
+of the segment directory, certificates and receipts, and all six series
+on one instrument, including trades and one-second flow. These checks
+repeat at terminal handoff. A stale session cannot consume the request.
 At the next spooled frame, only the selected task closes its transport.
 It retains the lease through the old feature writes, terminal acknowledgement
 and queue drain. A pause, changed owner, unconfirmed terminal boundary or
 pending spool prevents handoff. Under the existing cold authority,
-`handoff_closed_book` changes the selected definition's advertised
-`output_series`, advances its generation, records the reviewed release in
+`handoff_closed_book` applies the reviewed `output_series`, advances
+the selected definition's generation, records the reviewed release in
 the session contract and replaces the lease in one transaction. The runtime
 consumes the returned claim directly. The new connection starts with no
 valid book. Record the coverage gap until a fresh valid snapshot. The
@@ -767,10 +780,13 @@ not lock out another administrator.
 Keep the old feature series keys for historical tape replay. Reapplying
 the same base enrollment preserves the release. Restart recovers the
 bound spool and follows only the managed predecessor. Once bound, even
-an empty session requires a compatible release for rollback.
+an empty session requires a compatible release for rollback. After a
+retained handoff, a build that rejects retained contracts cannot resume
+the collector or the dedicated worker. Keep a compatible build available.
 
-For a bound source-only session, acknowledge the spool only after the exact
-segment, operational state, decision record and completion commit. Ordinary
+For either managed mode, acknowledge the spool only after the exact
+segment, operational state, decision record and completion commit.
+Feature publication runs separately under the dedicated owner. Ordinary
 ordered arrivals use bounded in-memory duplicate evidence. After commit,
 ambiguous earlier deliveries can reopen the corresponding original raw
 evidence. A restart may replay the committed prefix. Reject a changed retry

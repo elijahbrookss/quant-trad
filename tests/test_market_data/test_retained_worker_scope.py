@@ -47,19 +47,11 @@ def test_ordinary_and_uninstalled_databases_do_not_request_delivery(monkeypatch)
         _scope(monkeypatch, [], installed=False, declared=True)
 
 
-def test_startup_cannot_override_live_producer_refusal(monkeypatch):
-    with pytest.raises(ValueError, match="book_retained_delivery_unavailable"):
-        _scope(monkeypatch, [_root()])
-
-
 @pytest.mark.parametrize("change", [
     "valid", "fence", "generation", "control", "predecessor", "lease", "source_only",
     "definition", "contract", "outputs", "input", "missing", "numeric_alias",
 ])
 def test_reviewed_root_matches_exact_end_of_legacy_scope(monkeypatch, change):
-    # Only this test admits the prospective producer. Keep every declaration,
-    # input contract, legacy completion and successor check in force.
-    monkeypatch.setattr(BookDeliveryRelease, "require_producer", lambda self: None)
     row = _root()
     if change == "valid":
         assert _scope(monkeypatch, [row]) == ("book-a",)

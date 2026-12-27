@@ -1,4 +1,4 @@
-"""Retained quote qualification. No collector release is available."""
+"""Retained quote qualification with synthetic owners."""
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -35,11 +35,7 @@ def quotes(storage, tmp_path, monkeypatch, request):
     prior = f.repo.claim_stream(definition_id=f.definition["id"], owner_id="isolated",
                                 lease_seconds=600, bounded=True)
     review = replace(_review(prior, f.definition["control_generation"]), delivery="retained")
-    assert not review.releases(prior)
-    with pytest.raises(ValueError, match="retained_delivery_unavailable"):
-        review.require_producer()
     # Construct a new synthetic owner directly in this disposable database.
-    # No existing managed binding, enrollment code or activation guard changes.
     f.claim = replace(prior, segmented_book=True, session_id="mss_"+"9"*32,
                       definition_generation=prior.definition_generation+1,
                       config=review.successor_config(prior.config))

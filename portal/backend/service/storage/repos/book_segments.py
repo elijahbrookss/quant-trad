@@ -76,7 +76,7 @@ def bind_session(session, *, claim, contract, predecessor=None, legacy_completio
             raise RuntimeError("book_binding_resume_mismatch")
         return
     if current is None and legacy_completion_id is None:
-        if predecessor is not None or session.scalar(text("""
+        if delivery == "retained" or predecessor is not None or session.scalar(text("""
             SELECT EXISTS (SELECT FROM market.stream_session_events
                   WHERE definition_id=:d AND session_id<>:sid)
                 OR EXISTS (SELECT FROM market.raw_archive_manifests WHERE definition_id=:d)

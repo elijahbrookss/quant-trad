@@ -6,10 +6,12 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import text
 
+from core.settings import StorageSettings
 from market_data.contracts import DatasetSeriesRequest
 from market_data.archive import FilesystemRawArchiveObjectStore
 from market_data.stream_enrollment import BookDeliveryRelease, load_stream_enrollment_manifest
 from portal.backend.service.market import market_structure_service
+from portal.backend.workers import storage_maintenance as worker
 from portal.backend.db.cold_history_models import COLD_HISTORY_LAYOUT_VERSION
 from portal.backend.db.cold_retirement_schema import prepare_cold_dependency_bindings
 from portal.backend.service.storage.repos import market_structure, market_data, book_segments, market_lifecycle
@@ -80,8 +82,7 @@ def _review(claim, generation):
     )
 
 
-def test_retained_delivery_preserves_outputs_but_cannot_activate(storage, tmp_path, monkeypatch):
-    import asyncio
+def test_retained_delivery_preserves_outputs_and_requires_legacy_fence(storage, tmp_path, monkeypatch):
     from market_data.book_certification import book_contract, unpack_book_contract
     from portal.backend.service.market.collector_supervisor import CoinbaseLevel2CollectorAdapter
 
@@ -96,7 +97,9 @@ def test_retained_delivery_preserves_outputs_but_cannot_activate(storage, tmp_pa
     with pytest.raises(ValueError, match="book_delivery_release_invalid"):
         replace(old, delivery="automatic")
     review = replace(old, delivery="retained")
-    assert not review.releases(claim)
+    assert review.releases(claim)
+    assert not review.releases(replace(claim, segmented_book=True))
+    assert not review.releases(replace(claim, session_id="mss_" + "b"*32))
     candidate = review.successor_config(claim.config)
     assert candidate == {**claim.config, "book_delivery_release": asdict(review)}
     assert len(candidate["output_series"]) == 4
@@ -123,24 +126,23 @@ def test_retained_delivery_preserves_outputs_but_cannot_activate(storage, tmp_pa
     with pytest.raises(ValueError, match="response_inputs_missing"):
         book_contract(replace(successor, config=dict(candidate, flow_feature_series_ids={})))
 
+    with pytest.raises(RuntimeError, match="requires_authoritative_cold"):
+        f.repo.check_retained_handoff(review, claim.config)
     with pytest.raises(ValueError, match="predecessor_required"):
-        f.repo.handoff_closed_book(claim, completion_id="none", release=review,
+        f.repo.handoff_closed_book(claim, completion_id="none", release=replace(review, lease_generation=99),
                                    spool_root=tmp_path, lease_seconds=600)
     with storage.database.session() as session:
-        with pytest.raises(ValueError, match="book_retained_delivery_unavailable"):
+        with pytest.raises(RuntimeError, match="requires_reconciliation"):
             book_segments.bind_session(session, claim=successor, contract=contract)
         assert not session.scalar(text("SELECT count(*) FROM market.book_segment_sessions"))
     current, = f.repo.list_stream_definitions(definition_id=claim.definition_id)
     assert current["config"] == claim.config and current["generation"] == claim.definition_generation
     assert current["lease_current"] and current["lease_generation"] == claim.lease_generation
 
-    unsupported = dict(current, config=candidate)
     adapter = CoinbaseLevel2CollectorAdapter(f.runtime)
-    assert "config_invalid:book_delivery_release" in adapter.registration_errors(unsupported)
-    monkeypatch.setattr(f.repo, "list_stream_definitions", lambda **kwargs: [unsupported])
-    with pytest.raises(ValueError, match="book_retained_delivery_unavailable"):
-        asyncio.run(adapter.run(definition_id=claim.definition_id, owner_id=claim.owner_id,
-                                bounded_validation=False, stop_requested=lambda: False))
+    assert not adapter.registration_errors(dict(current, config=candidate))
+    changed = dict(candidate, output_series=candidate["output_series"][:1])
+    assert "config_invalid:book_delivery_release" in adapter.registration_errors(dict(current, config=changed))
 
 
 def test_worker_scope_requires_a_committed_retained_handoff(storage, tmp_path, monkeypatch):
@@ -159,22 +161,49 @@ def test_worker_scope_requires_a_committed_retained_handoff(storage, tmp_path, m
     _cold(storage, f.store)
     assert f.repo.retained_book_definitions() == ()
     review = replace(_review(prior, f.definition["control_generation"]), delivery="retained")
-    # Model future producer availability only within this disposable fixture.
-    # Keep predecessor validation and the real atomic handoff unchanged.
-    with monkeypatch.context() as future:
-        matches = BookDeliveryRelease.releases
-        future.setattr(BookDeliveryRelease, "releases",
-                       lambda self, claim: matches(replace(self, delivery="source_only"), claim))
-        future.setattr(BookDeliveryRelease, "require_producer", lambda self: None)
+    from core import settings as runtime
+    from portal.backend.db.storage_target_models import StoragePolicyRecord
+    from tests.test_market_data.test_retained_step_db import _policy
+
+    settings = SimpleNamespace(storage=StorageSettings(maintenance_owner="dedicated", archive_shared_group_id=70))
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "get_settings", lambda: settings)
+        with pytest.raises(ValueError, match="retained_movement_required"):
+            f.repo.check_retained_handoff(review, prior.config)
+    settings, saved = _policy(storage, tmp_path, monkeypatch)
+    settings.storage = StorageSettings(maintenance_owner="dedicated", archive_shared_group_id=70)
+    f.repo.check_retained_handoff(review, prior.config)
+    with storage.database.session() as tx:
+        tx.get(StoragePolicyRecord, 1).policy = replace(saved, movement_enabled=False).to_dict()
+    with pytest.raises(ValueError, match="retained_movement_required"):
         f.repo.handoff_closed_book(prior, completion_id=closing, spool_root=tmp_path/"spool",
                                    lease_seconds=600, release=review)
-        assert f.repo.retained_book_definitions() == (prior.definition_id,)
-        with storage.database.session() as tx:
-            tx.execute(text("UPDATE market.stream_definitions SET desired_state='paused', "
-                            "control_generation=control_generation+1 WHERE id=:d"), {"d": prior.definition_id})
-        assert f.repo.retained_book_definitions() == (prior.definition_id,)
-    with pytest.raises(ValueError, match="book_retained_delivery_unavailable"):
-        f.repo.retained_book_definitions()
+    f.repo.heartbeat(prior, lease_seconds=600)
+    with storage.database.session() as tx:
+        tx.get(StoragePolicyRecord, 1).policy = saved.to_dict()
+    with pytest.raises(ValueError, match="series_scope_mismatch"):
+        f.repo.check_retained_handoff(review, dict(prior.config, trade_series_id=prior.series_id))
+    with pytest.raises(ValueError, match="response_inputs_missing"):
+        f.repo.check_retained_handoff(review, dict(prior.config, flow_feature_series_ids={}))
+    # Even if the storage layout changes after preflight, nothing can switch.
+    with storage.database.session() as tx:
+        tx.execute(text("ALTER TABLE market.book_quote_decisions RENAME TO withheld_decisions"))
+    with pytest.raises(RuntimeError, match="quote_placement_required"):
+        f.repo.check_retained_handoff(review, prior.config)
+    with pytest.raises(RuntimeError, match="quote_placement_required"):
+        f.repo.handoff_closed_book(prior, completion_id=closing, spool_root=tmp_path/"spool",
+                                   lease_seconds=600, release=review)
+    f.repo.heartbeat(prior, lease_seconds=600)
+    assert f.repo.retained_book_definitions() == ()
+    with storage.database.session() as tx:
+        tx.execute(text("ALTER TABLE market.withheld_decisions RENAME TO book_quote_decisions"))
+    f.repo.handoff_closed_book(prior, completion_id=closing, spool_root=tmp_path/"spool",
+                               lease_seconds=600, release=review)
+    assert f.repo.retained_book_definitions() == (prior.definition_id,)
+    with storage.database.session() as tx:
+        tx.execute(text("UPDATE market.stream_definitions SET desired_state='paused', "
+                        "control_generation=control_generation+1 WHERE id=:d"), {"d": prior.definition_id})
+    assert f.repo.retained_book_definitions() == (prior.definition_id,)
 
 
 def test_closed_legacy_source_fenced_once(storage, tmp_path, monkeypatch):
@@ -342,9 +371,10 @@ def test_closed_legacy_source_fenced_once(storage, tmp_path, monkeypatch):
     assert old_tape() == tape
 
 
+@pytest.mark.parametrize("delivery", ["source_only", "retained"])
 @pytest.mark.parametrize("fail_close", [False, True])
-def test_live_supervisor_handoff_resync_and_restart(storage, tmp_path, monkeypatch, fail_close):
-    """Real manifest, scheduler, PostgreSQL, spool and source publication. Only the socket is fake."""
+def test_live_supervisor_handoff_resync_and_restart(storage, tmp_path, monkeypatch, fail_close, delivery):
+    """Real scheduler, spool and release on fixture storage with a synthetic transport."""
     import asyncio
     from datetime import UTC, datetime
     import json
@@ -362,6 +392,10 @@ def test_live_supervisor_handoff_resync_and_restart(storage, tmp_path, monkeypat
     for module in (market_structure, market_data):
         monkeypatch.setattr(module, "canonical_fact_storage_repository", reader)
     _cold(storage, store)
+    if delivery == "retained":
+        from tests.test_market_data.test_retained_step_db import _policy
+        settings, _ = _policy(storage, tmp_path, monkeypatch)
+        settings.storage = StorageSettings(maintenance_owner="dedicated", archive_shared_group_id=70)
 
     claims = []
     siblings = []
@@ -457,11 +491,23 @@ def test_live_supervisor_handoff_resync_and_restart(storage, tmp_path, monkeypat
             if not restart:
                 while not claims or not supervisor.snapshot()["tasks"] or not sibling_active.is_set():
                     await asyncio.sleep(0.02)
-                approval = _review(claims[0], f.definition["control_generation"])
+                approval = replace(_review(claims[0], f.definition["control_generation"]), delivery=delivery)
+                for key in ("definition_generation", "control_generation", "lease_generation"):
+                    with pytest.raises(RuntimeError, match="inactive_or_stale"):
+                        supervisor.request_book_handoff(replace(approval, **{key: getattr(approval, key) + 1}))
                 with pytest.raises(ValueError, match="commitments_unresolved"):
                     supervisor.request_book_handoff(replace(approval, bbo_series_id=999999))
-                with pytest.raises(ValueError, match="book_retained_delivery_unavailable"):
-                    supervisor.request_book_handoff(replace(approval, delivery="retained"))
+                if delivery == "retained":
+                    dedicated = settings.storage
+                    for unsupported in (StorageSettings(), StorageSettings(maintenance_owner="dedicated")):
+                        settings.storage = unsupported
+                        with pytest.raises(ValueError, match="retained_dedicated_worker_required"):
+                            supervisor.request_book_handoff(approval)
+                        assert adapter._take_book_release(claims[0]) is None
+                    settings.storage = dedicated
+                supervisor.request_book_handoff(replace(approval, session_id="mss_" + "c"*32))
+                assert adapter._take_book_release(claims[0]) is None
+                assert len(claims) == 1 and not switched.is_set()
                 supervisor.request_book_handoff(approval)
                 released.set()
             await finished.wait()
@@ -490,7 +536,9 @@ def test_live_supervisor_handoff_resync_and_restart(storage, tmp_path, monkeypat
     assert current.lease_generation == prior.lease_generation + 1
     assert current.definition_generation == prior.definition_generation + 1
     assert connects == [(prior.session_id, 0), (current.session_id, 0), (current.session_id, 1)]
-    assert current.config["output_series"] == prior.config["output_series"][:1]
+    expected = prior.config["output_series"]
+    assert current.config["output_series"] == (expected if delivery == "retained" else expected[:1])
+    assert f.repo.retained_book_definitions() == ((prior.definition_id,) if delivery == "retained" else ())
     with storage.database.session() as session:
         old = session.scalar(text("""
             SELECT count(*) FROM market.fact_versions WHERE series_id IN (:bbo, :depth)
@@ -501,7 +549,7 @@ def test_live_supervisor_handoff_resync_and_restart(storage, tmp_path, monkeypat
             WHERE session_id=:sid AND reason='projection_resync_required'
         """), {"sid": current.session_id}) == 1
         assert len(list(book_segments.session_records(session, session_id=current.session_id))) >= 3
-    # Reapply the same base manifest. Never re-enable surrendered output.
+    # Reapplying the same base manifest preserves either exact declaration.
     definition = f.service.apply_stream_enrollment_manifest(manifest=f.manifest)["definitions"][0]
     assert definition["config"] == current.config
     finished = asyncio.Event()
@@ -512,3 +560,81 @@ def test_live_supervisor_handoff_resync_and_restart(storage, tmp_path, monkeypat
             "SELECT predecessor FROM market.book_segment_sessions WHERE session_id=:id"
         ), {"id": claims[-1].session_id}) == current.session_id
         assert not session.scalar(text("SELECT EXISTS (SELECT FROM market.stream_lease_state)"))
+    if delivery == "retained":
+        _start_dedicated_worker(storage, tmp_path, monkeypatch, f, current, claims[-1], settings)
+
+
+def _start_dedicated_worker(storage, root, monkeypatch, f, current, successor, settings):
+    """Cold startup discovers both owners. No release or delivery callback is substituted."""
+    from concurrent.futures import ThreadPoolExecutor
+    import json
+    import os
+    from threading import Event
+    from time import monotonic, sleep
+    from portal.backend.service.async_jobs import repository as jobs
+    from portal.backend.service.storage.repos import market_collection
+    from tests.test_market_data.test_retained_step_db import _counts
+    from tests.test_storage_maintenance_runtime import configuration
+
+    segments, certificates, pins, receipts = _counts(storage)
+    assert segments > 1 and certificates == pins == receipts == 0
+    policy = settings.market_data_lifecycle
+    settings.market_data_lifecycle = replace(
+        policy, interval_seconds=60, archive_compaction_enabled=False, archive_expiration_enabled=False,
+        canonical_retention=replace(policy.canonical_retention, execution_statement_timeout_ms=60_000,
+                                    max_run_seconds=600))
+    config = configuration()
+    config["schema_version"] = "qt.storage_maintenance_limits.v2"
+    # Recovery is disabled by this disposable database's saved policy.
+    config["recovery"]["incremental"] = {
+        **{key: str(root/key) for key in ("pgbackrest", "restic", "pg_path", "pg_socket_path",
+                                           "database_key_path", "archive_key_path")}, "max_chain_backups": 30}
+    limits = root/"limits.json"
+    limits.write_text(json.dumps(config))
+    settings.storage = replace(settings.storage, maintenance_limits_path=str(limits))
+    settings.workers = SimpleNamespace(collectors=SimpleNamespace(db_wait_timeout_seconds=1))
+    for mod in (worker, market_collection, jobs, market_lifecycle):
+        monkeypatch.setattr(mod, "db", storage.database)
+    monkeypatch.setattr(worker, "DEFAULT_STORAGE_ROOT", root)
+    monkeypatch.setattr(worker, "os", SimpleNamespace(geteuid=lambda: 70, getpid=os.getpid))
+    monkeypatch.setattr(worker, "require_configured_archive_mount", lambda: None)
+    monkeypatch.setattr(worker, "require_configured_working_mount", lambda: None)
+    monkeypatch.setattr(worker, "_HEARTBEAT_SECONDS", 0.05)
+    # Stop once the owner has begun delivering. A fresh worker must use the
+    # existing pins, discover both sessions and finish every original spool.
+    def completed_spools():
+        with storage.database.session() as tx:
+            return tx.scalar(text("SELECT count(DISTINCT manifest_id) "
+                                  "FROM market.book_quote_decisions WHERE completed"))
+
+    for minimum in (1, segments):
+        stop = Event()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            task = pool.submit(worker.run, settings=settings, stop=stop)
+            try:
+                deadline = monotonic() + 15
+                while not task.done() and monotonic() < deadline and completed_spools() < minimum:
+                    sleep(0.05)
+            finally:
+                stop.set()
+            assert task.result(timeout=5) == 0
+            completed = completed_spools()
+            if minimum == 1:
+                assert 0 < completed < segments
+            else:
+                assert completed == segments
+            print("retained worker stop", completed, "of", segments)
+    with storage.database.session() as tx:
+        records = tx.execute(text("""
+            SELECT session_id, ordinal, r.evidence FROM market.book_quote_decisions p
+            JOIN market.book_quote_decisions r USING (session_id, ordinal, manifest_id)
+            WHERE NOT p.completed AND r.completed ORDER BY r.recorded_at
+        """)).all()
+        print("retained receipts", len(records), "output versions", sum(len(r.evidence["versions"]) for r in records))
+        assert tx.scalar(text("SELECT state FROM market.collector_worker_state "
+                              "WHERE worker_role='market_storage_maintenance'")) == "stopped"
+    assert _counts(storage) == (segments, segments, len(records), len(records))
+    assert {r.session_id for r in records if r.evidence["versions"]} == {current.session_id, successor.session_id}
+    for row in records:
+        assert f.service.retain_book_quotes(session_id=row.session_id, ordinal=row.ordinal,
+                                             storage_root=root) == row.evidence

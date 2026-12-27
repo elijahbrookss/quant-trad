@@ -134,7 +134,6 @@ class CoinbaseLevel2CollectorAdapter(CoinbaseMarketTradeCollectorAdapter):
         self._pending_release: BookDeliveryRelease | None = None
 
     def _request_release(self, release):
-        release.require_producer()
         with self._release_lock:
             if self._pending_release is not None:
                 raise RuntimeError("book_handoff_already_pending")
@@ -311,6 +310,8 @@ class ContinuousCollectorSupervisor:
                 or definition["series_id"] != release.series_id):
             raise RuntimeError("book_handoff_inactive_or_stale")
         release.successor_config(definition["config"])
+        if release.delivery == "retained":
+            self.repository.check_retained_handoff(release, definition["config"])
         adapter._request_release(release)
 
     def start(self) -> None:

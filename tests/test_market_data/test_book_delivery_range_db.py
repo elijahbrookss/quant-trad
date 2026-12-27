@@ -1,4 +1,4 @@
-"""Replay pinned inputs with the real source verifier. Retained enrollment stays closed."""
+"""Replay pinned inputs with the real source verifier, independently of enrollment."""
 
 from dataclasses import replace
 

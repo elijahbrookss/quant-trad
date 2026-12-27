@@ -253,6 +253,50 @@ class FeatureIngestionOutcome:
     material_hashes: tuple[str, ...]
 
 
+def _retained_series_clock(session, release, config):
+    """Require all six real series on the same product, even before the first decision."""
+    from market_data.market_state import TRADE_FLOW_FEATURE_FACT_TYPE, TRADE_FLOW_FEATURE_FACT_VERSION
+    from market_data.stream_enrollment import book_output_series
+    from market_data.structure import MARKET_TRADE_FACT_TYPE
+
+    flow = config.get("flow_feature_series_ids")
+    if (not isinstance(flow, dict)
+            or any(type(v) is not int or v <= 0 for v in (config.get("trade_series_id"), flow.get("1")))):
+        raise ValueError("market_book_response_inputs_missing")
+    declared = book_output_series(release.series_id, release.bbo_series_id, release.depth_series_id,
+                                  release.response_feature_series_id)
+    expected = {r["series_id"]: (r["fact_type"], r["schema_version"], r.get("timeframe_seconds"))
+                for r in declared}
+    expected[config["trade_series_id"]] = (MARKET_TRADE_FACT_TYPE, MARKET_TRADE_FACT_VERSION, None)
+    expected[config["flow_feature_series_ids"]["1"]] = (
+        TRADE_FLOW_FEATURE_FACT_TYPE, TRADE_FLOW_FEATURE_FACT_VERSION, 1)
+    actual = session.execute(text("""
+        SELECT id, fact_type, contract_version, timeframe_seconds, statement_timestamp()
+        FROM market.series WHERE id=ANY(:series)
+          AND instrument_id=(SELECT instrument_id FROM market.series WHERE id=:book)
+    """), {"series": list(expected), "book": release.series_id}).all()
+    if len(expected) != 6 or {r[0]: tuple(r[1:4]) for r in actual} != expected:
+        raise ValueError("market_book_response_series_scope_mismatch")
+    return actual[0][4].astimezone(UTC)
+
+
+def _require_retained_handoff(session, release, config):
+    from core.settings import get_settings
+    from portal.backend.db.cold_history_models import _assert_hdd_placement
+    from ..history_policy import _read
+
+    # The collector knows the owner and shared group. Execution flags and
+    # limits belong to the dedicated worker and are checked in that process.
+    storage = get_settings().storage
+    if storage.maintenance_owner != "dedicated" or storage.archive_shared_group_id is None:
+        raise ValueError("market_book_retained_dedicated_worker_required")
+    saved, _ = _read(session)
+    if saved is None or not saved.movement_enabled:
+        raise ValueError("market_book_retained_movement_required")
+    _assert_hdd_placement(session, ("book_quote_decisions",), "market_book_quote_placement_required")
+    _retained_series_clock(session, release, config)
+
+
 def _retained_response_bounds(states):
     """Keep the exact fresh extent and bound occupied UTC seconds, including open ones."""
     first = last = _utc(states[0].effective_at)
@@ -1534,6 +1578,17 @@ class PostgresMarketStructureRepository:
             "observed_at": observed_at,
         }
 
+    def check_retained_handoff(self, release, config):
+        """Reject unsupported storage or inputs before asking the transport to close."""
+        from .book_segments import require_directory_placement
+        from .cold_history import cold_layout_active
+
+        with db.session() as session:
+            if not cold_layout_active(session):
+                raise RuntimeError("market_book_handoff_requires_authoritative_cold")
+            require_directory_placement(session)
+            _require_retained_handoff(session, release, config)
+
     def handoff_closed_book(self, claim, *, completion_id, spool_root, lease_seconds, release):
         """One quiesced, reconciled predecessor. No background or automatic enrollment.
 
@@ -1585,6 +1640,8 @@ class PostgresMarketStructureRepository:
                    "owner": claim.owner_id, "generation": claim.lease_generation})
             if not valid:
                 raise RuntimeError("book_handoff_terminal_mismatch")
+            if release.delivery == "retained":
+                _require_retained_handoff(session, release, claim.config)
             self._require_fence(session, claim)
             session.execute(text("""
                 UPDATE market.stream_definitions SET config=CAST(:config AS jsonb), generation=generation+1
@@ -5317,10 +5374,7 @@ class PostgresMarketStructureRepository:
         from core.settings import get_settings
         from market_data.book_calculation import RESPONSE_MAX_ROWS, check_response_inputs
         from market_data.book_certification import unpack_book_contract
-        from market_data.market_state import (TRADE_FLOW_FEATURE_FACT_TYPE, TRADE_FLOW_FEATURE_FACT_VERSION,
-                                              derive_response_features)
-        from market_data.stream_enrollment import book_output_series
-        from market_data.structure import MARKET_TRADE_FACT_TYPE
+        from market_data.market_state import derive_response_features
 
         _, valuation = unpack_book_contract(contract)
         config = contract["config"]
@@ -5340,22 +5394,7 @@ class PostgresMarketStructureRepository:
         elif control.remaining_seconds() is None:
             raise RuntimeError("market_book_response_attempt_deadline_required")
         with attempt, market_storage_lifecycle_repository.dataset_snapshot_session(database=db) as session:
-            # Even an empty decision needs actual, correctly scoped input series.
-            declared = book_output_series(release.series_id, release.bbo_series_id, release.depth_series_id,
-                                          release.response_feature_series_id)
-            expected = {r["series_id"]: (r["fact_type"], r["schema_version"], r.get("timeframe_seconds"))
-                        for r in declared}
-            expected[config["trade_series_id"]] = (MARKET_TRADE_FACT_TYPE, MARKET_TRADE_FACT_VERSION, None)
-            expected[config["flow_feature_series_ids"]["1"]] = (
-                TRADE_FLOW_FEATURE_FACT_TYPE, TRADE_FLOW_FEATURE_FACT_VERSION, 1)
-            actual = session.execute(text("""
-                SELECT id, fact_type, contract_version, timeframe_seconds, statement_timestamp()
-                FROM market.series WHERE id=ANY(:series)
-                  AND instrument_id=(SELECT instrument_id FROM market.series WHERE id=:book)
-            """), {"series": list(expected), "book": release.series_id}).all()
-            if len(expected) != 6 or {r[0]: tuple(r[1:4]) for r in actual} != expected:
-                raise ValueError("market_book_response_series_scope_mismatch")
-            now = actual[0][4].astimezone(UTC)
+            now = _retained_series_clock(session, release, config)
             clock = datetime.fromisoformat(saved["computed_at"]) if saved else now
             if clock > now:
                 raise RuntimeError("market_book_quote_uncertified_or_future")

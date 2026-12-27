@@ -1549,8 +1549,9 @@ delivery. Existing tapes and stored versions keep their original commitments.
 The existing supervised handoff can describe a retained delivery decision for
 one reviewed predecessor. It keeps all four declared outputs and freezes the
 trade and one-second flow inputs needed for response. Earlier source-only
-reviews keep their original serialized form. A retained decision cannot queue
-a handoff, start a collector or bind a session while delivery is unsupported.
+reviews keep their original serialized form. A retained binding requires
+the exact reviewed legacy completion. A declaration alone cannot authorize
+a new collector, a fresh legacy boundary or a delivery.
 
 For a bounded delivery decision, `certified_book_spans(delivery=...)` uses
 the session order and exact manifest and prefix boundaries in
@@ -1667,8 +1668,9 @@ The first successor pin names the earlier session and final ordinal and
 binds its receipt hash. The earlier session has no legal next input, marker
 or timer. Exact retries still return the original IDs. A later snapshot in
 the same second can publish a correction without changing the old receipt.
-This isolated component rejects source-only sessions. No live collector
-invokes it. Retained enrollment and response delivery remain closed.
+This component rejects source-only sessions. The dedicated lifecycle
+owner handles retained decisions independently of source capture.
+No collector invokes feature publication for a managed spool.
 
 In isolation, `advance_book_quotes` takes either an explicit retained
 session or a stream definition. After a restart, use the definition. Find
@@ -1759,8 +1761,8 @@ of scope. No book copy or mutable cursor passes to the next decision.
 The [existing lifecycle owner](CONTINUOUS_COLLECTOR_RUNTIME.md#retained-delivery-in-isolation)
 can exercise these decisions between committed pages and during the
 ordinary wait in isolation. The dedicated worker requires a reviewed
-handoff and a supported producer. Retained enrollment and production
-dispatch stay closed. Before dispatch, prove timely progress under
+handoff and supported receipt storage. Production activation remains
+withheld. Before activation, prove timely progress under
 representative maintenance, including the oldest outstanding owner
 across successive sessions.
 

@@ -144,20 +144,14 @@ class BookDeliveryRelease:
                 or not self.definition_id or not re.fullmatch("[a-zA-Z0-9_.:/-]{1,128}", self.review_id)):
             raise ValueError("book_delivery_release_invalid")
 
-    def require_producer(self):
-        """Unsupported delivery must fail before interrupting the predecessor."""
-        if self.delivery != "source_only":
-            raise ValueError("book_retained_delivery_unavailable")
-
     @classmethod
     def active_for(cls, config):
         release = cls(**config["book_delivery_release"])
         release.successor_config(config, installed=True)
-        release.require_producer()
         return release
 
     def releases(self, claim) -> bool:
-        return (self.delivery == "source_only" and not claim.segmented_book and claim.definition_id == self.definition_id
+        return (not claim.segmented_book and claim.definition_id == self.definition_id
                 and claim.session_id == self.session_id and claim.lease_generation == self.lease_generation
                 and claim.definition_generation == self.definition_generation and claim.series_id == self.series_id)
 

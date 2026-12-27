@@ -845,8 +845,8 @@ class MarketStorageLifecycleSupervisor:
         self._enabled = policy.enabled or recovery_runner is not None or history_runner is not None
         self.policy = policy
         self.service = service or MarketStorageLifecycleService()
-        # An isolated, explicitly supplied scope. No deployed entry point
-        # installs this scope or changes a stream's delivery declaration.
+        # The dedicated worker discovers this fixed scope at startup. It
+        # cannot authorize a transition or change delivery declarations.
         if (not isinstance(retained_definitions, tuple)
                 or any(not isinstance(d, str) or not 1 <= len(d) <= 64 or d != d.strip()
                        or not d.isprintable() for d in retained_definitions)
