@@ -752,6 +752,68 @@ def test_first_handoff_refusal_gets_one_fresh_automatic_visit(tmp_path, monkeypa
         assert state["reason"] == ("fresh_plan_not_eligible" if next_visit == "blocked" else "relation_busy")
 
 
+@pytest.mark.parametrize("younger", ["whole_day_ready", "book_segments_published"])
+def test_younger_progress_cannot_displace_due_handoff(tmp_path, monkeypatch, younger):
+    oldest, later, newest = (date(2026, 11, d) for d in (22, 23, 24))
+    clock, served = [100.], []
+    actions = {
+        oldest: _item("reclaim_partition", oldest),
+        later: dict(_item("verify_page", later), page_count=1, verified_page_count=0),
+        newest: dict(_item("verify_page", newest), page_count=1, verified_page_count=0),
+    }
+    if younger == "book_segments_published":
+        actions[later] = dict(_item("verify_partition", later), book_segments=65, book_verified=0)
+
+    def plan(*, after_storage_day, **kwargs):
+        pending = [row for day, row in actions.items() if after_storage_day is None or day > after_storage_day]
+        return _plan(pending) | {"cold_layout": True, "oldest_header_day": oldest.isoformat()}
+
+    def step(*, item, remaining_seconds, **kwargs):
+        day = date.fromisoformat(item["storage_day"])
+        served.append((day, remaining_seconds()))
+        clock[0] += 1
+        if day == oldest:
+            raise module.ReclamationHandoffBusy("exclusive lifecycle fence unavailable")
+        if item["action"] == "verify_page":
+            actions[day] = _item("verify_partition", day)
+            return {"status": "page_verified"}
+        if item.get("book_verified") == 0:
+            actions[day] = dict(item, book_verified=64)
+            return {"status": "book_segments_published", "segments": 64}
+        actions[day] = dict(_item("reclaim_partition", day, eligible=False),
+                            blockers=[module.COLD_RETIREMENT_ORDER_BLOCKER])
+        return {"status": "partition_verified"}
+
+    def prune(*args, **kwargs):
+        clock[0] += 1
+
+    worker = module.CanonicalFactRetentionExecutor(repository=SimpleNamespace(plan=plan, database=None))
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", prune)
+    monkeypatch.setattr(worker, "_execute_step", step)
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_steps_per_run=2, max_run_seconds=600)
+
+    def visit():
+        worker.run(policy=policy, storage_root=tmp_path, execute=True)
+        clock[0] += 60
+
+    visit()  # The handoff refused, then the younger day made real progress.
+    refusal, progress = worker._retry_states[oldest], worker._retry_states[later]
+    assert refusal.reason == "lifecycle_busy" and refusal.attempt_count == 1
+    assert refusal.next_eligible_at < progress.next_eligible_at < clock[0]
+    assert progress.reason == younger
+
+    visit()  # The second refusal cools. Keep the other queued visit intact.
+    assert [day for day, _ in served] == [oldest, later, oldest, newest]
+    assert refusal.attempt_count == 2 and refusal.next_eligible_at == refusal.last_failure_at + 600
+    assert worker._retry_states[later].reason == younger
+    assert worker._retry_states[newest].reason == "whole_day_ready"
+
+    visit()  # Only a selected whole-day visit skips cleanup.
+    assert served[4:] == [(later, 600 if younger == "whole_day_ready" else 599)]
+    assert refusal.attempt_count == 2
+
+
 @pytest.mark.parametrize("action, cold, explicit, error, failures", [
     ("stage_page", True, False, _lock_error(_PARENT_LOCK), 0),
     ("reclaim_partition", False, False, _lock_error(_PARENT_LOCK), 0),
@@ -785,7 +847,8 @@ def test_other_refusals_keep_full_cooldown(tmp_path, monkeypatch, action, cold, 
     assert visit["retry_schedule"][0]["next_eligible_in_seconds"] == 600
 
 
-def test_handoff_retry_joins_behind_an_older_due_failure(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ready", [False, True])
+def test_handoff_retry_joins_behind_an_older_due_failure(tmp_path, monkeypatch, ready):
     day, later = date(2026, 9, 21), date(2026, 9, 22)
     plans = []
 
@@ -800,6 +863,9 @@ def test_handoff_retry_joins_behind_an_older_due_failure(tmp_path, monkeypatch):
     policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_run_seconds=600, max_steps_per_run=1)
     worker._retry_states[later] = module._RetryState(later, 0, 0, 20, 1, "relation_busy")
     worker._schedule_retry(day=day, reason="relation_busy", policy=policy, now=30., handoff_busy=True)
+    if ready:
+        youngest = later + timedelta(days=1)
+        worker._retry_states[youngest] = module._RetryState(youngest, 0, 0, 35, 0, "whole_day_ready")
     worker.run(policy=policy, storage_root=tmp_path, execute=True)
     assert plans == [later - timedelta(days=1)]
     assert worker._retry_states[day].next_eligible_at == 30.

@@ -748,15 +748,14 @@ class CanonicalFactRetentionExecutor:
             due = [state for state in self._retry_states.values()
                    if state.next_eligible_at <= started]
             if due:
-                # Finish the one progressing hidden day that blocks all
-                # retirement. For failures service the longest cooled retry.
-                # Sorting only by storage day lets an older failing partition
-                # win every bounded run while later due failures never retry.
-                # The existing cooldown, fresh-plan admission and one selected
-                # retry per run remain unchanged; storage day breaks ties.
-                retry_day = min(due, key=lambda item: (
-                    item.reason not in {"cold_page_admitted", "book_segments_published", "whole_day_ready"}, item.next_eligible_at, item.storage_day,
-                )).storage_day
+                # Only the oldest due day can earn priority for committed
+                # progress. Otherwise a succession of younger final pages
+                # could indefinitely delay the handoff that unblocks them.
+                oldest_due = min(due, key=lambda item: item.storage_day)
+                if oldest_due.reason in {"cold_page_admitted", "book_segments_published", "whole_day_ready"}:
+                    retry_day = oldest_due.storage_day
+                else:
+                    retry_day = min(due, key=lambda item: (item.next_eligible_at, item.storage_day)).storage_day
                 cursor = retry_day - timedelta(days=1)
             elif cursor is None:
                 # Skip cooling failures while still allowing later work. The

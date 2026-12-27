@@ -672,12 +672,15 @@ The one-second per-statement limit remains in force.
 The worker retains only in-process **scheduling hints**, never an executable
 plan. It revisits a partially processed day and advances beyond a failed/busy
 day or fully blocked candidate page so later days are not starved. A failed or
-busy day enters a queue bounded by `max_candidate_partitions`; the entry with
-the earliest cooldown-expiry time gets one priority bounded run after the existing
-`max_run_seconds` interval, with storage day breaking ties. Rescheduling moves
-that entry behind retries already eligible, including when its failed, busy or
-nonterminal attempt consumes the whole run. An old storage day cannot repeatedly
-jump ahead of a later retry that has been waiting longer past its cooldown. By default, a successful nonterminal retry keeps a follow-through hint for that
+busy day enters a queue bounded by `max_candidate_partitions`. For ordinary
+retries, the earliest cooldown expiry wins one bounded run, with storage
+day breaking ties. The usual cooldown lasts `max_run_seconds`. Rescheduling
+an ordinary retry puts it behind retries already due, even if a failure,
+lock refusal or unfinished step consumed the entire run. The
+`whole_day_ready` paragraph below explains when committed progress on
+the oldest due day can take priority.
+
+By default, a successful nonterminal retry keeps a follow-through hint for that
 partition and cools for another `max_run_seconds` interval before its next
 priority run. Unrelated eligible days continue during every cooling interval,
 while the recovered partition cannot disappear behind a later cursor after a
@@ -762,12 +765,15 @@ in the same visit. No checks or snapshots carry over with the hint.
 
 The automatic cold worker ends a visit on the last successful page
 verification or last hidden locator admission. Its existing bounded queue
-marks that committed step `whole_day_ready` for the next regular visit.
-A fresh plan rechecks eligibility before any whole-day work. The first step
-gets priority over optional identity cleanup for this visit only. Planning,
-fresh checks and handoff still share the ordinary limits. Failed and blocked
-days retain their cooldowns. The hint grants no authority and cannot make an
-oversized day fit.
+marks that committed step `whole_day_ready`. Only the oldest day due at
+visit start can take priority for a final page, hidden locator admission
+or book segment publication. Otherwise the earliest retry time wins, with
+storage day breaking ties. This keeps a chain of later days finishing
+pages from delaying an already due handoff. When selected, a whole-day
+hint gets a fresh plan and the first step before optional identity cleanup.
+Planning, fresh checks and handoff still share the ordinary limits.
+Failed and blocked days retain their cooldowns. The hint grants no
+authority and cannot make an oversized day fit.
 
 A process restart loses these hints deliberately and restarts the bounded scan
 from its oldest committed PostgreSQL progress, so it cannot lose durable work or
