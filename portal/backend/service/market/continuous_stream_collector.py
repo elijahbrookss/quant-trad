@@ -142,6 +142,10 @@ class _EpochProjectionState:
     book_last_position: Optional[BookSourcePosition] = None
 
 
+class _SessionOrdinalBusy(Exception):
+    """The finalizer still owns the ordinal. No event has been attempted."""
+
+
 class _SessionEventWriter:
     """Serialize event ordinals across acquisition and finalization threads."""
 
@@ -158,6 +162,26 @@ class _SessionEventWriter:
         self._ordinal = int(initial_ordinal)
         self.terminal_book_completion: str | None = None
 
+    async def append_live(self, policy: ContinuousStreamPolicy, **event) -> str:
+        # A managed publication can wait on the lifecycle fence while it
+        # owns the next ordinal. Only the capture task may renew this wait.
+        while True:
+            attempt = asyncio.create_task(asyncio.to_thread(
+                self.append, _wait_seconds=policy.heartbeat_seconds, **event,
+            ))
+            try:
+                return await asyncio.shield(attempt)
+            except asyncio.CancelledError:
+                # A thread cannot be cancelled. Settle this one ordinal before
+                # recording interruption. A timed-out lock wrote nothing.
+                with contextlib.suppress(_SessionOrdinalBusy):
+                    await attempt
+                raise
+            except _SessionOrdinalBusy:
+                await asyncio.to_thread(
+                    self.repository.heartbeat, self.claim, lease_seconds=policy.lease_seconds,
+                )
+
     def append(
         self,
         *,
@@ -166,8 +190,11 @@ class _SessionEventWriter:
         occurred_at: datetime,
         reason: Optional[str] = None,
         evidence: Optional[Mapping[str, Any]] = None,
+        _wait_seconds: float = -1,
     ) -> str:
-        with self._lock:
+        if not self._lock.acquire(timeout=_wait_seconds):
+            raise _SessionOrdinalBusy
+        try:
             ordinal = self._ordinal
             self._ordinal += 1
             return self.repository.append_session_event(
@@ -179,7 +206,8 @@ class _SessionEventWriter:
                 reason=reason,
                 evidence=evidence,
             )
-
+        finally:
+            self._lock.release()
 
     def commit_book_segment(self, *, source_segment, ingest_options):
         """Allocate the completion ordinal with the same durable source transaction."""
@@ -815,8 +843,8 @@ class ContinuousStreamRuntime:
                             f"actual={established_epoch}"
                         )
                     connection_epoch = established_epoch
-                    await asyncio.to_thread(
-                        event_writer.append,
+                    await event_writer.append_live(
+                        policy,
                         connection_epoch=connection_epoch,
                         event_type=(
                             "connected" if connection_epoch == 0 else "reconnected"
@@ -828,8 +856,8 @@ class ContinuousStreamRuntime:
                         },
                     )
                     await stream.subscribe([active_transport.subscription(claim)])
-                    await asyncio.to_thread(
-                        event_writer.append,
+                    await event_writer.append_live(
+                        policy,
                         connection_epoch=connection_epoch,
                         event_type="subscription_sent",
                         occurred_at=datetime.now(UTC),
@@ -1017,8 +1045,8 @@ class ContinuousStreamRuntime:
                             await stream.close()
 
                 stopping = stop_requested() or release is not None
-                closing_event_id = await asyncio.to_thread(
-                    event_writer.append,
+                closing_event_id = await event_writer.append_live(
+                    policy,
                     connection_epoch=attempted_epoch,
                     event_type=(
                         "continuous_capture_stopped"

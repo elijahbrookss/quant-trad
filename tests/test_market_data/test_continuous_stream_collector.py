@@ -659,6 +659,123 @@ def test_continuous_trade_finalizer_quarantines_one_batch_and_invalidates_covera
     assert not segment.sealed_path.exists()
 
 
+@pytest.mark.parametrize("outcome", ["disconnect", "stop", "lease_lost", "cancel"])
+def test_live_event_renews_only_while_waiting_for_a_book_ordinal(outcome):
+    from threading import Event
+    from data_providers.streams.runtime import ContinuousStreamPolicy
+    from portal.backend.service.storage.repos.market_structure import MarketStructureOwnershipError
+
+    claim = replace(_l2_claim(session_id="managed"), segmented_book=True)
+    policy = ContinuousStreamPolicy(heartbeat_seconds=0.01)
+    publishing, release, renewed = Event(), Event(), Event()
+    ordinals, beats = [], []
+
+    class Repository:
+        def ingest_book_facts(self, owner, *, source_segment):
+            assert owner is claim
+            publishing.set()
+            assert release.wait(3)
+            ordinals.append(source_segment["event_ordinal"])
+
+        def heartbeat(self, owner, *, lease_seconds):
+            assert owner is claim and lease_seconds == 90
+            beats.append(lease_seconds)
+            if outcome == "lease_lost":
+                raise MarketStructureOwnershipError("lost")
+            if outcome == "cancel":
+                renewed.set()
+                assert release.wait(3)
+            else:
+                release.set()
+
+        def append_session_event(self, owner, **event):
+            assert owner is claim
+            ordinals.append(event["event_ordinal"])
+            return "closed"
+
+    async def scenario():
+        writer = _SessionEventWriter(Repository(), claim, initial_ordinal=7)
+        finalizer = asyncio.create_task(asyncio.to_thread(
+            writer.commit_book_segment, source_segment={}, ingest_options={},
+        ))
+        try:
+            assert await asyncio.to_thread(publishing.wait, 2)
+            event = asyncio.create_task(writer.append_live(
+                policy, connection_epoch=0, occurred_at=datetime.now(UTC),
+                event_type="provider_disconnected" if outcome == "disconnect" else "continuous_capture_stopped",
+            ))
+            if outcome == "lease_lost":
+                with pytest.raises(MarketStructureOwnershipError, match="lost"):
+                    await event
+            elif outcome == "cancel":
+                assert await asyncio.to_thread(renewed.wait, 2)
+                event.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await event
+            else:
+                assert await event == "closed"
+        finally:
+            release.set()
+            await finalizer
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=5))
+    assert beats
+    if outcome in {"lease_lost", "cancel"}:
+        assert len(beats) == 1 and ordinals == [7]
+    else:
+        assert ordinals == [7, 8]
+
+
+@pytest.mark.parametrize("finish", ["released", "timed_out"])
+def test_live_event_settles_the_waiter_before_interruption(finish):
+    from threading import Event
+    from data_providers.streams.runtime import ContinuousStreamPolicy
+
+    entered, resume = Event(), Event()
+    events = []
+
+    class Repository:
+        def append_session_event(self, owner, **event):
+            events.append((event["event_ordinal"], event["event_type"]))
+            return "ok"
+
+    class Writer(_SessionEventWriter):
+        def append(self, **event):
+            if event["event_type"] == "provider_disconnected":
+                entered.set()
+                assert resume.wait(3)
+            return super().append(**event)
+
+    async def scenario():
+        writer = Writer(Repository(), _l2_claim(session_id="managed"))
+        policy = ContinuousStreamPolicy(heartbeat_seconds=0.02)
+        details = dict(connection_epoch=0, occurred_at=datetime.now(UTC))
+        task = asyncio.create_task(writer.append_live(
+            policy, event_type="provider_disconnected", **details,
+        ))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            with pytest.raises(asyncio.CancelledError):
+                if finish == "timed_out":
+                    with writer._lock:
+                        resume.set()
+                        await task
+                else:
+                    resume.set()
+                    await task
+        finally:
+            resume.set()
+        writer.append(event_type="interrupted", **details)
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=5))
+    assert events == ([(0, "interrupted")] if finish == "timed_out" else [
+        (0, "provider_disconnected"), (1, "interrupted"),
+    ])
+
+
 def test_terminal_finalizer_drain_renews_fencing_lease() -> None:
     class _Repository:
         def __init__(self) -> None:

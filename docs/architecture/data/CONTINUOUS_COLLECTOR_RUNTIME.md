@@ -274,9 +274,16 @@ releases the fencing lease.
 
 The worker's generic supervisor drain budget defaults to 270 seconds through
 `workers.collectors.shutdown_drain_timeout_seconds`, leaving a 30-second margin
-inside the single-node container's five-minute stop grace period. While terminal
-segments are still finalizing, the runtime continues renewing the stream lease;
-a replacement owner cannot overlap unfinished canonicalization. Lease release
+inside the single-node container's five-minute stop grace period. A managed
+book publication owns the next session event number until its transaction
+finishes. If a connection, disconnect or stop event waits behind it, the capture
+task renews its existing lease at the configured heartbeat interval. Waiting
+allocates no event number and never retries a database write. The runtime
+continues renewing through terminal drain. The supervisor separately requests
+cancellation after 30 seconds of task shutdown. Before recording interruption,
+capture settles any session event already submitted to a thread. A timed-out
+lock attempt writes nothing. Unfinished spool evidence remains for replay.
+Lease release
 failure is a task failure with correlated context, not a suppressed best-effort
 cleanup. Any supervisor, lifecycle, or worker-heartbeat shutdown failure also
 makes the worker exit nonzero after bounded cleanup. These rules apply to every
