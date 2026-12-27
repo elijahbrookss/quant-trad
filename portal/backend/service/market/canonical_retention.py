@@ -693,6 +693,7 @@ class CanonicalFactRetentionExecutor:
         retry_followthrough = False
         budget_followthrough = {}
         staged_day = None
+        staging_reason = None
         fresh_day = None
         publication_day = None
         publication_at = None
@@ -937,8 +938,13 @@ class CanonicalFactRetentionExecutor:
                 observe(stage="step_finished", completed_steps=len(outcomes),
                         storage_day=day.isoformat(), action=item["action"],
                         status=result.get("status"))
-                if result["status"] == "cold_page_admitted":
-                    staged_day = day
+                # A later day cannot retire before this one. Put actual
+                # verification progress back behind retries due at visit end.
+                # Only hidden admission and final-page work get priority.
+                if result["status"] == "cold_page_admitted" or (
+                        cold_cleanup and result["status"] == "page_verified"
+                        and item["storage_day"] == plan.get("oldest_header_day")):
+                    staged_day, staging_reason = day, result["status"]
                 if cold_cleanup and result["status"] == "page_acknowledged":
                     # One extra turn can reuse the same raw/checkpoint working
                     # set. Queue it at the first commit so already due retries
@@ -1087,7 +1093,7 @@ class CanonicalFactRetentionExecutor:
             state = self._retry_states.get(fresh_day or staged_day or publication_day)
             if state is not None and state.reason in {"partition_followthrough", "time_budget"}:
                 if fresh_day or staged_day:
-                    state.reason = "whole_day_ready" if fresh_day else "cold_page_admitted"
+                    state.reason = "whole_day_ready" if fresh_day else staging_reason
                     state.next_eligible_at = monotonic()
                 else:
                     state.reason = "page_acknowledged"

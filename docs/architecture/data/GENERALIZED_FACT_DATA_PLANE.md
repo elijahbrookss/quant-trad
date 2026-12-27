@@ -710,6 +710,16 @@ This gives adjacent pages a chance to reuse raw and checkpoint data without
 changing discovery limits, preserving a database snapshot or extending a run.
 The next visit still replans and gives identity cleanup its normal turn.
 
+Only the oldest remaining header day can retire. If an automatic cold
+visit verifies a page on that day and yields at its step or time limit,
+the worker makes the day eligible again at visit end. Its `page_verified`
+hint follows retries already due and gives identity cleanup its normal turn.
+Each renewal requires another committed receipt. This can delay discovery
+of younger days while the finite verification queue advances. Other days
+keep their ordinary cooldown, and an outstanding verification turn suppresses
+the extra publication visit. A fresh blocker, failure or lock refusal keeps
+its own delay. No checks or snapshots carry over with the hint.
+
 The automatic cold worker ends a visit on the last successful page
 verification or last hidden locator admission. Its existing bounded queue
 marks that committed step `whole_day_ready` for the next regular visit.
