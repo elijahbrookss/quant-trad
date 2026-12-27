@@ -418,18 +418,22 @@ class PostgresCanonicalFactReclamationRepository:
         with self.archive.database.session() as session:
             acquired = try_fence(session)
             if not acquired and cold_layout and self.retry_handoff_probe:
-                # The worker and collectors can coincide every minute. Give a
-                # finishing multi-second writer time to leave without queuing a lock
-                # or repeating the day's shared proof. Keep both original clocks.
+                # Different writers can overlap both the first try and the
+                # first retry. Keep both original clocks and never queue a lock.
                 pause = 3.0
                 statement = self.limits.statement_timeout_ms / 1000
-                if remaining_count_seconds() >= pause + statement:
+                for _ in range(2):
+                    if remaining_count_seconds() < pause + statement:
+                        break
                     session.rollback()
                     logger.info("canonical_reclaim_handoff_reprobe | storage_day=%s delay=%s", day, pause)
                     sleep(pause)
-                    if remaining_count_seconds() >= statement:
-                        acquired = try_fence(session)
-                        check_budget()
+                    if remaining_count_seconds() < statement:
+                        break
+                    acquired = try_fence(session)
+                    check_budget()
+                    if acquired or self.remaining_run_seconds is None:
+                        break
             if not acquired:
                 raise ReclamationHandoffBusy(f"canonical_reclaim_lifecycle_busy: storage_day={day}; retry later")
             # _lock's shared acquisition is reentrant on THIS connection's
