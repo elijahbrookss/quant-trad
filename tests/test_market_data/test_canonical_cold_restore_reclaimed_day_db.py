@@ -61,6 +61,7 @@ def test_restore_one_recurring_reclaimed_day_reuses_verified_payload_for_origina
     assert reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True)["status"] == "cold_page_admitted"
     retired = reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True)
     assert retired["status"] == "partition_reclaimed"
+    assert prune_oldest_retired_identities(storage.database, deadline=lambda: None)["rows_removed"] > 0
     assert prune_oldest_retired_identities(storage.database, deadline=lambda: None)["day_complete"]
     assert storage.repo.read_fact_revisions(**selection) == original
 

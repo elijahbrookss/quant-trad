@@ -82,6 +82,7 @@ def test_recurring_handoff_requires_an_unchanged_cold_only_dependency(storage, t
     assert reclaim(source_day) == "partition_reclaimed"
     assert checks == ["page", "page"]
     deny_stage = False
+    assert prune_oldest_retired_identities(storage.database, deadline=lambda: None)["rows_removed"] > 0
     assert prune_oldest_retired_identities(storage.database, deadline=lambda: None)["day_complete"]
     with storage.database.session() as session:
         assert not session.scalar(text("SELECT EXISTS (SELECT FROM market.fact_identities WHERE id=:id)"),

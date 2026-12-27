@@ -108,6 +108,7 @@ def _later_retirement(scope, root, monkeypatch):
     assert reclaimer.reclaim_partition(day, **options)["status"] == "cold_page_admitted"
     retired = reclaimer.reclaim_partition(day, **options)
     assert retired["status"] == "partition_reclaimed"
+    assert prune_oldest_retired_identities(scope.storage.database, deadline=lambda: None)["rows_removed"] > 0
     assert prune_oldest_retired_identities(scope.storage.database, deadline=lambda: None)["day_complete"]
     return day, retired["manifest_set_hash"], archive.limits, fact
 
