@@ -312,7 +312,10 @@ def prune_oldest_retired_identities(database, *, deadline, max_rows=32):
         ), {"day": day}):
             return None
         removed = _prune_cold_identities(session, day, candidates)
-        finished = session.scalar(text(_FIRST_REMAINING_ID), {"day": day}) is None
+        # Commit each verified deletion before looking for more work. Even
+        # an ordered seek can time out behind a large run of dead index entries.
+        # Only an empty candidate pass needs fresh confirmation under both locks.
+        finished = candidates is None and session.scalar(text(_FIRST_REMAINING_ID), {"day": day}) is None
         if not removed and not finished:
             raise RuntimeError(f"cold_fact_identity_prune_scope_changed: storage_day={day}")
         if finished:
