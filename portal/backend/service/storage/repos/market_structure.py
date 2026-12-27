@@ -1596,6 +1596,11 @@ class PostgresMarketStructureRepository:
         fleet_id: Optional[str] = None,
         definition_id: Optional[str] = None,
     ) -> list[dict[str, Any]]:
+        with db.session() as session:
+            return self._active_safety_halts(session, fleet_id=fleet_id, definition_id=definition_id)
+
+    @staticmethod
+    def _active_safety_halts(session, *, fleet_id, definition_id):
         scopes: list[tuple[str, str]] = [("global", "*")]
         if fleet_id:
             scopes.append(("fleet", str(fleet_id)))
@@ -1609,17 +1614,11 @@ class PostgresMarketStructureRepository:
         for index, (scope, scoped_id) in enumerate(scopes):
             params[f"scope_type_{index}"] = scope
             params[f"scope_id_{index}"] = scoped_id
-        with db.session() as session:
-            rows = session.execute(
-                text(
-                    f"""
-                    SELECT * FROM market.collector_safety_state
-                    WHERE active AND ({clauses})
-                    ORDER BY scope_type, scope_id
-                    """
-                ),
-                params,
-            ).mappings().all()
+        rows = session.execute(text(f"""
+            SELECT * FROM market.collector_safety_state
+            WHERE active AND ({clauses})
+            ORDER BY scope_type, scope_id
+        """), params).mappings()
         return [dict(row) for row in rows]
 
     def list_safety_events(self, *, limit: int = 100) -> list[dict[str, Any]]:
@@ -1680,12 +1679,22 @@ class PostgresMarketStructureRepository:
             "observed_at": observed_at,
         }
 
-    def check_retained_handoff(self, release, config):
-        """Reject unsupported storage or inputs before asking the transport to close."""
+    def _require_book_safety(self, session, definition_id, config):
+        fleet_id = str(config.get("fleet_id") or "").strip()
+        if not fleet_id:
+            raise ValueError("collector_qualification_invalid: fleet_id is absent")
+        if self._active_safety_halts(session, fleet_id=fleet_id, definition_id=definition_id):
+            raise MarketStructureOwnershipError(f"market_book_handoff_safety_halt: definition_id={definition_id}")
+
+    def check_book_handoff(self, release, config):
+        """Reject a halted stream or unsupported inputs before closing transport."""
         from .book_segments import require_directory_placement
         from .cold_history import cold_layout_active
 
         with db.session() as session:
+            self._require_book_safety(session, release.definition_id, config)
+            if release.delivery == "source_only":
+                return
             if not cold_layout_active(session):
                 raise RuntimeError("market_book_handoff_requires_authoritative_cold")
             require_directory_placement(session)
@@ -1924,6 +1933,14 @@ class PostgresMarketStructureRepository:
                 from .book_segments import bind_session
                 bind_session(session, claim=claim, contract=book_contract(claim), predecessor=predecessor,
                              legacy_completion_id=_handoff[1] if _handoff else None)
+                if segment_source_only and "book_delivery_release" in claim.config:
+                    # A first halt has no row to lock. Serialize only this final
+                    # read and commit with latch writes, after all binding work.
+                    # Recovery of an existing spool still owns its old session.
+                    if session.connection().get_isolation_level() != "READ COMMITTED":
+                        raise MarketStructureOwnershipError("market_book_handoff_requires_read_committed")
+                    session.execute(text("LOCK TABLE market.collector_safety_state IN SHARE MODE NOWAIT"))
+                    self._require_book_safety(session, claim.definition_id, claim.config)
             return claim
 
     def require_empty_book_epochs(self, **scope):

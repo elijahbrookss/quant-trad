@@ -769,6 +769,13 @@ The method cannot authenticate it or decide whether delivery may stop.
 No CLI, environment flag, default or public request endpoint issues it.
 Missing, additional or mismatched output declarations block the transition.
 
+Both delivery modes check the global, fleet and stream safety latches
+before queuing a request. Each fresh managed session, including a successor
+after restart, checks again at commit. A short, nonwaiting share lock on
+the safety state table covers even a scope with no prior row. An overlapping
+latch write can defer the handoff. An active applicable halt rolls back the
+entire transition. The existing owner can still drain its captured spool.
+
 Before queuing a retained request, check active cold authority, placement
 of the segment directory, certificates and receipts, and all six series
 on one instrument, including trades and one-second flow. These checks

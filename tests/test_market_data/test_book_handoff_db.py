@@ -127,7 +127,7 @@ def test_retained_delivery_preserves_outputs_and_requires_legacy_fence(storage, 
         book_contract(replace(successor, config=dict(candidate, flow_feature_series_ids={})))
 
     with pytest.raises(RuntimeError, match="requires_authoritative_cold"):
-        f.repo.check_retained_handoff(review, claim.config)
+        f.repo.check_book_handoff(review, claim.config)
     with pytest.raises(ValueError, match="predecessor_required"):
         f.repo.handoff_closed_book(claim, completion_id="none", release=replace(review, lease_generation=99),
                                    spool_root=tmp_path, lease_seconds=600)
@@ -145,7 +145,7 @@ def test_retained_delivery_preserves_outputs_and_requires_legacy_fence(storage, 
     assert "config_invalid:book_delivery_release" in adapter.registration_errors(dict(current, config=changed))
 
 
-def test_worker_scope_requires_a_committed_retained_handoff(storage, tmp_path, monkeypatch):
+def _closed_legacy(storage, tmp_path, monkeypatch):
     f = _enroll(storage, monkeypatch)
     assert f.repo.retained_book_definitions() == ()
     prior = f.claim = f.repo.claim_stream(definition_id=f.definition["id"], owner_id="book-fixture",
@@ -160,6 +160,78 @@ def test_worker_scope_requires_a_committed_retained_handoff(storage, tmp_path, m
     (tmp_path/"spool").mkdir(exist_ok=True)
     _cold(storage, f.store)
     assert f.repo.retained_book_definitions() == ()
+    return f, closing
+
+
+@pytest.mark.parametrize("delivery", ["source_only", "retained"])
+def test_halt_fences_fresh_managed_ownership(storage, tmp_path, monkeypatch, delivery):
+    from sqlalchemy.exc import DBAPIError
+    from tests.test_market_data.test_retained_step_db import _policy
+
+    f, closing = _closed_legacy(storage, tmp_path, monkeypatch)
+    prior = f.claim
+    review = replace(_review(prior, f.definition["control_generation"]), delivery=delivery)
+    if delivery == "retained":
+        settings, _ = _policy(storage, tmp_path, monkeypatch)
+        settings.storage = StorageSettings(maintenance_owner="dedicated", archive_shared_group_id=70)
+
+    def switch():
+        return f.repo.handoff_closed_book(prior, completion_id=closing, spool_root=tmp_path/"spool",
+                                          lease_seconds=600, release=review)
+
+    def latch(key, scope, target, event="halted", **evidence):
+        return f.repo.record_safety_event(
+            request_id=key, scope_type=scope, scope_id=target, event_type=event,
+            severity="operator", actor_id="fixture", reason=key, policy_hash="a"*64, evidence=evidence,
+        )
+
+    # A committed unrelated halt must not exclude this stream.
+    latch("other-stream", "stream", "other")
+    latch("other-fleet", "fleet", "other")
+    f.repo.check_book_handoff(review, prior.config)
+    for scope, target in (("global", "*"), ("fleet", prior.config["fleet_id"]), ("stream", prior.definition_id)):
+        halted = latch(scope, scope, target)
+        with pytest.raises(MarketStructureOwnershipError, match="handoff_safety_halt"):
+            switch()
+        with pytest.raises(MarketStructureOwnershipError, match="handoff_safety_halt"):
+            f.repo.check_book_handoff(review, prior.config)
+        f.repo.heartbeat(prior, lease_seconds=600)
+        assert f.repo.latest_book_session(definition_id=prior.definition_id) is None
+        latch("ack-" + scope, scope, target, "acknowledged", halt_event_id=halted["id"])
+        assert latch(scope, scope, target)["id"] == halted["id"]  # Replay cannot relatch.
+
+    # A writer can be creating the first row for a scope. Never wait for
+    # that transaction with the definition, lease and series already held.
+    with storage.database.session() as writer:
+        writer.execute(text("LOCK TABLE market.collector_safety_state IN ROW EXCLUSIVE MODE"))
+        with pytest.raises(DBAPIError) as busy:
+            switch()
+        assert busy.value.orig.pgcode == "55P03"
+    f.repo.heartbeat(prior, lease_seconds=600)
+    successor = switch()
+    assert successor.segmented_book and successor.lease_generation == prior.lease_generation + 1
+
+    # Recovery may still finish the old spool, but no later session may start.
+    from tests.test_market_data.test_continuous_l2_prefix_recovery_db import _segment
+    spool = tmp_path / "spool"
+    segment, _, _ = _segment(f, claim=successor, root=spool, segment_ordinal=0, entries=[SNAPSHOT, UPDATE])
+    f.repo.release(successor)
+    latch("restart", "stream", prior.definition_id)
+    current, = f.repo.list_stream_definitions(definition_id=prior.definition_id)
+    f.runtime._recover_orphaned_spools_sync(
+        definition=current, owner_id="restart", lease_seconds=600, spool_root=spool,
+        object_store=f.store, temporary_root=tmp_path / "stage", projection=f.projection,
+    )
+    assert not segment.sealed_path.exists()
+    with pytest.raises(MarketStructureOwnershipError, match="handoff_safety_halt"):
+        f.repo.claim_stream(definition_id=prior.definition_id, owner_id="restart", lease_seconds=600,
+                            bounded=False, segment_source_only=True, predecessor=successor.session_id)
+    assert f.repo.latest_book_session(definition_id=prior.definition_id)["session_id"] == successor.session_id
+
+
+def test_worker_scope_requires_a_committed_retained_handoff(storage, tmp_path, monkeypatch):
+    f, closing = _closed_legacy(storage, tmp_path, monkeypatch)
+    prior = f.claim
     review = replace(_review(prior, f.definition["control_generation"]), delivery="retained")
     from core import settings as runtime
     from portal.backend.db.storage_target_models import StoragePolicyRecord
@@ -169,10 +241,10 @@ def test_worker_scope_requires_a_committed_retained_handoff(storage, tmp_path, m
     with monkeypatch.context() as patch:
         patch.setattr(runtime, "get_settings", lambda: settings)
         with pytest.raises(ValueError, match="retained_movement_required"):
-            f.repo.check_retained_handoff(review, prior.config)
+            f.repo.check_book_handoff(review, prior.config)
     settings, saved = _policy(storage, tmp_path, monkeypatch)
     settings.storage = StorageSettings(maintenance_owner="dedicated", archive_shared_group_id=70)
-    f.repo.check_retained_handoff(review, prior.config)
+    f.repo.check_book_handoff(review, prior.config)
     with storage.database.session() as tx:
         tx.get(StoragePolicyRecord, 1).policy = replace(saved, movement_enabled=False).to_dict()
     with pytest.raises(ValueError, match="retained_movement_required"):
@@ -182,14 +254,14 @@ def test_worker_scope_requires_a_committed_retained_handoff(storage, tmp_path, m
     with storage.database.session() as tx:
         tx.get(StoragePolicyRecord, 1).policy = saved.to_dict()
     with pytest.raises(ValueError, match="series_scope_mismatch"):
-        f.repo.check_retained_handoff(review, dict(prior.config, trade_series_id=prior.series_id))
+        f.repo.check_book_handoff(review, dict(prior.config, trade_series_id=prior.series_id))
     with pytest.raises(ValueError, match="response_inputs_missing"):
-        f.repo.check_retained_handoff(review, dict(prior.config, flow_feature_series_ids={}))
+        f.repo.check_book_handoff(review, dict(prior.config, flow_feature_series_ids={}))
     # Even if the storage layout changes after preflight, nothing can switch.
     with storage.database.session() as tx:
         tx.execute(text("ALTER TABLE market.book_quote_decisions RENAME TO withheld_decisions"))
     with pytest.raises(RuntimeError, match="quote_placement_required"):
-        f.repo.check_retained_handoff(review, prior.config)
+        f.repo.check_book_handoff(review, prior.config)
     with pytest.raises(RuntimeError, match="quote_placement_required"):
         f.repo.handoff_closed_book(prior, completion_id=closing, spool_root=tmp_path/"spool",
                                    lease_seconds=600, release=review)
