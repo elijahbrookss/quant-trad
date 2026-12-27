@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
 from datetime import date, timedelta
-from math import isfinite
+from math import inf, isfinite, nextafter
 import logging
 from pathlib import Path
 from threading import Lock
@@ -178,6 +178,19 @@ class CanonicalFactRetentionExecutor:
                 "canonical_retention_retry_cleared | storage_day=%s attempt_count=%s",
                 day, state.attempt_count,
             )
+
+    def _recheck_order_hint(self, reclaimed_day):
+        # Only the earliest later hint might now be unblocked. Gaps in the
+        # queue say nothing about the next authoritative day. Replan as usual.
+        day = min((day for day in self._retry_states if day > reclaimed_day), default=None)
+        hint = self._retry_states.get(day)
+        if hint is None or hint.attempt_count or hint.reason != COLD_RETIREMENT_ORDER_BLOCKER:
+            return
+        now = monotonic()
+        if hint.next_eligible_at > now:
+            # Join behind all due retries, even on an identical clock tick.
+            hint.next_eligible_at = nextafter(now, inf)
+            logger.info("canonical_retention_order_recheck | reclaimed_day=%s storage_day=%s", reclaimed_day, day)
 
     def _require_archive(self, *, policy, storage_root, action, book_publication=False):
         filesystem = self.repository._filesystem(storage_root)
@@ -900,14 +913,15 @@ class CanonicalFactRetentionExecutor:
                     # A changed fresh plan cannot be bypassed. Delay another
                     # attempt and continue unrelated eligible work this run.
                     retry_attempted = True
-                    retirement_order_blocked = COLD_RETIREMENT_ORDER_BLOCKER in retry_plan_item["blockers"]
+                    blockers = retry_plan_item["blockers"]
                     self._schedule_retry(
                         day=retry_day,
-                        reason=COLD_RETIREMENT_ORDER_BLOCKER if retirement_order_blocked else "fresh_plan_not_eligible",
+                        reason=(COLD_RETIREMENT_ORDER_BLOCKER if blockers == [COLD_RETIREMENT_ORDER_BLOCKER]
+                                else "fresh_plan_not_eligible"),
                         policy=policy, now=monotonic(), count_attempt=False,
                     )
                     oldest = plan.get("oldest_header_day")
-                    if not rewound_for_retirement and oldest and retirement_order_blocked:
+                    if not rewound_for_retirement and oldest and COLD_RETIREMENT_ORDER_BLOCKER in blockers:
                         oldest_day = date.fromisoformat(oldest)
                         if cursor is not None and oldest_day <= cursor:
                             # The exact retry scan skipped the day that can
@@ -1008,6 +1022,8 @@ class CanonicalFactRetentionExecutor:
                 if result["status"] in {"partition_reclaimed", "already_reclaimed"}:
                     cursor = day
                     self._clear_retry(day)
+                    if cold_cleanup and result["status"] == "partition_reclaimed":
+                        self._recheck_order_hint(day)
                     budget_followthrough.pop(day, None)
                     if day == retry_day:
                         retry_followthrough = False

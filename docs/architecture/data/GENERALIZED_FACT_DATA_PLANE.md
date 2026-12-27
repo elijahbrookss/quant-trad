@@ -695,6 +695,14 @@ being replaced by a progress hint. If the existing bounded queue cannot represen
 a yielded day, the scan stays before that day. Stop requests and explicit manual
 cursors retain their prior resume behavior.
 
+After an automatic cold `partition_reclaimed` commit, the worker checks
+the earliest later queued day. If its only blocker was retirement order
+and it has zero counted attempts, the hint can join the next ordinary
+visit behind retries already due. An already due hint keeps its place.
+The queue may omit days, so a fresh plan still determines which day can
+retire. Mixed blockers and previous failures keep their cooldowns.
+Neither a manual run nor `already_reclaimed` advances a later hint.
+
 The automatic cold worker may find a different collector holding the
 lifecycle fence three seconds after the first refusal. Within one prepared
 handoff it can make up to three nonblocking advisory probes. Only an exact
