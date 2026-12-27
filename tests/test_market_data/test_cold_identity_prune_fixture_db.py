@@ -84,24 +84,39 @@ def test_native_prune_timeout_and_held_writer(storage, tmp_path, monkeypatch):
         assert detail.value.orig.pgcode == "55P03"
         assert state() == (rows, rows, False)
 
+    def expected_batch():
+        # A page tail can be shorter than 250. Derive the live count independently.
+        with db.session() as session:
+            return session.scalar(text("""
+                SELECT count(*) FROM market.fact_identities h JOIN market.cold_fact_locators l USING(id)
+                WHERE h.storage_day=:day AND (l.page_id, l.ordinal / 250) = (
+                    SELECT seed.page_id, seed.ordinal / 250 FROM market.cold_fact_locators seed
+                    WHERE seed.id=(SELECT min(id) FROM market.fact_identities WHERE storage_day=:day)
+                )
+            """), {"day": day})
+
+    expected = expected_batch()
     started = perf_counter_ns()
     first = prune_oldest_retired_identities(db, deadline=lambda: None, max_rows=250)
     first_ns = perf_counter_ns() - started
-    assert first["rows_removed"] == 250 and not first["day_complete"]
-    assert state() == (rows - 250, rows, False)
+    assert first["rows_removed"] == expected and 0 < expected <= 250 and not first["day_complete"]
+    remaining = rows - expected
+    assert state() == (remaining, rows, False)
 
     from portal.backend.service.storage.repos import cold_retirement
     original = cold_retirement._prune_cold_identities
 
+    expected = expected_batch()
+
     def interrupted(*args):
-        assert original(*args) == 250
+        assert original(*args) == expected and 0 < expected <= 250
         raise InterruptedError("test_cold_identity_prune_cancelled")
 
     with monkeypatch.context() as patch:
         patch.setattr(cold_retirement, "_prune_cold_identities", interrupted)
         with pytest.raises(InterruptedError, match="test_cold_identity_prune_cancelled"):
             prune_oldest_retired_identities(db, deadline=lambda: None, max_rows=250)
-    assert state() == (rows - 250, rows, False)
+    assert state() == (remaining, rows, False)
 
     executor = CanonicalFactRetentionExecutor(repository=PostgresCanonicalFactRetentionRepository(database=db))
     policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_steps_per_run=16)
@@ -109,7 +124,7 @@ def test_native_prune_timeout_and_held_writer(storage, tmp_path, monkeypatch):
     run = executor.run(policy=policy, storage_root=store.root, execute=True)
     tail_ns = perf_counter_ns() - started
     tail = [row for row in run["outcomes"] if row["action"] == "prune_cold_identities"]
-    assert sum(row["rows_removed"] for row in tail) == rows - 250
+    assert sum(row["rows_removed"] for row in tail) == remaining
     assert tail[-1]["day_complete"]
     assert state() == (0, rows, True)
     assert prune_oldest_retired_identities(db, deadline=lambda: None) is None
