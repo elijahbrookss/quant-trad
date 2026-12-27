@@ -390,6 +390,44 @@ def test_oldest_verification_hint_requires_automatic_progress_and_fresh_admissio
     assert state.attempt_count == int(mode in {"busy", "timeout", "locked", "fault"})
 
 
+@pytest.mark.parametrize("refusal", ["57014", "55P03", "lifecycle_busy", "fault", "blocked"])
+def test_cleanup_cannot_reopen_a_cooled_retry_in_the_same_visit(tmp_path, monkeypatch, refusal):
+    day, attempts, scans = date(2026, 11, 9), [], []
+
+    def plan(*, after_storage_day, **kwargs):
+        scans.append(after_storage_day)
+        eligible = refusal != "blocked" or len(scans) > 1
+        item = _item("verify_page", day=day, eligible=eligible)
+        actions = [] if after_storage_day == day else [item]
+        return _plan(actions) | {"cold_layout": True, "oldest_header_day": day.isoformat()}
+
+    def step(**kwargs):
+        attempts.append(True)
+        if refusal == "lifecycle_busy":
+            raise module.MarketStorageLifecycleBusyError("busy")
+        if refusal in {"57014", "55P03"}:
+            cause = RuntimeError("refused")
+            cause.pgcode = refusal
+            raise OperationalError("SELECT fixture", {}, cause)
+        raise RuntimeError("verification failed")
+
+    def prune(*args, max_rows, **kwargs):
+        return {"status": "cold_identity_pruned", "storage_day": "2026-11-06",
+                "rows_removed": max_rows, "day_complete": False}
+
+    worker = module.CanonicalFactRetentionExecutor(repository=SimpleNamespace(plan=plan, database=None))
+    worker._retry_states[day] = module._RetryState(day, 0, 0, 90, 0, "partition_followthrough")
+    worker._prefer_cold_prune = False
+    monkeypatch.setattr(module, "monotonic", lambda: 100.)
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", prune)
+    monkeypatch.setattr(worker, "_execute_step", step)
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_steps_per_run=4, max_run_seconds=600)
+    result = worker.run(policy=policy, storage_root=tmp_path, execute=True)
+    assert None in scans and any(row["status"] == "cold_identity_pruned" for row in result["outcomes"])
+    assert len(attempts) == int(refusal != "blocked")
+    assert worker._retry_states[day].next_eligible_at == 700.
+
+
 @pytest.mark.parametrize("stage, ready", [("verify_page", "verify_partition"), ("reclaim_partition", "reclaim_partition")])
 def test_last_page_reserves_next_visit_for_current_whole_day(tmp_path, monkeypatch, stage, ready):
     clock = [1.]

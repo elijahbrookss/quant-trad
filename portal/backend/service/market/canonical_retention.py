@@ -892,7 +892,9 @@ class CanonicalFactRetentionExecutor:
                 candidates = [
                     candidate for candidate in candidates
                     if date.fromisoformat(candidate["storage_day"]) not in self._retry_states
-                    or date.fromisoformat(candidate["storage_day"]) == retry_day
+                    # Cleanup can wrap the scan. Only keep working on the
+                    # selected day if its last step actually succeeded.
+                    or (retry_followthrough and date.fromisoformat(candidate["storage_day"]) == retry_day)
                 ]
             if not candidates:
                 next_day = plan["next_after_storage_day"]

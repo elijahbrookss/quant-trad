@@ -718,7 +718,8 @@ Each renewal requires another committed receipt. This can delay discovery
 of younger days while the finite verification queue advances. Other days
 keep their ordinary cooldown, and an outstanding verification turn suppresses
 the extra publication visit. A fresh blocker, failure or lock refusal keeps
-its own delay. No checks or snapshots carry over with the hint.
+its own delay, even if identity cleanup wraps the scan back to that day
+in the same visit. No checks or snapshots carry over with the hint.
 
 The automatic cold worker ends a visit on the last successful page
 verification or last hidden locator admission. Its existing bounded queue
