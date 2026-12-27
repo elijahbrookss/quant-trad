@@ -686,8 +686,10 @@ cursors retain their prior resume behavior.
 A collector can still be finishing when the automatic cold worker first
 tries to take the exclusive lifecycle fence. Both can return on the same
 minute. If the advisory probe returns exactly false, the worker may roll
-back that empty probe transaction, pause once for 100 ms with no connection
-held, then try once more without queuing. Both the original handoff and run
+back that empty probe transaction, pause once for three seconds without
+holding a connection and try once more without queuing. The pause covers
+the multi-second writer overlap observed in mixed collection tests. It
+adds no time to a successful first attempt. Both the original handoff and run
 budgets must cover the pause and a full statement. The worker rechecks
 cancellation and time remaining before the second probe and restores the
 same transaction-local timeout. This stays inside one prepared handoff.
