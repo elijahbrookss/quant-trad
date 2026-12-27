@@ -638,12 +638,15 @@ in the opposite direction. Remove this operator with the compatibility
 window.
 
 For a retired recurring day, the same worker clears redundant SQL identities
-in short transactions. It selects a bounded set from the oldest unfinished
-day before requesting exclusive access. Each transaction then rechecks the
-retirement receipt and absence of the header, matches every selected identity
-to its exact cold locator and day under the lock, and rolls back on any
-mismatch. Only an empty day earns the completion receipt. Earlier commits
-survive interruption. Freed identity space can be reused by PostgreSQL.
+in short transactions. Before excluding writers it takes the first remaining
+ID on the oldest unfinished day and reads one aligned range of positions
+on that ID’s cold page. Already cleared IDs leave holes. The seed must match
+and the range cannot cross a page boundary. Each transaction then rechecks
+the retirement receipt and absence of the header, reads the same range
+afresh under the lock and matches each selected ID, day, position, series,
+revision and observation key digest. Any mismatch rolls back the batch.
+Only an empty day earns the completion receipt. Earlier commits survive
+interruption without a stored cursor. PostgreSQL can reuse freed identity space.
 Measure dropped partition blocks separately from identity cleanup.
 
 The executor starts with one identity. A full batch committed in under

@@ -230,21 +230,60 @@ def test_cold_daily_retirement_publishes_and_prunes_exactly(storage, tmp_path, m
     candidates = cold_retirement._prune_candidates
 
     def stale_probe(session, day, max_rows):
-        return candidates(session, day, max_rows) + ["not-a-retired-identity"]
+        block = candidates(session, day, max_rows)
+        return replace(block, ids=(*block.ids[:-1], "not-a-retired-identity"))
 
-    for probe in (stale_probe, lambda *_: []):
+    for probe in (stale_probe, lambda *_: None):
         with monkeypatch.context() as patch:
             patch.setattr(cold_retirement, "_prune_candidates", probe)
             with pytest.raises(RuntimeError, match="cold_fact_identity_prune_scope_changed"):
                 prune_oldest_retired_identities(storage.database, deadline=lambda: None)
+
+    def damage(session, table, sql):
+        # Restore the guard before validation. All injected changes must roll back.
+        session.execute(text(f"ALTER TABLE market.{table} DISABLE TRIGGER trg_cold_fact_immutable"))
+        assert session.execute(text(sql), {"seed": min(identities), "other": max(identities)}).rowcount == 1
+        session.execute(text(f"ALTER TABLE market.{table} ENABLE ALWAYS TRIGGER trg_cold_fact_immutable"))
+
+    # Damage the seed or a neighbor before the read or invalidate its witness
+    # after it. Even if other rows match, no deletion or receipt may commit.
+    for table, mutation in (
+        ("cold_fact_pages", "SET staged_storage_day=staged_storage_day+1"),
+        ("cold_fact_locators", "SET id='missing-seed' WHERE id=:seed"),
+        ("cold_fact_locators", "SET ordinal=ordinal+10 WHERE id=:other"),
+        ("cold_fact_locators", "SET revision=revision+1 WHERE id=:seed"),
+        ("cold_fact_locators", "SET series_id=series_id+1 WHERE id=:seed"),
+        ("cold_fact_locators", "SET key_digest=sha256('broken') WHERE id=:seed"),
+    ):
+        for after in (False, True):
+            def damaged(session, day, max_rows):
+                block = candidates(session, day, max_rows) if after else None
+                if mutation.startswith("SET id="):
+                    # A missing locator also implies its restrictive material link is absent.
+                    damage(session, "cold_fact_materials", "DELETE FROM market.cold_fact_materials WHERE fact_id=:seed")
+                damage(session, table, f"UPDATE market.{table} {mutation}")
+                return block if after else candidates(session, day, max_rows)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(cold_retirement, "_prune_candidates", damaged)
+                reason = "scope_changed" if after else "missing_locator"
+                with pytest.raises(RuntimeError, match=f"cold_fact_identity_prune_{reason}"):
+                    prune_oldest_retired_identities(storage.database, deadline=lambda: None)
     with storage.database.session() as session:
         assert session.scalar(text("SELECT count(*) FROM market.fact_identities WHERE storage_day=:day"),
                               {"day": day}) == len(identities)
         assert not session.scalar(text("SELECT EXISTS (SELECT FROM market.cold_fact_pruned_days WHERE storage_day=:day)"),
                                   {"day": day})
-    cleanup = prune_oldest_retired_identities(storage.database, deadline=lambda: None)
-    assert cleanup["day_complete"] and cleanup["rows_removed"] == len(identities)
+    first = prune_oldest_retired_identities(storage.database, deadline=lambda: None, max_rows=1)
+    assert not first["day_complete"] and first["rows_removed"] == 1
     with storage.database.session() as session:
+        block = candidates(session, day, 32)
+        assert block.ids.count(None) == 1
+        assert set(block.ids) == (set(identities) - {min(identities)}) | {None}
+    cleanup = prune_oldest_retired_identities(storage.database, deadline=lambda: None)
+    assert cleanup["day_complete"] and cleanup["rows_removed"] == len(identities) - 1
+    with storage.database.session() as session:
+        assert candidates(session, day, 32) is None  # The next day still has a hot correction.
         assert checkpoint_sources(session, archive.object_store) == expected
     assert prune_oldest_retired_identities(storage.database, deadline=lambda: None) is None
     assert any(record.revision == 3 for record in _read(storage))
