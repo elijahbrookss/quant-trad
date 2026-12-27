@@ -15,6 +15,7 @@ from core.storage_writer_fence import retain_source_writer_fence
 from core.storage_mounts import require_configured_archive_mount, require_configured_working_mount
 
 from portal.backend.db import db
+from portal.backend.workers.retained_book_handoff import RetainedBookRequests
 from portal.backend.service.async_jobs import wait_for_database_ready
 from portal.backend.service.storage.maintenance_runtime import storage_maintenance_runners
 from portal.backend.service.market.market_structure_service import DEFAULT_STORAGE_ROOT
@@ -234,7 +235,12 @@ def main() -> int:
         "market_data_collector_ready | worker_id=%s concurrency=1",
         worker_id,
     )
+    book_requests = RetainedBookRequests() if _SETTINGS.storage.maintenance_owner == "dedicated" else None
     while not _STOP:
+        if book_requests is not None:
+            book_requests.poll(supervisor, stopping=lambda: _STOP, max_age=_WORKER_STATE_TTL_SECONDS)
+            if _STOP:
+                break
         heartbeat.set_state("idle")
         try:
             claim = market_data_collector.claim_due(

@@ -42,6 +42,9 @@ code_paths:
   - portal/backend/service/storage/repos/fact_references.py
   - portal/backend/service/storage/repos/market_structure.py
   - portal/backend/workers/market_data_collector.py
+  - portal/backend/workers/retained_book_handoff.py
+  - tests/test_market_data/test_retained_book_handoff.py
+  - tests/test_market_data/test_book_handoff_db.py
   - portal/backend/workers/market_data_collector_health.py
   - portal/backend/workers/single_node_initializer.py
   - portal/backend/controller/market_data.py
@@ -769,7 +772,7 @@ all four series. The existing source-only declaration still requires
 explicit resolution of every released commitment. Reconcile every
 consuming workflow before supplying this input. A reference identifies the review.
 The method cannot authenticate it or decide whether delivery may stop.
-No CLI, environment flag, default or public request endpoint issues it.
+No QT CLI, environment flag, default or public request endpoint issues it.
 Missing, additional or mismatched output declarations block the transition.
 
 Both delivery modes check the global, fleet and stream safety latches
@@ -794,6 +797,74 @@ consumes the returned claim directly. The new connection starts with no
 valid book. Record the coverage gap until a fresh valid snapshot. The
 existing acknowledged resync path treats a fallback heartbeat position
 as transport progress only.
+
+### Submitting one retained release to the running owner
+
+The dedicated-maintenance deployment accepts only explicit retained delivery
+through this local input. The existing collector checks one exact name under
+`/run` on its scheduled turns while a legacy book task is running. No directory
+scan or extra database poll runs. The continuous tasks and safety supervisor
+keep their own loops. A fresh process ignores all previous names.
+
+After [ADR 0086](../decisions/0086-manage-l2-by-session-position.md) qualification
+and separate operational approval, pin the running collector container, image
+and reviewed predecessor. Its active lease must have a recorded live
+subscription. A recovery owner can replay the same session under a reused
+lease number and still cannot accept a handoff. Take `worker_id` and `challenge` from its current
+`book_request_ready`. The challenge distinguishes process lifetimes. Anyone
+who can read logs can see it. Access to publish as container root under the
+protected directory is the authorization boundary.
+
+The reviewed JSON object contains exactly `worker_id`, `challenge`, the
+attested `source_revision` and `source_tree_hash`, `trade_series_id`,
+`flow_1s_series_id` and `release`. Use all fields of
+[`BookDeliveryRelease`](../../../src/market_data/stream_enrollment.py), including
+`delivery="retained"`, inside `release`. Bind all six series to the existing
+definition. Serialize as `json.dumps(data, sort_keys=True, separators=(",", ":"))`
+plus one LF. Pin the SHA-256 of these exact bytes as `reviewed_sha256`
+during approval, independently of the file used for submission.
+
+With the reviewed file and full container ID, an authorized operator can
+publish atomically as UID 0 with primary GID 1000. This requires no added
+capabilities, shared host directory or ownership change.
+
+```sh
+docker exec -i --user 0:1000 "$collector_id" sh -eu -c '
+    case "$1" in *[!0-9a-f]*) exit 2 ;; esac
+    test "${#1}" -eq 32
+    target=/run/qt-retained-$1.json
+    staging=$(mktemp /run/.qt-retained.XXXXXXXX)
+    trap "rm -f -- $staging" EXIT
+    dd bs=4097 count=1 iflag=fullblock status=none > "$staging"
+    test -s "$staging"
+    test "$(wc -c < "$staging")" -le 4096
+    digest=$(sha256sum "$staging")
+    test "${digest%% *}" = "$2"
+    chmod 0440 "$staging"
+    mv -nT "$staging" "$target"
+    test ! -e "$staging"
+' sh "$challenge" "$reviewed_sha256" < "$reviewed_json"
+```
+
+A request must stay unchanged through submission within the 30-second worker
+liveness window from its last write. A busy scheduled job can delay that read.
+A refusal consumes the name. Review the reason before submitting fresh bytes
+under a new challenge. Match the digest in `book_request_queued` to the
+reviewed file. Only the terminal database transaction transfers authority.
+A confirmed matching declaration observed on the active task produces
+`book_request_committed` and allows another independently reviewed request.
+Follow the dedicated worker procedure above. Confirm its settings before
+submission and restart that worker in its protected window after a verified
+binding to pick up the new scope. Once the final legacy task leaves, file
+checks stop.
+
+Remove the inert input as container root after the result. If the outcome
+is unclear, keep further requests on hold. Inspect the durable binding,
+predecessor completion, coverage through a fresh valid snapshot and actual
+retained output progress. An unresolved queued transition stays blocked in
+that process. Neither deleting the file nor restarting can undo a binding.
+
+### Duties after the session boundary
 
 Pair materialization resolves the registered one-second BBO inputs, futures
 basis and derivative-state outputs, and the exact spot mapping already known

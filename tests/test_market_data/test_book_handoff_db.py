@@ -83,6 +83,26 @@ def _review(claim, generation):
     )
 
 
+def test_operator_cannot_target_recovery_even_when_the_previous_lease_number_repeats(storage, monkeypatch):
+    from datetime import UTC, datetime
+
+    f = _enroll(storage, monkeypatch)
+    options = dict(definition_id=f.definition["id"], owner_id="fixture", lease_seconds=600)
+    prior = f.repo.claim_stream(**options, bounded=False)
+    release = replace(_review(prior, f.definition["control_generation"]), delivery="retained")
+    f.repo.append_session_event(prior, event_ordinal=0, connection_epoch=0,
+                                event_type="subscription_sent", occurred_at=datetime.now(UTC))
+    with pytest.raises(RuntimeError, match="requires_authoritative_cold"):
+        f.repo.check_book_handoff(release, prior.config, current_owner=prior.owner_id)
+    f.repo.release(prior)
+    resumed = f.repo.claim_stream(**options, bounded=True, resume_session_id=prior.session_id)
+    assert resumed.lease_generation == prior.lease_generation
+    f.repo.append_session_event(resumed, event_ordinal=1, connection_epoch=0,
+                                event_type="collector_restart_recovery_started", occurred_at=datetime.now(UTC))
+    with pytest.raises(RuntimeError, match="book_handoff_session_mismatch"):
+        f.repo.check_book_handoff(release, resumed.config, current_owner=resumed.owner_id)
+
+
 def test_retained_delivery_preserves_outputs_and_requires_legacy_fence(storage, tmp_path, monkeypatch):
     from market_data.book_certification import book_contract, unpack_book_contract
     from portal.backend.service.market.collector_supervisor import CoinbaseLevel2CollectorAdapter
@@ -487,6 +507,7 @@ def test_live_supervisor_handoff_resync_and_restart(storage, tmp_path, monkeypat
 
     claims = []
     siblings = []
+    primary_active = asyncio.Event()
     sibling_active = asyncio.Event()
     switched = asyncio.Event()
     connects = []
@@ -520,6 +541,8 @@ def test_live_supervisor_handoff_resync_and_restart(storage, tmp_path, monkeypat
                 raise OSError("fixture_transport_close_failed")
 
         async def raw_messages(self):
+            if self.primary:
+                primary_active.set()
             first_managed = self.claim.segmented_book and len(claims) == 2 and self.epoch == 0
             plan = ("heartbeat", "heartbeat", "snapshot", "erase", "heartbeat", "heartbeat",
                     "heartbeat") if first_managed else ("snapshot", "update")
@@ -577,6 +600,7 @@ def test_live_supervisor_handoff_resync_and_restart(storage, tmp_path, monkeypat
         task = asyncio.create_task(supervisor._run())
         try:
             if not restart:
+                await primary_active.wait()
                 while not claims or not supervisor.snapshot()["tasks"] or not sibling_active.is_set():
                     await asyncio.sleep(0.02)
                 approval = replace(_review(claims[0], f.definition["control_generation"]), delivery=delivery)
@@ -596,9 +620,36 @@ def test_live_supervisor_handoff_resync_and_restart(storage, tmp_path, monkeypat
                 supervisor.request_book_handoff(replace(approval, session_id="mss_" + "c"*32))
                 assert adapter._take_book_release(claims[0]) is None
                 assert len(claims) == 1 and not switched.is_set()
-                supervisor.request_book_handoff(approval)
+                if delivery == "retained":
+                    from tests.test_market_data.test_retained_book_handoff import _local_input, _packet, _publish
+
+                    requests = _local_input(tmp_path, monkeypatch)
+
+                    def submit(review=approval, *, changed=None):
+                        requests.poll(supervisor, stopping=lambda: False, max_age=30)
+                        assert requests.challenge is not None
+                        config = claims[0].config
+                        packet = _packet(requests, supervisor, review,
+                            config["trade_series_id"], config["flow_feature_series_ids"]["1"])
+                        _publish(requests, packet | (changed or {}))
+                        requests.poll(supervisor, stopping=lambda: False, max_age=30)
+
+                    submit(replace(approval, session_id="mss_" + "c"*32))
+                    assert requests.pending is None and adapter._pending_release is None
+                    for key in ("trade_series_id", "flow_1s_series_id"):
+                        submit(changed={key: 999999})
+                        assert requests.pending is None and adapter._pending_release is None
+                    submit()
+                    assert requests.pending == approval
+                else:
+                    supervisor.request_book_handoff(approval)
                 released.set()
             await finished.wait()
+            if delivery == "retained" and not restart and not fail_close:
+                while supervisor.active_book_deliveries().get(approval.definition_id) != asdict(approval):
+                    await asyncio.sleep(0.02)
+                requests.poll(supervisor, stopping=lambda: False, max_age=30)
+                assert requests.pending is None and requests.challenge is not None  # The sibling remains legacy.
         finally:
             supervisor._stop.set()
             await task

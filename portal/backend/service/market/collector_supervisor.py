@@ -280,6 +280,7 @@ class ContinuousCollectorSupervisor:
             daemon=True,
         )
         self._snapshot_lock = threading.Lock()
+        self._book_deliveries = {}
         self._snapshot: dict[str, Any] = {
             "state": "starting",
             "adapter_catalog": self.registry.catalog(),
@@ -287,7 +288,12 @@ class ContinuousCollectorSupervisor:
             "errors": {},
         }
 
-    def request_book_handoff(self, release: BookDeliveryRelease) -> None:
+    def active_book_deliveries(self):
+        """Current book tasks only. None denotes an unbound legacy definition."""
+        with self._snapshot_lock:
+            return dict(self._book_deliveries) if self._snapshot["state"] == "running" else {}
+
+    def request_book_handoff(self, release: BookDeliveryRelease, *, retained_inputs=None, cancelled=None) -> None:
         """Queue one externally reviewed transition, never an enrollment default.
 
         The request expires with its exact lease. Only the terminal database
@@ -312,7 +318,17 @@ class ContinuousCollectorSupervisor:
                 or definition["series_id"] != release.series_id):
             raise RuntimeError("book_handoff_inactive_or_stale")
         release.successor_config(definition["config"])
-        self.repository.check_book_handoff(release, definition["config"])
+        owner = None
+        if retained_inputs is not None:
+            config = definition["config"]
+            if release.delivery != "retained" or retained_inputs != (
+                config.get("trade_series_id"), (config.get("flow_feature_series_ids") or {}).get("1")
+            ):
+                raise ValueError("book_handoff_retained_inputs_mismatch")
+            owner = definition["owner_id"]
+        self.repository.check_book_handoff(release, definition["config"], current_owner=owner)
+        if self._stop.is_set() or (cancelled is not None and cancelled()):
+            raise RuntimeError("book_handoff_cancelled")
         adapter._request_release(release)
 
     def start(self) -> None:
@@ -351,6 +367,7 @@ class ContinuousCollectorSupervisor:
         state: str,
         tasks: Mapping[str, _TaskState],
         errors: Mapping[str, str] | None = None,
+        definitions=None,
     ) -> None:
         payload = {
             definition_id: {
@@ -364,6 +381,14 @@ class ContinuousCollectorSupervisor:
             for definition_id, item in sorted(tasks.items())
         }
         with self._snapshot_lock:
+            # Reuse the ordinary supervisor read. Keep reviewed details out of
+            # worker heartbeat JSON, and never infer a commit from queue state.
+            self._book_deliveries = {
+                key: (definition.get("config") or {}).get("book_delivery_release")
+                for key, definition in (definitions or {}).items()
+                if key in tasks and tasks[key].adapter_id == CoinbaseLevel2CollectorAdapter.adapter_id
+                and not tasks[key].stop_event.is_set() and not payload[key]["done"]
+            }
             self._snapshot = {
                 "state": state,
                 "adapter_catalog": self.registry.catalog(),
@@ -633,7 +658,7 @@ class ContinuousCollectorSupervisor:
                     control_generation,
                 )
             self._publish_snapshot(
-                state="running", tasks=tasks, errors=task_errors
+                state="running", tasks=tasks, errors=task_errors, definitions=definitions_by_id
             )
             await asyncio.sleep(self.poll_seconds)
 

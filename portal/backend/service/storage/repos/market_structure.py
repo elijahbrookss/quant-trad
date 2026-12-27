@@ -1686,7 +1686,7 @@ class PostgresMarketStructureRepository:
         if self._active_safety_halts(session, fleet_id=fleet_id, definition_id=definition_id):
             raise MarketStructureOwnershipError(f"market_book_handoff_safety_halt: definition_id={definition_id}")
 
-    def check_book_handoff(self, release, config):
+    def check_book_handoff(self, release, config, *, current_owner=None):
         """Reject a halted stream or unsupported inputs before closing transport."""
         from .book_segments import require_directory_placement
         from .cold_history import cold_layout_active
@@ -1695,6 +1695,19 @@ class PostgresMarketStructureRepository:
             self._require_book_safety(session, release.definition_id, config)
             if release.delivery == "source_only":
                 return
+            # A spool recovery can reuse the session, owner and even the
+            # generation after a released lease. Only a live claim subscribes.
+            if current_owner is not None and not session.scalar(text("""
+                SELECT EXISTS (
+                    SELECT FROM market.stream_session_events e
+                    JOIN market.stream_lease_state l USING (definition_id, owner_id, lease_generation)
+                    WHERE e.session_id=:sid AND e.definition_id=:did AND e.owner_id=:owner
+                      AND e.lease_generation=:generation AND e.event_type='subscription_sent'
+                      AND l.claimed_at<=e.occurred_at AND l.expires_at>statement_timestamp()
+                )
+            """), {"sid": release.session_id, "did": release.definition_id,
+                   "owner": current_owner, "generation": release.lease_generation}):
+                raise RuntimeError("book_handoff_session_mismatch")
             if not cold_layout_active(session):
                 raise RuntimeError("market_book_handoff_requires_authoritative_cold")
             require_directory_placement(session)
