@@ -695,20 +695,27 @@ being replaced by a progress hint. If the existing bounded queue cannot represen
 a yielded day, the scan stays before that day. Stop requests and explicit manual
 cursors retain their prior resume behavior.
 
-A collector can still be finishing when the automatic cold worker first
-tries to take the exclusive lifecycle fence. Both can return on the same
-minute. If the advisory probe returns exactly false, the worker may roll
-back that empty probe transaction, pause once for three seconds without
-holding a connection and try once more without queuing. The pause covers
-the multi-second writer overlap observed in mixed collection tests. It
-adds no time to a successful first attempt. Both the original handoff and run
-budgets must cover the pause and a full statement. The worker rechecks
-cancellation and time remaining before the second probe and restores the
-same transaction-local timeout. This stays inside one prepared handoff.
-The worker must still recheck authority, files, catalogs and holds under
-the exclusive fence before retirement. It never carries a witness into a
-later visit. No other lock, uncertain result, error or manual operation
-gets this extra probe.
+After an automatic cold `partition_reclaimed` commit, the worker checks
+the earliest later queued day. If its only blocker was retirement order
+and it has zero counted attempts, the hint can join the next ordinary
+visit behind retries already due. An already due hint keeps its place.
+The queue may omit days, so a fresh plan still determines which day can
+retire. Mixed blockers and previous failures keep their cooldowns.
+Neither a manual run nor `already_reclaimed` advances a later hint.
+
+The automatic cold worker may find a different collector holding the
+lifecycle fence three seconds after the first refusal. Within one prepared
+handoff it can make up to three nonblocking advisory probes. Only an exact
+false result permits another attempt. Before each three-second pause it
+checks that the original handoff and run budgets cover the pause and a
+full statement, then rolls back the empty probe transaction and returns
+the connection. The second pause requires an explicit run clock. After
+each pause the worker rechecks cancellation and remaining statement time,
+then restores the transaction-local timeout on the next probe. Success
+ends the retry loop immediately. Authority, files, catalogs and holds are
+still rechecked under the exclusive fence. No witness crosses visits.
+Other locks, uncertain results, errors and manual operations get no
+extra probes.
 
 A cold day whose first counted refusal occurs at final handoff can retry
 on the next ordinary automatic visit. This applies only to the exclusive
@@ -741,6 +748,17 @@ A follow-through visit cannot renew the offer, even after another commit.
 This gives adjacent pages a chance to reuse raw and checkpoint data without
 changing discovery limits, preserving a database snapshot or extending a run.
 The next visit still replans and gives identity cleanup its normal turn.
+
+Only the oldest remaining header day can retire. If an automatic cold
+visit verifies a page on that day and yields at its step or time limit,
+the worker makes the day eligible again at visit end. Its `page_verified`
+hint follows retries already due and gives identity cleanup its normal turn.
+Each renewal requires another committed receipt. This can delay discovery
+of younger days while the finite verification queue advances. Other days
+keep their ordinary cooldown, and an outstanding verification turn suppresses
+the extra publication visit. A fresh blocker, failure or lock refusal keeps
+its own delay, even if identity cleanup wraps the scan back to that day
+in the same visit. No checks or snapshots carry over with the hint.
 
 The automatic cold worker ends a visit on the last successful page
 verification or last hidden locator admission. Its existing bounded queue

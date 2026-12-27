@@ -131,19 +131,28 @@ def _configure_cold_day(storage, tmp_path):
                         {"layout": COLD_HISTORY_LAYOUT_VERSION})
 
 
-@pytest.mark.parametrize("case, probes, failure", [
-    ("released", 2, None),
-    ("held", 2, "canonical_reclaim_lifecycle_busy"),
-    ("changed", 2, "cold_fact_locator_history_tablespace_required"),
-    ("cancelled", 1, "worker stopped"),
-    ("cancelled_on_second", 2, "worker stopped"),
-    ("expired", 1, "canonical_reclaim_handoff_budget_exceeded"),
-    ("short", 1, "canonical_reclaim_lifecycle_busy"),
-    ("manual", 1, "canonical_reclaim_lifecycle_busy"),
-    ("unknown", 1, "canonical_reclaim_lifecycle_probe_invalid"),
+@pytest.mark.parametrize("case, probes, pauses, failure", [
+    ("released", 2, 1, None),
+    ("released_late", 3, 2, None),
+    ("held", 3, 2, "canonical_reclaim_lifecycle_busy"),
+    ("changed", 2, 1, "cold_fact_locator_history_tablespace_required"),
+    ("changed_late", 3, 2, "cold_fact_locator_history_tablespace_required"),
+    ("cancelled", 1, 1, "worker stopped"),
+    ("cancelled_on_second", 2, 1, "worker stopped"),
+    ("cancelled_second_pause", 2, 2, "worker stopped"),
+    ("cancelled_on_third", 3, 2, "worker stopped"),
+    ("expired", 1, 1, "canonical_reclaim_handoff_budget_exceeded"),
+    ("short", 1, 0, "canonical_reclaim_lifecycle_busy"),
+    ("short_run", 2, 1, "canonical_reclaim_lifecycle_busy"),
+    ("short_handoff", 2, 1, "canonical_reclaim_lifecycle_busy"),
+    ("short_after_pause", 2, 2, "canonical_reclaim_lifecycle_busy"),
+    ("no_run_clock", 2, 1, "canonical_reclaim_lifecycle_busy"),
+    ("manual", 1, 0, "canonical_reclaim_lifecycle_busy"),
+    ("unknown", 1, 0, "canonical_reclaim_lifecycle_probe_invalid"),
+    ("unknown_on_second", 2, 1, "canonical_reclaim_lifecycle_probe_invalid"),
 ])
 def test_automatic_cold_handoff_reprobes_only_a_clean_refusal(
-    storage, tmp_path, monkeypatch, case, probes, failure,
+    storage, tmp_path, monkeypatch, case, probes, pauses, failure,
 ):
     from portal.backend.service.market.canonical_retention import CanonicalRetentionStopRequested
 
@@ -157,29 +166,46 @@ def test_automatic_cold_handoff_reprobes_only_a_clean_refusal(
     def observe(conn, cursor, sql, params, context, many):
         if "pg_try_advisory_xact_lock(" in sql and fact_reclamation._LIFECYCLE_LOCK_NAME in params.values():
             attempts.append(conn)
-            if case == "unknown":
+            if case == "unknown" or (case == "unknown_on_second" and len(attempts) == 2):
                 return "SELECT NULL::boolean", {}
         return sql, params
 
     def pause(seconds):
-        # The first connection and transaction must already be released.
-        assert len(attempts) == 1 and attempts[0].closed
+        assert len(attempts) == len(delays) + 1 and attempts[-1].closed
         delays.append(seconds)
-        if case == "changed":
-            holder.execute(text("UPDATE public.portal_storage_targets SET state='disabled' WHERE id='activation-fixture'"))
-        if case != "held":
+        if case in {"released", "changed", "cancelled_on_second"} or (
+            len(delays) == 2 and case in {"released_late", "changed_late", "cancelled_on_third"}
+        ):
+            if case.startswith("changed"):
+                holder.execute(text("UPDATE public.portal_storage_targets SET state='disabled' WHERE id='activation-fixture'"))
             holder.commit()
 
     def check_budget():
-        if (delays and case == "cancelled") or (len(attempts) == 2 and case == "cancelled_on_second"):
+        if ((delays and case == "cancelled") or (len(attempts) == 2 and case == "cancelled_on_second")
+                or (len(delays) == 2 and case == "cancelled_second_pause")
+                or (len(attempts) == 3 and case == "cancelled_on_third")):
             raise CanonicalRetentionStopRequested("worker stopped")
+
+    def monotonic():
+        if delays and case == "expired":
+            return 15
+        if len(attempts) == 2 and case == "short_handoff":
+            return 6.01
+        return sum(delays)
+
+    def remaining_run():
+        if (attempts and case == "short") or (len(attempts) == 2 and case == "short_run"):
+            return 3.99
+        if len(delays) == 2 and case == "short_after_pause":
+            return 0.99
+        return 600 - sum(delays)
 
     archive.check_budget = check_budget
     monkeypatch.setattr(fact_reclamation, "sleep", pause)
-    monkeypatch.setattr(fact_reclamation, "monotonic", lambda: 15 if delays and case == "expired" else 0)
+    monkeypatch.setattr(fact_reclamation, "monotonic", monotonic)
     reclaimer = PostgresCanonicalFactReclamationRepository(
         archive_repository=archive, enabled=True, retry_handoff_probe=case != "manual",
-        remaining_run_seconds=lambda: 3.99 if case == "short" and attempts else 600,
+        remaining_run_seconds=None if case == "no_run_clock" else remaining_run,
     )
     with storage.database.session() as holder:
         holder.execute(text("SELECT pg_advisory_xact_lock_shared(hashtextextended(:name,0))"),
@@ -195,7 +221,7 @@ def test_automatic_cold_handoff_reprobes_only_a_clean_refusal(
         finally:
             event.remove(storage.database._engine, "before_cursor_execute", observe)
     assert len(attempts) == probes
-    assert delays == ([] if case in {"short", "manual", "unknown"} else [3.0])
+    assert delays == [3.0] * pauses
     state = _physical(storage, day)
     assert state["hot_rows"] == state["header_rows"] == (3 if failure else 0)
 

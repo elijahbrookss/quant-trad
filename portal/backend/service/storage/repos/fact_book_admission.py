@@ -139,10 +139,19 @@ def resolve_book_position_revisions(session, *, requests, object_store, max_rows
     candidates = defaultdict(set)
     if legacy and _cold_enabled(session):
         cold = reader.cold_history(session)
+        # The caller holds the lifecycle fence for this resolution. Only an
+        # empty lookup is independent of each root's clocks and remaining budget.
+        empty_keys = set()
         for root, item in legacy.items():
-            for identity in cold.key_candidate_ids(
+            key = (item["series_id"], item["observation_key"])
+            if key in empty_keys:
+                continue
+            ids = cold.key_candidate_ids(
                 session, series_id=item["series_id"], key=item["observation_key"], max_candidates=max_rows - count,
-            ):
+            )
+            if not ids:
+                empty_keys.add(key)
+            for identity in ids:
                 if identity not in selections[root]:
                     candidates[root].add(identity)
                     count += 1
