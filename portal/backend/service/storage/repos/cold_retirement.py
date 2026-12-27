@@ -1,6 +1,7 @@
 """Physical publication handoff for a verified canonical storage day."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date
 from enum import Enum
 
@@ -184,29 +185,65 @@ def _assert_partition(executor, name, oid, bound, parent):
         raise RuntimeError(f"cold_fact_retirement_partition_binding_invalid: relation={name}")
 
 
-def _prune_candidates(session, day, max_rows):
-    """Do the bounded historical probes before excluding active writers.
+# A one-day range keeps the leading date in the requested index order.
+# Equality plus ORDER BY id can filter the global PK as the day empties.
+# Use the same bounded seek under the fence. EXISTS can discard the order.
+_FIRST_REMAINING_ID = """
+    SELECT id FROM market.fact_identities
+    WHERE storage_day>=:day AND storage_day<CAST(:day AS date)+1
+    ORDER BY storage_day,id LIMIT 1
+"""
 
-    This list is a read hint. The guarded DELETE must match every identity
-    again against current authority, including the day's visible cold page.
-    """
+
+@dataclass(frozen=True)
+class _PruneBlock:
+    page_id: str
+    row_count: int
+    first: int
+    ids: tuple[str | None, ...]  # By ordinal. A previous commit may have removed some hot IDs.
+
+
+def _prune_candidates(session, day, max_rows):
+    """Find one remaining ID, then read adjacent cold positions before excluding writers."""
     if type(day) is not date or type(max_rows) is not int or not 1 <= max_rows <= 1024:
         raise ValueError("cold_fact_identity_prune_scope_invalid")
-    rows = session.execute(text("""
-        WITH chosen AS MATERIALIZED (
-            SELECT id,series_id,revision,observation_key FROM market.fact_identities
-            WHERE storage_day=:day ORDER BY id LIMIT :limit
+    # Keep the seed even if its locator or page is missing. An inner join
+    # could silently skip a broken binding or report an empty day.
+    rows = session.execute(text(f"""
+        WITH chosen AS MATERIALIZED ({_FIRST_REMAINING_ID}), seed AS MATERIALIZED (
+            SELECT chosen.id AS seed_id, ref.page_id, ref.ordinal AS seed_ordinal,
+                   ref.ordinal / :limit * :limit AS first, page.row_count
+            FROM chosen
+            LEFT JOIN market.cold_fact_locators ref ON ref.id=chosen.id
+            LEFT JOIN market.cold_fact_pages page ON page.id=ref.page_id AND page.staged_storage_day=:day
         )
-        SELECT chosen.id, EXISTS (
-            SELECT FROM market.cold_fact_locators loc JOIN market.cold_fact_pages page ON page.id=loc.page_id
-            WHERE loc.id=chosen.id AND page.staged_storage_day=:day
-              AND loc.series_id=chosen.series_id AND loc.revision=chosen.revision
-              AND loc.key_digest=sha256(convert_to(chosen.observation_key,'UTF8'))
-        ) AS matched FROM chosen
+        SELECT seed.*, loc.ordinal, hot.id,
+               (hot.storage_day=:day AND loc.series_id=hot.series_id AND loc.revision=hot.revision
+                AND loc.key_digest=sha256(convert_to(hot.observation_key,'UTF8'))) AS matched
+        FROM seed
+        LEFT JOIN LATERAL (
+            SELECT id,ordinal,series_id,revision,key_digest FROM market.cold_fact_locators
+            WHERE page_id=seed.page_id AND ordinal>=seed.first
+              AND ordinal<least(seed.row_count, CAST(seed.first AS bigint) + :limit)
+            ORDER BY ordinal LIMIT :limit
+        ) loc ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT id,storage_day,series_id,revision,observation_key
+            FROM market.fact_identities WHERE id=loc.id LIMIT 1
+        ) hot ON TRUE
+        ORDER BY loc.ordinal
     """), {"day": day, "limit": max_rows}).all()
-    if not all(row.matched for row in rows):
+    if not rows:
+        return None
+    seed = rows[0]
+    ids = tuple(row.id for row in rows)
+    if (seed.row_count is None or not 0 <= seed.seed_ordinal < seed.row_count
+            or len(rows) != min(max_rows, seed.row_count - seed.first)
+            or any(row.ordinal != seed.first + i or (row.id is not None and not row.matched)
+                   for i, row in enumerate(rows))
+            or ids[seed.seed_ordinal - seed.first] != seed.seed_id):
         raise RuntimeError(f"cold_fact_identity_prune_missing_locator: storage_day={day}")
-    return [row.id for row in rows]
+    return _PruneBlock(seed.page_id, seed.row_count, seed.first, ids)
 
 
 def _prune_cold_identities(session, day, candidates):
@@ -221,22 +258,27 @@ def _prune_cold_identities(session, day, candidates):
     states = _matching_delete_guards(session, table, {
         "trg_guard_fact_identities": "A", "trg_reject_mutation_fact_identities": "O",
     })
-    if not candidates:
+    if candidates is None:
         return 0
-    # Correlate the unique locator check to each selected ID. A join or
-    # EXISTS can start from every locator in the day while writers wait.
-    count = _delete_with_guards(session, table, states, "", {"day": day, "ids": candidates}, sql="""
-        DELETE FROM market.fact_identities AS hot
-        WHERE hot.storage_day=:day AND hot.id=ANY(CAST(:ids AS text[]))
-          AND (
-              SELECT TRUE FROM market.cold_fact_locators AS loc
-              JOIN market.cold_fact_pages AS page ON page.id=loc.page_id
-              WHERE loc.id=hot.id AND page.staged_storage_day=:day
-                AND loc.series_id=hot.series_id AND loc.revision=hot.revision
-                AND loc.key_digest=sha256(convert_to(hot.observation_key,'UTF8'))
-          ) IS TRUE
+    # Read the same bounded range afresh. Materializing it prevents the
+    # planner from turning the join back into random per-ID history probes.
+    values = {"day": day, "page": candidates.page_id, "rows": candidates.row_count,
+              "first": candidates.first, "stop": candidates.first + len(candidates.ids),
+              "ids": list(candidates.ids)}
+    count = _delete_with_guards(session, table, states, "", values, sql="""
+        WITH positions AS MATERIALIZED (
+            SELECT id,ordinal,series_id,revision,key_digest FROM market.cold_fact_locators
+            WHERE page_id=:page AND ordinal>=:first AND ordinal<:stop
+        )
+        DELETE FROM market.fact_identities AS hot USING positions AS loc
+        WHERE hot.storage_day=:day AND hot.id=loc.id
+          AND loc.id=(CAST(:ids AS text[]))[loc.ordinal - :first + 1]
+          AND loc.series_id=hot.series_id AND loc.revision=hot.revision
+          AND loc.key_digest=sha256(convert_to(hot.observation_key,'UTF8'))
+          AND EXISTS (SELECT FROM market.cold_fact_pages
+                      WHERE id=:page AND staged_storage_day=:day AND row_count=:rows)
     """).rowcount
-    if count != len(candidates):
+    if count != len(candidates.ids) - candidates.ids.count(None):
         raise RuntimeError(f"cold_fact_identity_prune_scope_changed: storage_day={day}")
     return count
 
@@ -270,9 +312,7 @@ def prune_oldest_retired_identities(database, *, deadline, max_rows=32):
         ), {"day": day}):
             return None
         removed = _prune_cold_identities(session, day, candidates)
-        finished = not session.scalar(text(
-            "SELECT EXISTS (SELECT FROM market.fact_identities WHERE storage_day=:day)"
-        ), {"day": day})
+        finished = session.scalar(text(_FIRST_REMAINING_ID), {"day": day}) is None
         if not removed and not finished:
             raise RuntimeError(f"cold_fact_identity_prune_scope_changed: storage_day={day}")
         if finished:
