@@ -46,6 +46,16 @@ The implementation uses only typed Phase 1–2 facts plus existing OI/funding
 facts. It does not call Coinbase while materializing or replaying features and
 does not infer native CDE fields.
 
+For continuous Level 2 capture, the final UTC second can still be open when
+the collector finishes writing features. Replaying later must preserve the
+actual published outputs. If one final BBO is absent, replay requires a unique,
+hash-checked terminal publication event **before** that second closed. It
+matches the original manifest and ordered raw identities and frame hashes,
+including after compaction. Every candidate state in that second must belong
+to the same segment. Replay still compares all BBO and depth hashes across
+the full interval. Missing proof, mixed segments, an extra row or any other
+mismatch fails closed. No event, state or checkpoint is removed from replay.
+
 ## Implemented Typed Facts
 
 | Contract/table | Grain | Source and causal rule | Suppression rule |
