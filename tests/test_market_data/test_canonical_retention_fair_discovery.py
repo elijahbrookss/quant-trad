@@ -587,6 +587,7 @@ def test_first_handoff_refusal_gets_one_fresh_automatic_visit(tmp_path, monkeypa
         return _plan(actions) | {"cold_layout": True}
 
     def execute(**kwargs):
+        assert kwargs["automatic_cold"] is True
         attempts.append(clock[0])
         if len(attempts) == 1 and first == "lifecycle":
             raise module.ReclamationHandoffBusy("exclusive lifecycle fence unavailable")
@@ -602,7 +603,7 @@ def test_first_handoff_refusal_gets_one_fresh_automatic_visit(tmp_path, monkeypa
     policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_run_seconds=600, max_steps_per_run=4)
     run = dict(policy=policy, storage_root=tmp_path, execute=True)
     visit = worker.run(**run)
-    assert attempts == [30.]  # No retry in the transaction or in the same visit.
+    assert attempts == [30.]  # Never repeat whole-day preparation in this visit.
     assert visit["outcomes"][0]["status"] == "deferred"
     assert visit["retry_schedule"][0]["next_eligible_in_seconds"] == 0
     assert visit["retry_schedule"][0]["attempt_count"] == 1
@@ -638,6 +639,7 @@ def test_other_refusals_keep_full_cooldown(tmp_path, monkeypatch, action, cold, 
         repository=SimpleNamespace(plan=lambda **kw: plan, database=object()))
 
     def refuse(**kwargs):
+        assert kwargs["automatic_cold"] == (cold and not explicit)
         raise error
 
     monkeypatch.setattr(module, "monotonic", lambda: 30.)

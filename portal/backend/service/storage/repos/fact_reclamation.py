@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from math import isfinite
 import logging
-from time import monotonic, perf_counter
+from time import monotonic, perf_counter, sleep
 
 from sqlalchemy import text
 
@@ -136,11 +136,14 @@ class FactReclamationLimits:
 class PostgresCanonicalFactReclamationRepository:
     def __init__(self, *, archive_repository, enabled: bool = False,
                  limits: FactReclamationLimits = FactReclamationLimits(),
-                 remaining_run_seconds=None, cold_stage_admission=None):
+                 remaining_run_seconds=None, cold_stage_admission=None, retry_handoff_probe=False):
         if type(enabled) is not bool:
             raise ValueError("canonical_reclaim_enabled_must_be_boolean")
         if remaining_run_seconds is not None and not callable(remaining_run_seconds):
             raise ValueError("canonical_reclaim_remaining_run_seconds_invalid")
+        if type(retry_handoff_probe) is not bool:
+            raise ValueError("canonical_reclaim_retry_handoff_probe_invalid")
+        self.retry_handoff_probe = retry_handoff_probe
         self.archive = archive_repository
         self.enabled = enabled
         self.limits = limits
@@ -403,11 +406,30 @@ class PostgresCanonicalFactReclamationRepository:
                 raise RuntimeError("canonical_archive_handoff_run_budget_exceeded")
             return min(handoff_remaining, run_remaining)
 
-        with self.archive.database.session() as session:
+        def try_fence(session):
             self._timeouts(session)
             acquired = session.execute(text(
                 "SELECT pg_try_advisory_xact_lock(hashtextextended(:name,0))"
             ), {"name": _LIFECYCLE_LOCK_NAME}).scalar_one()
+            if type(acquired) is not bool:
+                raise RuntimeError(f"canonical_reclaim_lifecycle_probe_invalid: storage_day={day}")
+            return acquired
+
+        with self.archive.database.session() as session:
+            acquired = try_fence(session)
+            if not acquired and cold_layout and self.retry_handoff_probe:
+                # The worker and collectors can coincide every minute. Give a
+                # finishing writer one chance to leave without queuing a lock
+                # or repeating the day's shared proof. Keep both original clocks.
+                pause = 0.1
+                statement = self.limits.statement_timeout_ms / 1000
+                if remaining_count_seconds() >= pause + statement:
+                    session.rollback()
+                    logger.info("canonical_reclaim_handoff_reprobe | storage_day=%s delay=%s", day, pause)
+                    sleep(pause)
+                    if remaining_count_seconds() >= statement:
+                        acquired = try_fence(session)
+                        check_budget()
             if not acquired:
                 raise ReclamationHandoffBusy(f"canonical_reclaim_lifecycle_busy: storage_day={day}; retry later")
             # _lock's shared acquisition is reentrant on THIS connection's

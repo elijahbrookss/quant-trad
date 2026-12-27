@@ -190,7 +190,7 @@ class CanonicalFactRetentionExecutor:
     def _execute_step(self, *, item, policy, storage_root, check_budget, remaining_seconds,
                       storage_policy_witness=None, prerequisite_commits=None,
                       expected_verification_pages=None, selected_verification_page=None,
-                      expected_manifest_set_hash=None):
+                      expected_manifest_set_hash=None, automatic_cold=False):
         day = date.fromisoformat(item["storage_day"])
         action = item["action"]
         reusable = action in {"stage_page", "verify_page"}
@@ -332,7 +332,8 @@ class CanonicalFactRetentionExecutor:
                         policy.pinned_ranges_statement_timeout_ms, timeout),
                     max_handoff_seconds=policy.max_handoff_seconds,
                     count_statement_timeout_ms=_COUNT_STATEMENT_TIMEOUT_MS,
-                ), remaining_run_seconds=current_remaining_seconds, **stage_options)
+                ), remaining_run_seconds=current_remaining_seconds, retry_handoff_probe=automatic_cold,
+                **stage_options)
             reclaim_scope = ({"expected_page_count": expected_verification_pages,
                               "expected_manifest_set_hash": expected_manifest_set_hash}
                              if expected_manifest_set_hash is not None else {})
@@ -980,7 +981,8 @@ class CanonicalFactRetentionExecutor:
                 result = self._execute_step(item=item, policy=policy, storage_root=storage_root,
                                            check_budget=check_budget, remaining_seconds=remaining_run_seconds,
                                            storage_policy_witness=storage_policy_witness,
-                                           prerequisite_commits=prerequisite_commits)
+                                           prerequisite_commits=prerequisite_commits,
+                                           automatic_cold=bool(cold_cleanup))
                 outcomes.append({**result, "action": item["action"], "storage_day": day.isoformat()})
                 observe(stage="step_finished", completed_steps=len(outcomes),
                         storage_day=day.isoformat(), action=item["action"],

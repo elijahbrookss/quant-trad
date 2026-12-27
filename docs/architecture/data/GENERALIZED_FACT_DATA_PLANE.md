@@ -683,7 +683,19 @@ being replaced by a progress hint. If the existing bounded queue cannot represen
 a yielded day, the scan stays before that day. Stop requests and explicit manual
 cursors retain their prior resume behavior.
 
-Ordinary in-run page batching is unchanged.
+A collector can still be finishing when the automatic cold worker first
+tries to take the exclusive lifecycle fence. Both can return on the same
+minute. If the advisory probe returns exactly false, the worker may roll
+back that empty probe transaction, pause once for 100 ms with no connection
+held, then try once more without queuing. Both the original handoff and run
+budgets must cover the pause and a full statement. The worker rechecks
+cancellation and time remaining before the second probe and restores the
+same transaction-local timeout. This stays inside one prepared handoff.
+The worker must still recheck authority, files, catalogs and holds under
+the exclusive fence before retirement. It never carries a witness into a
+later visit. No other lock, uncertain result, error or manual operation
+gets this extra probe.
+
 A cold day whose first counted refusal occurs at final handoff can retry
 on the next ordinary automatic visit. This applies only to the exclusive
 lifecycle fence or a PostgreSQL `55P03` on the handoff's explicit `SHARE` or

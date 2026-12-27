@@ -109,21 +109,13 @@ def test_actual_reclamation_keeps_pinned_history_and_returns_space(storage, tmp_
     assert any(record.revision == 3 for record in _read(storage))
 
 
-def test_cold_daily_retirement_publishes_and_prunes_exactly(storage, tmp_path, monkeypatch):
-    from market_data.archive_verification import ArchiveVerificationBatch, ArchiveVerificationLimits
-    from portal.backend.service.storage.repos.fact_dependencies import read_checkpoint_dependency_rows
+def _configure_cold_day(storage, tmp_path):
     from portal.backend.db.cold_history_models import (
         Base, COLD_HISTORY_LAYOUT_VERSION, COLD_TABLE_NAMES,
     )
     from portal.backend.db.cold_retirement_schema import prepare_cold_dependency_bindings
-    from portal.backend.service.storage.repos.cold_retirement import prune_oldest_retired_identities
     from tests.test_market_data.test_canonical_cold_activate_db import _configure_fixture_catalog
 
-    day, archive, reclaimer = _prepare(storage, tmp_path, monkeypatch)
-    request = DatasetSeriesRequest(storage.series_id, BASE - timedelta(days=1), BASE + timedelta(days=1))
-    frozen = storage.repo.freeze_dataset([request])
-    before = storage.repo.read_dataset_fact_revisions(dataset_id=frozen.dataset_id, series_id=storage.series_id)
-    identities = [record.fact_version_id for record in before]
     with storage.database.session() as session:
         for table in Base.metadata.sorted_tables:
             if table.schema != "market" or table.name not in COLD_TABLE_NAMES:
@@ -137,6 +129,88 @@ def test_cold_daily_retirement_publishes_and_prunes_exactly(storage, tmp_path, m
         prepare_cold_dependency_bindings(session.connection())
         session.execute(text("UPDATE market.fact_storage_state SET layout_version=:layout"),
                         {"layout": COLD_HISTORY_LAYOUT_VERSION})
+
+
+@pytest.mark.parametrize("case, probes, failure", [
+    ("released", 2, None),
+    ("held", 2, "canonical_reclaim_lifecycle_busy"),
+    ("changed", 2, "cold_fact_locator_history_tablespace_required"),
+    ("cancelled", 1, "worker stopped"),
+    ("cancelled_on_second", 2, "worker stopped"),
+    ("expired", 1, "canonical_reclaim_handoff_budget_exceeded"),
+    ("short", 1, "canonical_reclaim_lifecycle_busy"),
+    ("manual", 1, "canonical_reclaim_lifecycle_busy"),
+    ("unknown", 1, "canonical_reclaim_lifecycle_probe_invalid"),
+])
+def test_automatic_cold_handoff_reprobes_only_a_clean_refusal(
+    storage, tmp_path, monkeypatch, case, probes, failure,
+):
+    from portal.backend.service.market.canonical_retention import CanonicalRetentionStopRequested
+
+    day, archive, reclaimer = _prepare(storage, tmp_path, monkeypatch)
+    _configure_cold_day(storage, tmp_path)
+    args = dict(eligible_before=storage.today, execute=True)
+    assert reclaimer.reclaim_partition(day, **args)["status"] == "cold_page_admitted"
+
+    attempts, delays = [], []
+
+    def observe(conn, cursor, sql, params, context, many):
+        if "pg_try_advisory_xact_lock(" in sql and fact_reclamation._LIFECYCLE_LOCK_NAME in params.values():
+            attempts.append(conn)
+            if case == "unknown":
+                return "SELECT NULL::boolean", {}
+        return sql, params
+
+    def pause(seconds):
+        # The first connection and transaction must already be released.
+        assert len(attempts) == 1 and attempts[0].closed
+        delays.append(seconds)
+        if case == "changed":
+            holder.execute(text("UPDATE public.portal_storage_targets SET state='disabled' WHERE id='activation-fixture'"))
+        if case != "held":
+            holder.commit()
+
+    def check_budget():
+        if (delays and case == "cancelled") or (len(attempts) == 2 and case == "cancelled_on_second"):
+            raise CanonicalRetentionStopRequested("worker stopped")
+
+    archive.check_budget = check_budget
+    monkeypatch.setattr(fact_reclamation, "sleep", pause)
+    monkeypatch.setattr(fact_reclamation, "monotonic", lambda: 15 if delays and case == "expired" else 0)
+    reclaimer = PostgresCanonicalFactReclamationRepository(
+        archive_repository=archive, enabled=True, retry_handoff_probe=case != "manual",
+        remaining_run_seconds=lambda: 0.05 if case == "short" and attempts else 600,
+    )
+    with storage.database.session() as holder:
+        holder.execute(text("SELECT pg_advisory_xact_lock_shared(hashtextextended(:name,0))"),
+                       {"name": fact_reclamation._LIFECYCLE_LOCK_NAME})
+        event.listen(storage.database._engine, "before_cursor_execute", observe, retval=True)
+        try:
+            if failure:
+                expected = CanonicalRetentionStopRequested if case.startswith("cancelled") else RuntimeError
+                with pytest.raises(expected, match=failure):
+                    reclaimer.reclaim_partition(day, **args)
+            else:
+                assert reclaimer.reclaim_partition(day, **args)["status"] == "partition_reclaimed"
+        finally:
+            event.remove(storage.database._engine, "before_cursor_execute", observe)
+    assert len(attempts) == probes
+    assert delays == ([] if case in {"short", "manual", "unknown"} else [0.1])
+    state = _physical(storage, day)
+    assert state["hot_rows"] == state["header_rows"] == (3 if failure else 0)
+
+
+def test_cold_daily_retirement_publishes_and_prunes_exactly(storage, tmp_path, monkeypatch):
+    from market_data.archive_verification import ArchiveVerificationBatch, ArchiveVerificationLimits
+    from portal.backend.service.storage.repos.fact_dependencies import read_checkpoint_dependency_rows
+    from portal.backend.service.storage.repos.cold_retirement import prune_oldest_retired_identities
+
+    day, archive, reclaimer = _prepare(storage, tmp_path, monkeypatch)
+    request = DatasetSeriesRequest(storage.series_id, BASE - timedelta(days=1), BASE + timedelta(days=1))
+    frozen = storage.repo.freeze_dataset([request])
+    before = storage.repo.read_dataset_fact_revisions(dataset_id=frozen.dataset_id, series_id=storage.series_id)
+    identities = [record.fact_version_id for record in before]
+    _configure_cold_day(storage, tmp_path)
     cold_storage = market_data.canonical_fact_storage_repository
     with storage.database.session() as session:
         session.execute(text("UPDATE public.portal_storage_targets SET roles='[]' WHERE id='activation-fixture'"))
