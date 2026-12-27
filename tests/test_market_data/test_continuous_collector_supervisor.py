@@ -536,8 +536,8 @@ def test_changed_warning_keeps_the_first_sample_despite_restart(tmp_path, monkey
     def execute(statement, params):
         key = params["request_id"]
         if "INSERT INTO market.collector_safety_events" in str(statement):
-            ledger.setdefault(key, dict(params))
-            return
+            inserted = None if key in ledger else ledger.setdefault(key, dict(params))
+            return SimpleNamespace(mappings=lambda: SimpleNamespace(one_or_none=lambda: inserted))
         assert "market.collector_safety_events" in str(statement)
         return SimpleNamespace(mappings=lambda: SimpleNamespace(
             one=lambda: ledger[key], first=lambda: ledger.get(key),

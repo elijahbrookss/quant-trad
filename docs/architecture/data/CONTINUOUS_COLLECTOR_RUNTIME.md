@@ -535,6 +535,10 @@ Safety state is a database projection derived from append-only warning, halt,
 and acknowledgement events. The applicable `global:*`, fleet, and stream scopes
 are checked on every supervisor pass, so process/container restart cannot clear
 a halt. A distinct operator acknowledgement is required to release a scope.
+Replaying a request checks its original intent and leaves the current latch
+unchanged. An acknowledgement that supplies `evidence.halt_event_id` must match
+the scope's current halt when it commits. A mismatch rejects the request and
+its event together. Acknowledgement alone never resumes a paused stream.
 
 ## Server Promotion Evidence
 
