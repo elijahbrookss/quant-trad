@@ -2266,6 +2266,7 @@ class ContinuousStreamRuntime:
         response_facts = ()
         feature_inserted = 0
         feature_noop = 0
+        book_features_computed_at = None
         if valid_states:
             required = (
                 "bbo_series_id",
@@ -2286,12 +2287,13 @@ class ContinuousStreamRuntime:
                 quote_currency=str(config.get("quote_currency") or ""),
                 contract_size=config.get("contract_size"),
             )
+            book_features_computed_at = datetime.now(UTC)
             bbo_facts, depth_facts = derive_book_features(
                 valid_states,
                 contract=valuation,
                 bbo_series_id=int(config["bbo_series_id"]),
                 depth_series_id=int(config["depth_series_id"]),
-                computed_at=datetime.now(UTC),
+                computed_at=book_features_computed_at,
             )
             feature_outcome = self.repository.ingest_market_state_features(
                 bbo_facts=bbo_facts,
@@ -2427,6 +2429,8 @@ class ContinuousStreamRuntime:
                 "state_hash": reducer.current_state_hash,
                 "feature_inserted": feature_inserted,
                 "feature_noop": feature_noop,
+                **({"book_features_computed_at": book_features_computed_at.isoformat()}
+                   if book_features_computed_at is not None else {}),
                 "book_ingest_commit_seq": ingest.max_commit_seq,
                 "terminal": checkpoint.terminal,
             },

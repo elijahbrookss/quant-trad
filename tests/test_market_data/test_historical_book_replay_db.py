@@ -108,6 +108,13 @@ def test_terminal_validity_preserves_hash_checks_without_current_state(storage, 
                 snapshot_ids=[book.results[0].snapshot.snapshot_id],
                 batch_ids=[book.results[-1].batch.batch_id],
                 final_state_hash=None if invalidated else last.state.state_hash)
+    if invalidated:
+        closure, = closed.validity_versions
+        assert book.structures.reconcile_book_replay(**args, restart_closures=(closure,))["equal"]
+        shifted = replace(closure, known_at=closure.known_at + timedelta(seconds=1),
+                          closing_effective_at=closure.closing_effective_at + timedelta(seconds=1))
+        with pytest.raises(RuntimeError, match="restart closure mismatch"):
+            book.structures.reconcile_book_replay(**args, restart_closures=(shifted,))
     # A graceful close clears live state, but raw replay still proves the last
     # accepted hash. Invalidation instead proves that no valid terminal book exists.
     assert book.structures.reconcile_book_replay(**args)["equal"]

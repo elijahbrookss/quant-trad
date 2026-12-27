@@ -122,6 +122,7 @@ from ..storage.repos.market_structure import (
     PostgresMarketStructureRepository,
     StreamClaim,
     market_structure_repository,
+    stream_quality_event_hash,
 )
 from .instrument_service import get_instrument_record, resolve_or_create_instrument
 from .market_trade_quality import (
@@ -2457,9 +2458,22 @@ class MarketStructureService:
             definition_id=definition_id, session_id=session_id,
             connection_epoch=last.connection_epoch, spool_segment_id=last.spool_segment_id,
         )
-        if not receipt or not start <= receipt["occurred_at"] < end:
+        if not receipt:
             return False
         evidence = receipt["evidence"]
+        # Older receipts only establish an upper bound. Never fall back
+        # when an explicit computation clock is malformed or inconsistent.
+        cutoff = receipt["occurred_at"]
+        if "book_features_computed_at" in evidence:
+            stamp = evidence["book_features_computed_at"]
+            try:
+                cutoff = datetime.fromisoformat(stamp)
+            except (ValueError, TypeError):
+                return False
+            if cutoff.utcoffset() != timedelta(0) or cutoff.isoformat() != stamp:
+                return False
+        if not start <= cutoff < end or cutoff > receipt["occurred_at"]:
+            return False
         # Original manifests remain immutable even when compaction has
         # replaced their physical objects. Bind to actual replayed bytes.
         segment = [row for row in records if row.spool_segment_id == last.spool_segment_id]
@@ -2472,7 +2486,7 @@ class MarketStructureService:
             or any(
                 row.session_id != session_id or row.definition_id != definition_id
                 or row.connection_epoch != last.connection_epoch
-                or row.received_at > receipt["occurred_at"] for row in segment
+                or row.received_at > cutoff for row in segment
             )
             or receipt["original_hash"] != raw_archive_content_fingerprint(
                 raw_record_ids=(row.raw_record_id for row in segment),
@@ -2482,8 +2496,8 @@ class MarketStructureService:
             return False
         positions = {(row.connection_epoch, row.receive_ordinal) for row in segment}
         return len(positions) == len(segment) and all(
-            (state.source_position.connection_epoch, state.source_position.receive_ordinal)
-            in positions
+            state.known_at <= cutoff
+            and (state.source_position.connection_epoch, state.source_position.receive_ordinal) in positions
             for state in states if start <= state.effective_at < end
         )
 
@@ -2545,6 +2559,7 @@ class MarketStructureService:
             symbol_by_product_id={contract.provider_product_id: contract.provider_product_id}
         )
         operations: list[tuple[str, BookSourcePosition, Any]] = []
+        restart_hashes: set[str] = set()
         invalidating_classes = {
             "collector_restart_gap",
             "sequence_gap",
@@ -2599,14 +2614,22 @@ class MarketStructureService:
                         position=position, known_at=quality["known_at"],
                         raw_record_id=record.raw_record_id, invalidating=True, evidence=evidence,
                     )
+                    digest = stream_quality_event_hash(
+                        session_id=session_id, product_id=contract.provider_product_id,
+                        channel="level2", receive_ordinal=record.receive_ordinal,
+                        classification=gap.classification, reason=gap.reason,
+                        sequence_before=quality["sequence_before"], sequence_after=quality["sequence_after"],
+                        raw_record_id=record.raw_record_id, evidence=quality["evidence"],
+                    )
                     if (
                         quality["raw_record_id"] != record.raw_record_id
-                        or quality["id"] != f"msq_{quality['evidence_hash']}"
+                        or quality["evidence_hash"] != digest or quality["id"] != f"msq_{digest}"
                         or quality["detected_at"] != quality["known_at"]
                         or evidence.get("restart_recovery") is not True
                         or gap.evidence_hash != quality_hash
                     ):
                         raise RuntimeError("market_book_replay_invalid: restart gap evidence mismatch")
+                    restart_hashes.add(quality_hash)
                 operations.append(
                     (
                         "invalidate",
@@ -2710,6 +2733,7 @@ class MarketStructureService:
             snapshot_ids=snapshot_ids,
             batch_ids=batch_ids,
             final_state_hash=final_state_hash,
+            restart_closures=tuple(v for v in closing_validity if v.closing_quality_hash in restart_hashes),
         )
 
         persisted_checkpoints = self.repository.list_book_checkpoints(

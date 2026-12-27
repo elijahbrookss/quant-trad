@@ -1071,8 +1071,18 @@ def test_level2_mass_delete_requires_fresh_snapshot_with_continued_raw_capture(
 
 
 def test_continuous_level2_empty_snapshot_advances_spool_without_book_facts(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch,
 ) -> None:
+    from portal.backend.service.market import continuous_stream_collector as capture
+
+    computed = []
+    derive = capture.derive_book_features
+
+    def observe(*args, **kwargs):
+        computed.append(kwargs["computed_at"].isoformat())
+        return derive(*args, **kwargs)
+
+    monkeypatch.setattr(capture, "derive_book_features", observe)
     repository = _Level2Repository()
     collector = ContinuousMarketStructureCollector(repository=repository)
     claim = _l2_claim(session_id="l2-empty-snapshot-session")
@@ -1219,6 +1229,10 @@ def test_continuous_level2_empty_snapshot_advances_spool_without_book_facts(
     assert states[1].book_reducer.lifecycle.value == "valid"
     assert repository.book_ingests[-1]["snapshots"]
     assert repository.feature_count > features_before_empty
+    receipts = [e for e in repository.events if e["event_type"] == "book_segment_canonicalized"]
+    assert computed and [e["evidence"]["book_features_computed_at"] for e in receipts
+                         if "book_features_computed_at" in e["evidence"]] == computed
+    assert "book_features_computed_at" not in receipts[1]["evidence"]
 
 
 def test_continuous_level2_malformed_frame_records_decode_error(
