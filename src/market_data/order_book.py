@@ -12,7 +12,7 @@ import hashlib
 import json
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, getcontext
 from enum import Enum
 from itertools import chain
 from collections.abc import Iterable
@@ -577,6 +577,64 @@ def book_state_hash(
     )
 
 
+def _rendering_context() -> tuple:
+    # normalize() uses the caller's Decimal context and may set sticky flags.
+    ctx = getcontext()
+    return (ctx.prec, ctx.rounding, ctx.Emin, ctx.Emax, ctx.capitals, ctx.clamp,
+            tuple(ctx.traps.items()), tuple(ctx.flags.items()))
+
+
+_LevelStrings = list[tuple[str, str]]
+
+
+class _LevelText:
+    """Reuse only fixed-point spellings for identical immutable inputs in the last view."""
+
+    def __init__(self) -> None:
+        self.context = None
+        self.previous = {}
+
+    @staticmethod
+    def fresh(bids: _Levels, asks: _Levels) -> tuple[_LevelStrings, _LevelStrings]:
+        return (
+            [(_canonical_decimal(price), _canonical_decimal(size)) for price, size in bids],
+            [(_canonical_decimal(price), _canonical_decimal(size)) for price, size in asks],
+        )
+
+    def render(self, bids: _Levels, asks: _Levels) -> tuple[_LevelStrings, _LevelStrings]:
+        # The caps only bound scratch space, never the accepted book.
+        if len(bids) + len(asks) > 4096:
+            self.context, self.previous = None, {}
+            return self.fresh(bids, asks)
+        retain = True
+        prior = self.previous if self.context == _rendering_context() else {}
+        current = {}
+        rendered = []
+        for levels in (bids, asks):
+            side = []
+            for price, size in levels:
+                key = id(price)
+                entry = prior.get(key)
+                # Decimal equality ignores scale, but normalization can signal
+                # rounding. Keep both objects alive and check identity.
+                if entry is None or price is not entry[0] or size is not entry[1]:
+                    pair = _canonical_decimal(price), _canonical_decimal(size)
+                    entry = price, size, pair
+                    if (type(price) is not Decimal or type(size) is not Decimal
+                            or len(pair[0]) + len(pair[1]) > 64):
+                        # A subclass might have changed the context mid-pass.
+                        retain, prior = False, {}
+                if retain:
+                    current[key] = entry
+                side.append(entry[2])
+            rendered.append(side)
+        # Match post-render flags. If a caller clears a sticky signal or
+        # changes the active traps, the next render must signal afresh.
+        self.context = _rendering_context() if retain else None
+        self.previous = current if retain else {}
+        return rendered[0], rendered[1]
+
+
 def _ordered_state_hash(
     *,
     contract: L2ProductContract,
@@ -584,7 +642,10 @@ def _ordered_state_hash(
     ordering_assurance: OrderingAssurance,
     bids: _Levels,
     asks: _Levels,
+    scratch: Optional[_LevelText] = None,
 ) -> str:
+    render = _LevelText.fresh if scratch is None else scratch.render
+    bid_text, ask_text = render(bids, asks)
     return _stable_hash(
         {
             "schema_version": BOOK_STATE_HASH_VERSION,
@@ -592,8 +653,8 @@ def _ordered_state_hash(
             "product_definition_version_id": contract.product_definition_version_id,
             "source_position": position.material(),
             "ordering_assurance": ordering_assurance.value,
-            "bids": [(_canonical_decimal(price), _canonical_decimal(size)) for price, size in bids],
-            "asks": [(_canonical_decimal(price), _canonical_decimal(size)) for price, size in asks],
+            "bids": bid_text,
+            "asks": ask_text,
         }
     )
 
@@ -616,6 +677,7 @@ class Level2BookReconstructor:
         self.lifecycle = BookLifecycle.AWAITING_SNAPSHOT
         self.bids: dict[Decimal, Decimal] = {}
         self.asks: dict[Decimal, Decimal] = {}
+        self._level_text = _LevelText()
         self.current_state_hash: Optional[str] = None
         self.current_interval: Optional[BookValidityIntervalVersion] = None
         self._seen_events: dict[tuple[Any, ...], str] = {}
@@ -746,6 +808,7 @@ class Level2BookReconstructor:
         reason: str,
         quality_hash: Optional[str],
     ) -> Optional[BookValidityIntervalVersion]:
+        self._level_text = _LevelText()
         current = self.current_interval
         if current is None:
             return None
@@ -855,6 +918,7 @@ class Level2BookReconstructor:
     def release_delivery_hashes(self) -> None:
         """Only after exact earlier deliveries are recoverable by the next reducer step."""
         self._seen_events.clear()
+        self._level_text = _LevelText()
 
     def previous_delivery(self, event: L2EventFact) -> Optional[str]:
         """The first provider delivery for this key, including rejected events."""
@@ -1093,6 +1157,7 @@ class Level2BookReconstructor:
         state_hash = _ordered_state_hash(
             contract=self.contract, position=event.position,
             ordering_assurance=self.ordering_assurance, bids=ordered_bids, asks=ordered_asks,
+            scratch=self._level_text,
         )
         return BookStateView(
             series_id=self.series_id,
