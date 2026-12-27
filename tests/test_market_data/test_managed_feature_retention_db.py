@@ -23,6 +23,81 @@ from tests.test_market_data.test_source_only_book_db import managed
 pytestmark = pytest.mark.db
 
 
+def test_mixed_book_positions_and_checkpoints_share_exact_edge_budgets(storage, managed, tmp_path, monkeypatch):
+    from market_data.book_archive import publish_book_checkpoint
+    from portal.backend.db import InstrumentRecord
+    from portal.backend.service.storage.repos.fact_book_admission import (
+        resolve_book_position_revisions, verify_book_metadata_and_checkpoints,
+    )
+    from tests.test_market_data.test_fact_raw_lineage_db import _publish_book_result, _raw_book_fixture
+
+    day, reader, keys, _, _, _ = _prepare_day(
+        storage, managed, tmp_path, monkeypatch, False, split=True, day=storage.today - timedelta(days=1))
+    monkeypatch.setattr(market_structure, "canonical_fact_storage_repository", reader)
+    monkeypatch.setattr(market_structure, "market_data_repo", storage.repo)
+    with storage.database.session() as session:
+        session.add(InstrumentRecord(id="legacy-book", datasource="TEST", exchange="ISOLATED", symbol="BTC-FUT",
+            instrument_type="futures", can_short=True, short_requires_borrow=False, has_funding=False, extra_metadata={}))
+    legacy = _raw_book_fixture(storage, tmp_path, monkeypatch, definition_id="legacy-book",
+        instrument_id="legacy-book", provider_product_id="BTC-FUT", object_store=managed.store)
+    _publish_book_result(legacy, 0)
+    checkpoint = legacy.results[0].checkpoints[0]
+    encoded, ack = publish_book_checkpoint(checkpoint, object_store=managed.store,
+                                          temporary_directory=tmp_path / "checkpoints")
+    legacy.structures.commit_book_checkpoint(legacy.claim, checkpoint=checkpoint, encoded=encoded,
+        acknowledgement=ack, source_manifest_ids=[legacy.manifests[0]])
+    _placement(monkeypatch, day)
+    _publish_book_result(legacy, 1)
+    with storage.database.session() as session:
+        first, last = session.scalars(text(
+            "SELECT id FROM market.fact_versions WHERE series_id=:series ORDER BY market_commit_seq"
+        ), {"series": legacy.series_id})
+
+    archive = PostgresCanonicalFactArchiveRepository(
+        database=storage.database, object_store=managed.store, temporary_directory=tmp_path / "staging")
+    reclaim = PostgresCanonicalFactReclamationRepository(archive_repository=archive, enabled=True)
+    assert _archive_day(archive, legacy.day)["status"] == "partition_verified"
+    for outcome in ("cold_page_admitted", "partition_reclaimed"):
+        assert reclaim.reclaim_partition(legacy.day, eligible_before=storage.today, execute=True)["status"] == outcome
+        with storage.database.session() as session:
+            # One legacy position changes tiers. Two managed roles share one exact event.
+            roles = (first, last, keys[1], keys[1])
+            rows = reader.read_rows_by_ids(session, sorted(set(roles)))
+            requests = [dict(root_id=str(i), series_id=row["series_id"],
+                             position=row["provenance"]["_qt_l2_evidence"], state_hash=row["payload"]["after_state_hash"],
+                             validity_interval_id=row["payload"]["validity_interval_id"],
+                             commit_seq=row["market_commit_seq"], known_at=row["known_at"])
+                        for i, row in enumerate(rows[k] for k in roles)]
+
+            def resolve(last_role):
+                return resolve_book_position_revisions(session, requests=[*requests[:-1], last_role],
+                    object_store=managed.store, max_rows=len(roles), max_logical_bytes=64 * 1024**2)
+
+            sources, selected = resolve(requests[-1])
+            assert selected == {str(i): [key] for i, key in enumerate(roles)}
+            assert {key: row["row_hash"] for key, row in sources.items()} == {
+                key: row["row_hash"] for key, row in rows.items()}
+            # The valid third role cannot lend its clocks or product to the fourth.
+            role = requests[-1]
+            for change in (dict(commit_seq=role["commit_seq"] - 1),
+                           dict(known_at=role["known_at"] - timedelta(microseconds=1))):
+                with pytest.raises(RuntimeError, match="canonical_book_source_scope_mismatch"):
+                    resolve(role | change)
+            with pytest.raises(RuntimeError, match="canonical_book_source_product_mismatch"):
+                resolve(role | {"product_definition_version_id": "wrong"})
+
+            def verify(limit):
+                return verify_book_metadata_and_checkpoints(session, rows=[rows[last], rows[keys[1]]],
+                    object_store=managed.store, max_objects=8, max_rows=limit,
+                    byte_verifier=ArchiveVerificationBatch(managed.store, limits=ArchiveVerificationLimits()))
+
+            with pytest.raises(RuntimeError, match="canonical_book_checkpoint_source_budget_exceeded"):
+                verify(1)
+            objects, witnesses = verify(2)
+            assert len(objects) == 2
+            assert {row["id"] for row in witnesses} == {first, keys[0]}
+
+
 @pytest.mark.parametrize("retired_input", [False, True])
 def test_managed_book_dependency_retirement(storage, managed, tmp_path, monkeypatch, retired_input):
     day, reader, keys, before, _, scope = _prepare_day(storage, managed, tmp_path, monkeypatch, False, split=True)

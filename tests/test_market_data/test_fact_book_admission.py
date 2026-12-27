@@ -53,7 +53,7 @@ def test_source_admission_binds_all_causal_revisions_not_latest_aliases(monkeypa
     def execute(statement, params):
         assert "source.market_commit_seq<=requested.commit_seq" in str(statement)
         assert "source.known_at<=requested.known_at" in str(statement)
-        assert "ORDER BY requested.root_id,source.market_commit_seq,source.id" in str(statement)
+        assert str(statement).rindex("LIMIT :limit") < str(statement).index("ORDER BY root_id,market_commit_seq,id")
         assert json.loads(params["requests"]) == [{"root_id": "derived", "series_id": 1,
             "observation_key": "definition:session:0:3:0", "commit_seq": 12, "known_at": BASE.isoformat()}]
         return SimpleNamespace(all=lambda: pairs)
@@ -124,7 +124,8 @@ def test_every_revision_checks_validity_not_just_latest_position():
 
 
 @pytest.mark.parametrize("mode", ["valid", "state", "missing", "scope", "raw_mapping", "additional",
-                                 "cold", "cold_future_known", "cold_future_commit"])
+                                 "cold", "cold_future_known", "cold_future_commit",
+                                 "grouped", "over_budget", "cancel"])
 def test_checkpoint_requires_exact_canonical_state_as_well_as_valid_bytes(monkeypatch, mode):
     row = {**_source(), "market_commit_seq": 12}
     opening = {"series_id": 1, "status": "open_valid", "reconstruction_version": admission.BOOK_RECONSTRUCTION_VERSION,
@@ -137,6 +138,15 @@ def test_checkpoint_requires_exact_canonical_state_as_well_as_valid_bytes(monkey
                   "object_sha256": "a" * 64, "byte_count": 100}
     if mode == "scope":
         checkpoint["provider_sequence_num"] = 99
+    # Several proofs can cite the same source. Each edge is charged even
+    # though hydration and the final canonical dependency deduplicate the ID.
+    checkpoints = [checkpoint]
+    if mode in {"grouped", "over_budget", "cancel"}:
+        checkpoints = [checkpoint | {"id": f"checkpoint-{i:03}"} for i in range(129)]
+    batches = []
+    def check_budget():
+        if mode == "cancel" and batches:
+            raise RuntimeError("checkpoint test cancellation")
     def execute(statement, params):
         sql = str(statement)
         if "book_validity_interval_versions" in sql:
@@ -144,13 +154,20 @@ def test_checkpoint_requires_exact_canonical_state_as_well_as_valid_bytes(monkey
         if "product_definition_versions" in sql:
             return SimpleNamespace(mappings=lambda: SimpleNamespace(one_or_none=lambda: product))
         if "book_checkpoint_manifests" in sql:
-            return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: [checkpoint]))
+            return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: checkpoints))
         if "count(DISTINCT manifests.id)" in sql:
             return SimpleNamespace(scalar_one=lambda: 0 if mode == "raw_mapping" else 1)
-        assert "market_commit_seq<=:seq AND known_at<=:known_at" in sql
-        assert params["known_at"] == BASE and params["seq"] == 12
-        ids = [] if mode == "missing" or mode.startswith("cold") else [row["id"]]
-        return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: ids))
+        assert "source.market_commit_seq<=requested.commit_seq" in sql
+        assert "source.known_at<=requested.known_at" in sql
+        requests = json.loads(params["requests"])
+        batches.append(len(requests))
+        assert requests == [{"root_id": item["id"], "series_id": 1,
+            "observation_key": "definition:session:0:3:0", "commit_seq": 12, "known_at": BASE.isoformat()}
+            for item in checkpoints[sum(batches[:-1]):sum(batches)]]
+        pairs = [] if mode == "missing" or mode.startswith("cold") else [
+            (request["root_id"], row["id"]) for request in requests
+        ]
+        return SimpleNamespace(all=lambda: pairs)
     restored = []
     verified = []
     monkeypatch.setattr(admission, "restore_book_checkpoint_parquet", lambda *args, **kwargs: restored.append(kwargs["expected"]["id"]))
@@ -177,17 +194,22 @@ def test_checkpoint_requires_exact_canonical_state_as_well_as_valid_bytes(monkey
             return {row["id"]: row}
         monkeypatch.setattr(admission, "read_checkpoint_dependency_rows", grouped)
         monkeypatch.setattr(admission, "record_from_storage_row", lambda source: decoded.append(source["id"]))
-    kwargs = dict(rows=roots, object_store=SimpleNamespace(local_path=lambda key: key), max_objects=10,
+    kwargs = dict(rows=roots, object_store=SimpleNamespace(local_path=lambda key: key), max_objects=129,
+                  max_rows=128 if mode == "over_budget" else 129, check_budget=check_budget,
                   byte_verifier=SimpleNamespace(verify=lambda *args, **kwargs: verified.append(args)))
-    if mode in {"valid", "additional", "cold"}:
+    if mode in {"valid", "additional", "cold", "grouped"}:
         objects, sources = admission.verify_book_metadata_and_checkpoints(SimpleNamespace(execute=execute), **kwargs)
-        assert sources == [row] and objects[0]["target_id"] == "checkpoint"
-        assert restored == ["checkpoint"] and len(verified) == 1
-        assert decoded == ([row["id"]] if mode != "valid" else [])
+        assert sources == [row]
+        assert restored == [item["id"] for item in checkpoints] == [obj["target_id"] for obj in objects]
+        assert len(verified) == len(checkpoints)
+        assert decoded == ([row["id"]] if mode in {"cold", "additional"} else [])
     else:
-        with pytest.raises(RuntimeError, match="canonical_book_checkpoint_source_"):
+        error = {"cancel": "checkpoint test cancellation", "over_budget": "checkpoint_source_budget_exceeded"}
+        with pytest.raises(RuntimeError, match=error.get(mode, "canonical_book_checkpoint_source_")):
             admission.verify_book_metadata_and_checkpoints(SimpleNamespace(execute=execute), **kwargs)
         assert not restored and not verified
+    if len(checkpoints) > 1:
+        assert batches == ([128] if mode == "cancel" else [128, 1])
 
 
 def test_source_byte_budget_rejects_before_fetching_payloads():
