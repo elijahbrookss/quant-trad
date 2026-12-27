@@ -28,6 +28,7 @@ from market_data.order_book import (
     L2Mutation,
     L2ProductContract,
     Level2BookReconstructor,
+    _LevelText,
     _canonical_decimal,
     book_state_hash,
     checkpoint_canonical_rows,
@@ -176,6 +177,48 @@ def test_book_decimal_text_keeps_fixed_point_zero_and_context_traps() -> None:
         # The same numerical value with extra places still signals rounding.
         with pytest.raises(Rounded):
             _canonical_decimal(Decimal("1.2000"))
+
+
+def test_adjacent_levels_preserve_decimal_signals_and_exact_scale() -> None:
+    with localcontext() as context:
+        context.prec = 4
+        context.traps[Rounded] = False
+        context.clear_flags()
+        levels = _LevelText()
+        price, size = Decimal("9.87654"), Decimal("1")
+        bids = ((price, size),)
+        assert levels.render(bids, ())[0] == [("9.877", "1")]
+        assert context.flags[Rounded]
+        context.clear_flags()
+        levels.render(bids, ())
+        assert context.flags[Rounded]
+        context.traps[Rounded] = True
+        with pytest.raises(Rounded):
+            levels.render(bids, ())
+        context.prec = 6
+        assert levels.render(bids, ())[0] == [("9.87654", "1")]
+        with pytest.raises(Rounded):
+            levels.render(((price, Decimal("1.000000")),), ())
+
+
+def test_adjacent_levels_match_fresh_hash_across_price_shifts_and_reopen() -> None:
+    reducer = Level2BookReconstructor(series_id=1, contract=_contract())
+    opening = [(BookSide.BID, "99", "10"), (BookSide.ASK, "102", "5")]
+    for sequence, updates in enumerate((
+        opening, [(BookSide.BID, "98", "8")],
+        [(BookSide.BID, "98", "0"), (BookSide.ASK, "102", "7")],
+        opening,
+    ), start=1):
+        event = _event(
+            event_type=L2EventType.SNAPSHOT if updates is opening else L2EventType.UPDATE,
+            receive_ordinal=sequence, sequence_num=sequence, updates=updates,
+        )
+        step = reducer.process(event)
+        assert step.accepted
+        assert step.state.state_hash == book_state_hash(
+            contract=reducer.contract, position=event.position,
+            ordering_assurance=reducer.ordering_assurance, bids=reducer.bids, asks=reducer.asks,
+        )
 
 
 def test_snapshot_and_later_checkpoint_reproduce_v1_levels_and_hashes() -> None:
