@@ -1592,10 +1592,16 @@ validity openings are checked by ID/scope, never from mutable stream settings.
 
 Existing relevant checkpoints must match a causally eligible canonical L2 state
 at their exact source position, in addition to exact raw mappings and restoration
-through the single book-state owner. Those source revisions and object keys/hashes receive permanent
-holds. A book without a saved checkpoint remains valid; checkpoints accelerate
-replay and are not fabricated to permit retention. Reverification binds the
-committed checkpoint set rather than replacing it with future publications.
+through the single book-state owner. Checkpoint and feature positions use the
+same header query in batches of at most 128. Each request keeps its own series,
+observation key and consuming root's commit and known-at limits. PostgreSQL can
+plan the dated partitions once per batch. The query takes at most the remaining
+edge budget plus one row before sorting. Any excess fails before hydration.
+Repeated references to one source ID count as separate edges. Those source
+revisions, object keys and hashes receive permanent holds. A book without a
+saved checkpoint remains valid. Checkpoints accelerate replay. Admission never
+fabricates one to permit retention, and reverification uses the committed
+checkpoint set even if new checkpoints have since been published.
 Before the first v6 receipt, verification can append newly required source and
 checkpoint edges atomically; it never rewrites existing edges, old receipts,
 raw-object bindings, or canonical bytes. The whole raw prefix remains required.
