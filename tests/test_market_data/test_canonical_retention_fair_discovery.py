@@ -1,4 +1,5 @@
 """Fair queued retries and fresh discovery after bounded normal work."""
+from dataclasses import replace
 from datetime import date,timedelta
 from types import SimpleNamespace
 import json
@@ -293,6 +294,138 @@ def test_cleanup_reports_commits_before_interruption(tmp_path, monkeypatch, stop
     assert run["outcomes"][0]["committed_batches"] == 2
     assert run["outcomes"][0]["rows_removed"] == 3
     assert not run["outcomes"][0]["day_complete"]
+
+
+@pytest.mark.parametrize("stop", ["step_budget", "time_budget"])
+def test_oldest_page_verification_rejoins_after_due_retries_until_final_page(tmp_path, monkeypatch, stop):
+    oldest, due, fresh = (date(2026, 11, day) for day in (9, 10, 11))
+    pages = dict.fromkeys((oldest, due, fresh), 0)
+    served, cleanup, clock = [], [], [100.]
+    def plan(*, after_storage_day, **kwargs):
+        actions = [
+            {**_item("verify_page", day=day), "verified_page_count": count, "page_count": 4}
+            for day, count in pages.items() if after_storage_day is None or day > after_storage_day
+        ]
+        return _plan(actions) | {"cold_layout": True, "oldest_header_day": oldest.isoformat()}
+
+    def step(*, item, check_budget, **kwargs):
+        if stop == "time_budget" and served and served[-1][0] == visit:
+            clock[0] += 600
+            check_budget()
+            pytest.fail("attempt passed its deadline")
+        day = date.fromisoformat(item["storage_day"])
+        pages[day] += 1
+        served.append((visit, day))
+        clock[0] += 20
+        return {"status": "page_verified"}
+
+    worker = module.CanonicalFactRetentionExecutor(repository=SimpleNamespace(plan=plan, database=None))
+    worker._retry_states[oldest] = module._RetryState(oldest, 0, 0, 50, 0, "partition_followthrough")
+    worker._retry_states[due] = module._RetryState(due, 0, 0, 110, 1, "relation_busy")
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", lambda *a, **k: cleanup.append(clock[0]))
+    monkeypatch.setattr(worker, "_execute_step", step)
+    # A second day becomes due during the oldest day's visit. It gets
+    # service first. New discovery can wait behind the finite receipt set.
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_run_seconds=600, max_steps_per_run=1)
+    visit = 0
+    worker.run(policy=replace(policy, max_steps_per_run=2 if stop == "time_budget" else 1),
+               storage_root=tmp_path, execute=True)
+    assert worker._retry_states[oldest].reason == "page_verified"
+    assert worker._retry_states[oldest].next_eligible_at == clock[0]
+    for visit in range(1, 5):
+        clock[0] += 60
+        worker.run(policy=policy, storage_root=tmp_path, execute=True)
+        if visit == 1:
+            assert worker._retry_states[due].next_eligible_at == clock[0] + 600
+    assert [day for _, day in served] == [oldest, due, oldest, oldest, oldest]
+    assert worker._retry_states[oldest].reason == "whole_day_ready"
+    assert cleanup and not pages[fresh]
+
+
+@pytest.mark.parametrize("mode", ["manual", "later", "busy", "timeout", "locked", "fault", "no_commit", "blocked"])
+def test_oldest_verification_hint_requires_automatic_progress_and_fresh_admission(tmp_path, monkeypatch, mode):
+    day, clock, calls = date(2026, 11, 9), [100.], []
+    item = {**_item("verify_page", day=day), "verified_page_count": 0, "page_count": 3}
+    def plan(**kwargs):
+        oldest = day - timedelta(days=1) if mode == "later" else day
+        return _plan([item.copy()]) | {"cold_layout": True, "oldest_header_day": oldest.isoformat()}
+
+    def step(*, check_budget, **kwargs):
+        calls.append(True)
+        if mode == "no_commit":
+            clock[0] += 600
+            check_budget()
+        if len(calls) == 1:
+            item["verified_page_count"] += 1
+            return {"status": "page_verified"}
+        if mode == "busy":
+            raise module.MarketStorageLifecycleBusyError("busy")
+        if mode in {"timeout", "locked"}:
+            cause = RuntimeError("refused")
+            cause.pgcode = "57014" if mode == "timeout" else "55P03"
+            raise OperationalError("SELECT fixture", {}, cause)
+        if mode == "fault":
+            raise RuntimeError("bad verification")
+        pytest.fail("unexpected page attempt")
+
+    worker = module.CanonicalFactRetentionExecutor(repository=SimpleNamespace(plan=plan, database=None))
+    monkeypatch.setattr(worker, "_execute_step", step)
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", lambda *a, **k: None)
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_run_seconds=600,
+        max_steps_per_run=2 if mode in {"busy", "timeout", "locked", "fault"} else 1)
+    worker.run(policy=policy, storage_root=tmp_path, execute=True,
+               after_storage_day=day - timedelta(days=1) if mode == "manual" else None)
+    if mode == "manual":
+        assert not worker._retry_states
+        return
+    if mode == "blocked":
+        item.update(eligible=False, blockers=["changed"])
+        clock[0] += 60
+        worker.run(policy=policy, storage_root=tmp_path, execute=True)
+        assert worker._retry_states[day].reason == "fresh_plan_not_eligible"
+    state = worker._retry_states[day]
+    assert state.next_eligible_at == clock[0] + 600
+    assert state.attempt_count == int(mode in {"busy", "timeout", "locked", "fault"})
+
+
+@pytest.mark.parametrize("refusal", ["57014", "55P03", "lifecycle_busy", "fault", "blocked"])
+def test_cleanup_cannot_reopen_a_cooled_retry_in_the_same_visit(tmp_path, monkeypatch, refusal):
+    day, attempts, scans = date(2026, 11, 9), [], []
+
+    def plan(*, after_storage_day, **kwargs):
+        scans.append(after_storage_day)
+        eligible = refusal != "blocked" or len(scans) > 1
+        item = _item("verify_page", day=day, eligible=eligible)
+        actions = [] if after_storage_day == day else [item]
+        return _plan(actions) | {"cold_layout": True, "oldest_header_day": day.isoformat()}
+
+    def step(**kwargs):
+        attempts.append(True)
+        if refusal == "lifecycle_busy":
+            raise module.MarketStorageLifecycleBusyError("busy")
+        if refusal in {"57014", "55P03"}:
+            cause = RuntimeError("refused")
+            cause.pgcode = refusal
+            raise OperationalError("SELECT fixture", {}, cause)
+        raise RuntimeError("verification failed")
+
+    def prune(*args, max_rows, **kwargs):
+        return {"status": "cold_identity_pruned", "storage_day": "2026-11-06",
+                "rows_removed": max_rows, "day_complete": False}
+
+    worker = module.CanonicalFactRetentionExecutor(repository=SimpleNamespace(plan=plan, database=None))
+    worker._retry_states[day] = module._RetryState(day, 0, 0, 90, 0, "partition_followthrough")
+    worker._prefer_cold_prune = False
+    monkeypatch.setattr(module, "monotonic", lambda: 100.)
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", prune)
+    monkeypatch.setattr(worker, "_execute_step", step)
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_steps_per_run=4, max_run_seconds=600)
+    result = worker.run(policy=policy, storage_root=tmp_path, execute=True)
+    assert None in scans and any(row["status"] == "cold_identity_pruned" for row in result["outcomes"])
+    assert len(attempts) == int(refusal != "blocked")
+    assert worker._retry_states[day].next_eligible_at == 700.
 
 
 @pytest.mark.parametrize("stage, ready", [("verify_page", "verify_partition"), ("reclaim_partition", "reclaim_partition")])
