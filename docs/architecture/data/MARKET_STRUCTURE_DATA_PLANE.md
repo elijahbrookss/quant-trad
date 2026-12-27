@@ -1757,9 +1757,10 @@ historical lookup, a carry, timer, interruption, pending retry or change
 of scope. No book copy or mutable cursor passes to the next decision.
 
 The [existing lifecycle owner](CONTINUOUS_COLLECTOR_RUNTIME.md#retained-delivery-in-isolation)
-can exercise these decisions between maintenance visits in isolation. No
-collector, spool acknowledgement or deployed service requests them.
-Enrollment stays closed. Before dispatch, prove timely progress under
+can exercise these decisions between committed pages and during the
+ordinary wait in isolation. The dedicated worker requires a reviewed
+handoff and a supported producer. Retained enrollment and production
+dispatch stay closed. Before dispatch, prove timely progress under
 representative maintenance, including the oldest outstanding owner
 across successive sessions.
 

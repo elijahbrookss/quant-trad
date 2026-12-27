@@ -577,10 +577,26 @@ does not change raw-object expiry rules or add a timer.
 
 ### Retained delivery in isolation
 
-The same supervisor can take a fixed tuple of retained stream definitions
-for isolated qualification. No deployed entry point supplies it. With a
-retained scope, only that supervisor thread can enter `run_once`, even
-at startup. Maintenance begins the visit.
+The dedicated worker reads its fixed delivery scope once after database
+readiness and before worker registration. An ordinary enrollment, a
+source-only session or a layout without delivery receipts gives no
+retained authority. The existing producer gate still rejects retained
+activation. The positive path is qualified only in isolation.
+
+A reviewed retained declaration must match the original immutable
+successor contract and its closed predecessor. Check the reviewed
+session and lease against the terminal event, definition generation,
+source, series and delivery inputs. The original successor generation
+must still match. A missing receipt table for a declared stream, a
+changed binding or an unsupported producer blocks startup. A later
+collector pause changes its control generation and leaves the existing
+delivery promise intact. Current leases do not select the pending owner.
+
+After a future authorized handoff, restart the dedicated worker in its
+normal protected window to pick up the committed definition. A restart
+never issues a release. The worker resolves the actual pending session
+on every turn. With a retained scope, only that supervisor thread can
+enter `run_once`, even at startup. Maintenance begins the visit.
 
 After a committed page acknowledgement, verification or hidden staging
 step, one retained decision may run before the next fresh canonical plan.

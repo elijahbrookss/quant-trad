@@ -143,6 +143,40 @@ def test_retained_delivery_preserves_outputs_but_cannot_activate(storage, tmp_pa
                                 bounded_validation=False, stop_requested=lambda: False))
 
 
+def test_worker_scope_requires_a_committed_retained_handoff(storage, tmp_path, monkeypatch):
+    f = _enroll(storage, monkeypatch)
+    assert f.repo.retained_book_definitions() == ()
+    prior = f.claim = f.repo.claim_stream(definition_id=f.definition["id"], owner_id="book-fixture",
+                                          lease_seconds=600, bounded=False)
+    f.writer = collector._SessionEventWriter(f.repo, prior)
+    f.store = FilesystemRawArchiveObjectStore(tmp_path / "objects")
+    monkeypatch.setenv("MARKET_STRUCTURE_STORAGE_ROOT", str(tmp_path))
+    _capture(f, tmp_path, [SNAPSHOT, UPDATE], terminal=True)
+    with storage.database.session() as tx:
+        closing = tx.scalar(text("SELECT id FROM market.stream_session_events "
+                                 "WHERE event_type='book_segment_canonicalized'"))
+    (tmp_path/"spool").mkdir(exist_ok=True)
+    _cold(storage, f.store)
+    assert f.repo.retained_book_definitions() == ()
+    review = replace(_review(prior, f.definition["control_generation"]), delivery="retained")
+    # Model future producer availability only within this disposable fixture.
+    # Keep predecessor validation and the real atomic handoff unchanged.
+    with monkeypatch.context() as future:
+        matches = BookDeliveryRelease.releases
+        future.setattr(BookDeliveryRelease, "releases",
+                       lambda self, claim: matches(replace(self, delivery="source_only"), claim))
+        future.setattr(BookDeliveryRelease, "require_producer", lambda self: None)
+        f.repo.handoff_closed_book(prior, completion_id=closing, spool_root=tmp_path/"spool",
+                                   lease_seconds=600, release=review)
+        assert f.repo.retained_book_definitions() == (prior.definition_id,)
+        with storage.database.session() as tx:
+            tx.execute(text("UPDATE market.stream_definitions SET desired_state='paused', "
+                            "control_generation=control_generation+1 WHERE id=:d"), {"d": prior.definition_id})
+        assert f.repo.retained_book_definitions() == (prior.definition_id,)
+    with pytest.raises(ValueError, match="book_retained_delivery_unavailable"):
+        f.repo.retained_book_definitions()
+
+
 def test_closed_legacy_source_fenced_once(storage, tmp_path, monkeypatch):
     f = _enroll(storage, monkeypatch)
     f.claim = f.repo.claim_stream(definition_id=f.definition["id"], owner_id="book-fixture",
@@ -203,6 +237,7 @@ def test_closed_legacy_source_fenced_once(storage, tmp_path, monkeypatch):
     pending.rename(tmp_path/"withheld-fixture")
     f.claim = switch(closing)
     assert f.claim.segmented_book and prior.session_id != f.claim.session_id
+    assert f.repo.retained_book_definitions() == ()
     assert f.claim.lease_generation == prior.lease_generation + 1
     with pytest.raises(MarketStructureOwnershipError):
         switch(closing)

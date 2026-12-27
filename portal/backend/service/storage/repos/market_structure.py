@@ -5144,6 +5144,47 @@ class PostgresMarketStructureRepository:
         return publish_retained_input(db, storage_root=storage_root, day=day, session_id=session_id,
                                       manifest_id=manifest_id, storage_policy_witness=storage_policy_witness)
 
+    def retained_book_definitions(self) -> tuple[str, ...]:
+        """Recover reviewed delivery scope once at dedicated worker startup."""
+        from market_data.book_certification import book_contract
+
+        with db.session() as session:
+            # Older layouts may predate both handoff and receipt storage.
+            if not session.scalar(text("SELECT to_regclass('market.book_quote_decisions') IS NOT NULL")):
+                if session.scalar(text("""
+                    SELECT 1 FROM market.stream_definitions
+                    WHERE config->'book_delivery_release'->>'delivery'='retained' LIMIT 1
+                """)):
+                    raise ValueError("market_book_retained_receipts_missing")
+                return ()
+            # Only the first binding owns the reviewed legacy boundary. A
+            # later lease or collector pause cannot undo a delivery promise.
+            roots = session.execute(text("""
+                SELECT d.id AS definition_id,d.generation AS definition_generation,
+                       d.provider_product_id,d.series_id,d.contract_version,d.config,d.control_generation,
+                       b.contract,e.session_id AS prior_session,e.lease_generation AS prior_lease,
+                       b.source_id=d.source_id AND b.series_id=d.series_id AND b.session_id<>e.session_id
+                           AND upper(d.provider)='COINBASE' AND d.channels ? 'level2'
+                           AND e.definition_id=d.id AND e.event_type='book_segment_canonicalized'
+                           AND e.evidence @> '{"terminal": true}'::jsonb
+                           AND e.evidence ? 'book_ingest_commit_seq' AS fenced
+                FROM market.stream_definitions d
+                LEFT JOIN market.book_segment_sessions b ON b.definition_id=d.id AND b.predecessor IS NULL
+                LEFT JOIN market.stream_session_events e ON e.id=b.legacy_completion_id
+                WHERE d.config->'book_delivery_release'->>'delivery'='retained'
+                   OR b.contract->>'delivery'='retained'
+                ORDER BY d.id
+            """)).all()
+        for row in roots:
+            review = BookDeliveryRelease.active_for(row.config)
+            if (review.delivery != "retained" or not row.fenced or row.contract_version != L2_BOOK_FACT_VERSION
+                    or row.definition_generation != review.definition_generation + 1
+                    or row.control_generation < review.control_generation
+                    or (row.prior_session, row.prior_lease) != (review.session_id, review.lease_generation)
+                    or _json(row.contract) != _json(book_contract(row))):
+                raise ValueError("market_book_retained_handoff_mismatch")
+        return tuple(row.definition_id for row in roots)
+
     def next_book_quote_head(self, *, definition_id, verifier):
         """Find the oldest outstanding source since the last admitted handoff."""
         latest = self.latest_book_session(definition_id=definition_id)
