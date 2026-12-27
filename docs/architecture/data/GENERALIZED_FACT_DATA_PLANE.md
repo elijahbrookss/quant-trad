@@ -653,8 +653,12 @@ and the range cannot cross a page boundary. Each transaction then rechecks
 the retirement receipt and absence of the header, reads the same range
 afresh under the lock and matches each selected ID, day, position, series,
 revision and observation key digest. Any mismatch rolls back the batch.
-Only an empty day earns the completion receipt. Earlier commits survive
-interruption without a stored cursor. PostgreSQL can reuse freed identity space.
+A nonempty batch commits before the worker looks for the next ID. When
+the next selection finds no ID, the worker confirms absence again under
+both locks before recording completion. If that check times out, the
+worker retries on a later visit. Earlier deletions stay committed even
+when the day has no receipt yet. No cursor is needed. PostgreSQL can reuse
+freed identity space.
 Measure dropped partition blocks separately from identity cleanup.
 
 The executor starts with one identity. A full batch committed in under

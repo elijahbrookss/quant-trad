@@ -280,11 +280,30 @@ def test_cold_daily_retirement_publishes_and_prunes_exactly(storage, tmp_path, m
         block = candidates(session, day, 32)
         assert block.ids.count(None) == 1
         assert set(block.ids) == (set(identities) - {min(identities)}) | {None}
-    cleanup = prune_oldest_retired_identities(storage.database, deadline=lambda: None)
-    assert cleanup["day_complete"] and cleanup["rows_removed"] == len(identities) - 1
+    # A slow empty-day check must never roll back a successful deletion.
+    def slow_confirmation(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().startswith("SELECT id FROM market.fact_identities"):
+            return "SELECT 1 FROM pg_sleep(1.2)", {}
+        return statement, parameters
+
+    engine = storage.database._engine
+    event.listen(engine, "before_cursor_execute", slow_confirmation, retval=True)
+    try:
+        cleanup = prune_oldest_retired_identities(storage.database, deadline=lambda: None)
+        assert not cleanup["day_complete"] and cleanup["rows_removed"] == len(identities) - 1
+        with pytest.raises(DBAPIError) as timeout:
+            prune_oldest_retired_identities(storage.database, deadline=lambda: None)
+        assert timeout.value.orig.pgcode == "57014"
+    finally:
+        event.remove(engine, "before_cursor_execute", slow_confirmation)
+
     with storage.database.session() as session:
         assert candidates(session, day, 32) is None  # The next day still has a hot correction.
+        assert not session.scalar(text("SELECT EXISTS (SELECT FROM market.cold_fact_pruned_days WHERE storage_day=:day)"),
+                                  {"day": day})
         assert checkpoint_sources(session, archive.object_store) == expected
+    confirmed = prune_oldest_retired_identities(storage.database, deadline=lambda: None)
+    assert confirmed["day_complete"] and confirmed["rows_removed"] == 0
     assert prune_oldest_retired_identities(storage.database, deadline=lambda: None) is None
     assert any(record.revision == 3 for record in _read(storage))
     assert storage.repo.read_dataset_fact_revisions(dataset_id=frozen.dataset_id, series_id=storage.series_id) == before
