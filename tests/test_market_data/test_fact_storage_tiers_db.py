@@ -112,6 +112,26 @@ def test_clean_layout_is_admitted_after_restart(storage):
             session.execute(text("CREATE OR REPLACE VIEW market.fact_rows AS " + FACT_ROWS_VIEW_SELECT))
 
 
+def test_hot_reads_with_and_without_legacy_payload_index_keep_provenance_required(storage):
+    with storage.database.session() as session:
+        session.execute(text(
+            "CREATE INDEX ix_market_fact_payload_gin ON market.fact_hot_payloads "
+            "USING gin (payload jsonb_path_ops)"
+        ))
+        assert_fact_storage_contract(session.connection())
+    first = _ingest(storage)
+    original = _read(storage)[0]
+    with storage.database.session() as session:
+        session.execute(text("DROP INDEX market.ix_market_fact_payload_gin RESTRICT"))
+        assert_fact_storage_contract(session.connection())
+    assert _ingest(storage).noop_count == 1
+    assert _read(storage, as_of_commit_seq=first.max_commit_seq)[0] == original
+    with storage.database.session() as session:
+        session.execute(text("DROP INDEX market.ix_market_fact_provenance_gin RESTRICT"))
+        with pytest.raises(RuntimeError, match="ix_market_fact_provenance_gin"):
+            assert_fact_storage_contract(session.connection())
+
+
 def test_hot_history_preserves_identity_clocks_and_corrections_across_days(storage, monkeypatch):
     _placement(monkeypatch, storage.today - timedelta(days=2))
     first = _ingest(storage)
