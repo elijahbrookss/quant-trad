@@ -762,12 +762,15 @@ in the same visit. No checks or snapshots carry over with the hint.
 
 The automatic cold worker ends a visit on the last successful page
 verification or last hidden locator admission. Its existing bounded queue
-marks that committed step `whole_day_ready` for the next regular visit.
-A fresh plan rechecks eligibility before any whole-day work. The first step
-gets priority over optional identity cleanup for this visit only. Planning,
-fresh checks and handoff still share the ordinary limits. Failed and blocked
-days retain their cooldowns. The hint grants no authority and cannot make an
-oversized day fit.
+marks that committed step `whole_day_ready`. Only the oldest day due at
+visit start can take priority for a final page, hidden locator admission
+or book segment publication. Otherwise the earliest retry time wins, with
+storage day breaking ties. This keeps a chain of later days finishing
+pages from delaying an already due handoff. When selected, a whole-day
+hint gets a fresh plan and the first step before optional identity cleanup.
+Planning, fresh checks and handoff still share the ordinary limits.
+Failed and blocked days retain their cooldowns. The hint grants no
+authority and cannot make an oversized day fit.
 
 A process restart loses these hints deliberately and restarts the bounded scan
 from its oldest committed PostgreSQL progress, so it cannot lose durable work or
