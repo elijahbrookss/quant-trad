@@ -117,6 +117,22 @@ def _stable_hash(value: Mapping[str, Any]) -> str:
     return hashlib.sha256(_json(value).encode("utf-8")).hexdigest()
 
 
+def _session_event_material(
+    *, session_id: str, event_ordinal: int, connection_epoch: int, event_type: str,
+    occurred_at: datetime, reason: Optional[str], evidence: Optional[Mapping[str, Any]],
+) -> dict[str, Any]:
+    return {
+        "schema_version": "market.stream_session_event.v1",
+        "session_id": session_id,
+        "event_ordinal": int(event_ordinal),
+        "connection_epoch": int(connection_epoch),
+        "event_type": str(event_type),
+        "occurred_at": _utc(occurred_at).isoformat(),
+        "reason": reason,
+        "evidence": dict(evidence or {}),
+    }
+
+
 def _token_hash(value: str) -> str:
     return hashlib.sha256(str(value).encode("utf-8")).hexdigest()
 
@@ -1348,16 +1364,11 @@ class PostgresMarketStructureRepository:
         occurred = _utc(occurred_at)
         received = _utc(received_at or occurred)
         known_at = max(occurred, received)
-        material = {
-            "schema_version": "market.stream_session_event.v1",
-            "session_id": claim.session_id,
-            "event_ordinal": int(event_ordinal),
-            "connection_epoch": int(connection_epoch),
-            "event_type": str(event_type),
-            "occurred_at": occurred.isoformat(),
-            "reason": reason,
-            "evidence": dict(evidence or {}),
-        }
+        material = _session_event_material(
+            session_id=claim.session_id, event_ordinal=event_ordinal,
+            connection_epoch=connection_epoch, event_type=event_type,
+            occurred_at=occurred, reason=reason, evidence=evidence,
+        )
         evidence_hash = _stable_hash(material)
         event_id = _version_id("mse", material)
         with db.session() as session:
@@ -2250,6 +2261,45 @@ class PostgresMarketStructureRepository:
                 },
             )
         return event_id
+
+    def book_segment_publication(
+        self, *, definition_id: str, session_id: str, connection_epoch: int, spool_segment_id: str,
+    ) -> Optional[Mapping[str, Any]]:
+        """Read one unambiguous, content-checked capture receipt for replay."""
+        with db.session() as session:
+            rows = session.execute(
+                text(
+                    """
+                    SELECT e.*, m.id AS original_id, m.record_count AS original_count,
+                           m.content_fingerprint AS original_hash
+                    FROM market.stream_session_events e
+                    LEFT JOIN market.raw_archive_manifests m
+                      ON m.id = (e.evidence ->> 'manifest_id')
+                     AND m.definition_id = e.definition_id AND m.session_id = e.session_id
+                     AND m.connection_epoch = e.connection_epoch
+                     AND m.spool_segment_id = :spool_segment_id
+                    WHERE e.definition_id = :definition_id AND e.session_id = :session_id
+                      AND e.connection_epoch = :connection_epoch
+                      AND e.event_type = 'book_segment_canonicalized'
+                      AND e.evidence ->> 'spool_segment_id' = :spool_segment_id
+                    LIMIT 2
+                    """
+                ),
+                dict(definition_id=definition_id, session_id=session_id,
+                     connection_epoch=connection_epoch, spool_segment_id=spool_segment_id),
+            ).mappings().all()
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        material = _session_event_material(
+            session_id=session_id, event_ordinal=row["event_ordinal"],
+            connection_epoch=connection_epoch, event_type=row["event_type"],
+            occurred_at=row["occurred_at"], reason=row["reason"], evidence=row["evidence"],
+        )
+        digest = _stable_hash(material)
+        if row["evidence_hash"] != digest or row["id"] != f"mse_{digest}":
+            raise RuntimeError("market_book_replay_invalid: publication receipt mismatch")
+        return dict(row)
 
     def list_session_quality_events(
         self, *, definition_id: str, session_id: str

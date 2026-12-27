@@ -57,8 +57,7 @@ class _SafetyRepository:
         return []
 
 
-@pytest.mark.parametrize("with_trades", [False, True])
-def test_book_replay_initializes_trade_evidence_in_its_own_scope(tmp_path, monkeypatch, with_trades):
+def _book_replay_snapshot(tmp_path, monkeypatch, *, with_trades=False):
     from market_data.structure import RawStreamRecord
     at = datetime(2026, 8, 9, 12, 0, tzinfo=UTC)
     payload = {"channel": "l2_data", "timestamp": at.isoformat(), "sequence_num": 0,
@@ -92,7 +91,13 @@ def test_book_replay_initializes_trade_evidence_in_its_own_scope(tmp_path, monke
                                              "object_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}],
         list_session_quality_events=lambda **_: [], list_book_checkpoints=lambda **_: [],
         reconcile_book_replay=lambda **_: {"equal": True}, read_trades=read_trades)
-    service = MarketStructureService(repository=repository)
+    return MarketStructureService(repository=repository), raw, calls, at
+
+
+@pytest.mark.parametrize("with_trades", [False, True])
+def test_book_replay_initializes_trade_evidence_in_its_own_scope(tmp_path, monkeypatch, with_trades):
+    service, _, calls, at = _book_replay_snapshot(tmp_path, monkeypatch, with_trades=with_trades)
+    repository = service.repository
     report = service.replay_book_session(definition_id="definition", session_id="session", storage_root=tmp_path)
     assert report["snapshot_count"] == 1 and report["reconciliation"]["equal"] is True
     assert len(report["replay_fingerprint"]) == 64
@@ -102,6 +107,104 @@ def test_book_replay_initializes_trade_evidence_in_its_own_scope(tmp_path, monke
         repository.read_trades = lambda **_: []
         assert service.replay_book_session(definition_id="definition", session_id="session",
             storage_root=tmp_path)["replay_fingerprint"] != report["replay_fingerprint"]
+
+
+def test_book_replay_proves_open_terminal_second_and_checks_the_full_interval(tmp_path, monkeypatch):
+    from market_data.market_state import derive_book_features
+
+    service, raw, _, at = _book_replay_snapshot(tmp_path, monkeypatch)
+    monkeypatch.setattr(market_structure_module, "derive_book_features", derive_book_features)
+    args = dict(definition_id="definition", session_id="session", storage_root=tmp_path)
+    repo = service.repository
+    close = at + timedelta(seconds=1)
+    receipt = dict(
+        definition_id="definition", session_id="session", connection_epoch=0,
+        event_type="book_segment_canonicalized", event_ordinal=2, reason=None,
+        occurred_at=close - timedelta(microseconds=1),
+        original_id="original", original_count=1,
+        original_hash=market_structure_module.raw_archive_content_fingerprint(
+            raw_record_ids=[raw.raw_record_id], raw_frame_sha256=[raw.raw_frame_sha256],
+        ),
+        evidence=dict(terminal=True, spool_segment_id=raw.spool_segment_id,
+                      record_count=1, manifest_id="original"),
+    )
+    reads = []
+    def read(**query):
+        reads.append((query["start"], query["end"]))
+        return []
+
+    repo.read_bbo_features = repo.read_depth_features = read
+    repo.book_segment_publication = lambda **_: receipt
+    replay = service.replay_book_session(**args)
+    assert reads == [(at, close), (at, close)]
+    assert replay["features"] == {"bbo_count": 0, "depth_count": 0, "persisted_equal": True}
+    assert replay["final_state_hash"] and replay["snapshot_count"] == 1
+    for bad in (
+        None, {**receipt, "occurred_at": close},
+        {**receipt, "original_hash": "a" * 64}, {**receipt, "original_id": None},
+        {**receipt, "original_count": 2},
+        {**receipt, "occurred_at": at - timedelta(microseconds=1)},
+        *({**receipt, "evidence": {**receipt["evidence"], **changes}} for changes in
+          ({"terminal": False}, {"record_count": 2}, {"manifest_id": "unknown"},
+           {"spool_segment_id": "different"})),
+    ):
+        repo.book_segment_publication = lambda bad=bad, **_: bad
+        with pytest.raises(RuntimeError, match="persisted features differ"):
+            service.replay_book_session(**args)
+
+    repo.book_segment_publication = lambda **_: receipt
+    for name in ("read_depth_features", "read_bbo_features"):
+        setattr(repo, name, lambda **_: [SimpleNamespace(material_hash="unexpected")])
+        with pytest.raises(RuntimeError, match="persisted features differ"):
+            service.replay_book_session(**args)
+        setattr(repo, name, read)
+
+
+@pytest.mark.parametrize("classification, ordinal, valid", [
+    ("heartbeat_gap", 0, True),
+    ("disconnect", 1, False),
+    ("collector_restart_gap", 1, False),
+])
+def test_book_replay_orders_transport_at_the_stored_event_position(
+    tmp_path, monkeypatch, classification, ordinal, valid
+):
+    service, raw, _, at = _book_replay_snapshot(tmp_path, monkeypatch)
+    evidence = {"restart_recovery": True} if classification == "collector_restart_gap" else {}
+    position = BookSourcePosition(
+        definition_id="definition", session_id="session", connection_epoch=0,
+        provider_product_id="BTC-USD", provider_sequence_num=0,
+        receive_ordinal=1, event_ordinal=ordinal,
+    )
+    gap = market_structure_module.BookQualityEvidence(
+        classification=classification, reason="test gap", position=position,
+        known_at=at, raw_record_id=raw.raw_record_id, invalidating=True, evidence=evidence,
+    )
+    row = dict(
+        classification=classification, reason=gap.reason, known_at=at, detected_at=at,
+        raw_record_id=gap.raw_record_id, connection_epoch=0, receive_ordinal=1, sequence_after=0,
+        evidence_hash=hashlib.sha256(gap.evidence_hash.encode()).hexdigest(),
+        evidence={**evidence, "event_ordinal": ordinal, "book_quality_evidence_hash": gap.evidence_hash},
+    )
+    row["id"] = f"msq_{row['evidence_hash']}"
+    service.repository.list_session_quality_events = lambda **_: [row]
+    args = dict(definition_id="definition", session_id="session", storage_root=tmp_path)
+    replay = service.replay_book_session(**args)
+    assert replay["snapshot_count"] == replay["transport_invalidation_count"] == 1
+    assert (replay["final_state_hash"] is not None) is valid
+    assert service.replay_book_session(**args) == replay
+    if classification == "collector_restart_gap":
+        for changes in (
+            {"raw_record_id": "other"},
+            {"id": "msq_wrong"},
+            {"evidence_hash": "0" * 64},
+            {"detected_at": at + timedelta(seconds=1)},
+            {"receive_ordinal": 2},
+            {"evidence": {**row["evidence"], "event_ordinal": 0}},
+            {"evidence": {**row["evidence"], "book_quality_evidence_hash": "0" * 64}},
+        ):
+            service.repository.list_session_quality_events = lambda changes=changes, **_: [{**row, **changes}]
+            with pytest.raises(RuntimeError, match="market_book_replay_invalid: restart"):
+                service.replay_book_session(**args)
 
 
 def test_pair_materialization_does_not_execute_book_replay_locals(monkeypatch):
