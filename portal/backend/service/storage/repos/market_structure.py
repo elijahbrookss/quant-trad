@@ -117,6 +117,44 @@ def _stable_hash(value: Mapping[str, Any]) -> str:
     return hashlib.sha256(_json(value).encode("utf-8")).hexdigest()
 
 
+def _session_event_material(
+    *, session_id: str, event_ordinal: int, connection_epoch: int, event_type: str,
+    occurred_at: datetime, reason: Optional[str], evidence: Optional[Mapping[str, Any]],
+) -> dict[str, Any]:
+    return {
+        "schema_version": "market.stream_session_event.v1",
+        "session_id": session_id,
+        "event_ordinal": int(event_ordinal),
+        "connection_epoch": int(connection_epoch),
+        "event_type": str(event_type),
+        "occurred_at": _utc(occurred_at).isoformat(),
+        "reason": reason,
+        "evidence": dict(evidence or {}),
+    }
+
+
+def stream_quality_event_hash(
+    *, session_id: str, product_id: str, channel: str, receive_ordinal: int,
+    classification: str, reason: str, sequence_before: Optional[int],
+    sequence_after: Optional[int], raw_record_id: Optional[str],
+    evidence: Optional[Mapping[str, Any]],
+) -> str:
+    material = {
+        "schema_version": "market.stream_quality_event.v1",
+        "session_id": session_id,
+        "product_id": product_id,
+        "channel": channel,
+        "receive_ordinal": int(receive_ordinal),
+        "classification": classification,
+        "reason": reason,
+        "sequence_before": sequence_before,
+        "sequence_after": sequence_after,
+        "raw_record_id": raw_record_id,
+        "evidence": dict(evidence or {}),
+    }
+    return _stable_hash(material)
+
+
 def _token_hash(value: str) -> str:
     return hashlib.sha256(str(value).encode("utf-8")).hexdigest()
 
@@ -1348,16 +1386,11 @@ class PostgresMarketStructureRepository:
         occurred = _utc(occurred_at)
         received = _utc(received_at or occurred)
         known_at = max(occurred, received)
-        material = {
-            "schema_version": "market.stream_session_event.v1",
-            "session_id": claim.session_id,
-            "event_ordinal": int(event_ordinal),
-            "connection_epoch": int(connection_epoch),
-            "event_type": str(event_type),
-            "occurred_at": occurred.isoformat(),
-            "reason": reason,
-            "evidence": dict(evidence or {}),
-        }
+        material = _session_event_material(
+            session_id=claim.session_id, event_ordinal=event_ordinal,
+            connection_epoch=connection_epoch, event_type=event_type,
+            occurred_at=occurred, reason=reason, evidence=evidence,
+        )
         evidence_hash = _stable_hash(material)
         event_id = _version_id("mse", material)
         with db.session() as session:
@@ -2190,21 +2223,13 @@ class PostgresMarketStructureRepository:
     ) -> str:
         normalized = normalize_stream_quality_classification(classification)
         detected = _utc(detected_at)
-        material = {
-            "schema_version": "market.stream_quality_event.v1",
-            "session_id": claim.session_id,
-            "product_id": claim.provider_product_id,
-            "channel": channel,
-            "receive_ordinal": int(receive_ordinal),
-            "classification": normalized,
-            "reason": reason,
-            "sequence_before": sequence_before,
-            "sequence_after": sequence_after,
-            "raw_record_id": raw_record_id,
-            "evidence": dict(evidence or {}),
-        }
-        evidence_hash = _stable_hash(material)
-        event_id = _version_id("msq", material)
+        evidence_hash = stream_quality_event_hash(
+            session_id=claim.session_id, product_id=claim.provider_product_id,
+            channel=channel, receive_ordinal=receive_ordinal, classification=normalized,
+            reason=reason, sequence_before=sequence_before, sequence_after=sequence_after,
+            raw_record_id=raw_record_id, evidence=evidence,
+        )
+        event_id = f"msq_{evidence_hash}"
         with db.session() as session:
             self._require_fence(session, claim)
             session.execute(
@@ -2250,6 +2275,45 @@ class PostgresMarketStructureRepository:
                 },
             )
         return event_id
+
+    def book_segment_publication(
+        self, *, definition_id: str, session_id: str, connection_epoch: int, spool_segment_id: str,
+    ) -> Optional[Mapping[str, Any]]:
+        """Read one unambiguous, content-checked capture receipt for replay."""
+        with db.session() as session:
+            rows = session.execute(
+                text(
+                    """
+                    SELECT e.*, m.id AS original_id, m.record_count AS original_count,
+                           m.content_fingerprint AS original_hash
+                    FROM market.stream_session_events e
+                    LEFT JOIN market.raw_archive_manifests m
+                      ON m.id = (e.evidence ->> 'manifest_id')
+                     AND m.definition_id = e.definition_id AND m.session_id = e.session_id
+                     AND m.connection_epoch = e.connection_epoch
+                     AND m.spool_segment_id = :spool_segment_id
+                    WHERE e.definition_id = :definition_id AND e.session_id = :session_id
+                      AND e.connection_epoch = :connection_epoch
+                      AND e.event_type = 'book_segment_canonicalized'
+                      AND e.evidence ->> 'spool_segment_id' = :spool_segment_id
+                    LIMIT 2
+                    """
+                ),
+                dict(definition_id=definition_id, session_id=session_id,
+                     connection_epoch=connection_epoch, spool_segment_id=spool_segment_id),
+            ).mappings().all()
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        material = _session_event_material(
+            session_id=session_id, event_ordinal=row["event_ordinal"],
+            connection_epoch=connection_epoch, event_type=row["event_type"],
+            occurred_at=row["occurred_at"], reason=row["reason"], evidence=row["evidence"],
+        )
+        digest = _stable_hash(material)
+        if row["evidence_hash"] != digest or row["id"] != f"mse_{digest}":
+            raise RuntimeError("market_book_replay_invalid: publication receipt mismatch")
+        return dict(row)
 
     def list_session_quality_events(
         self, *, definition_id: str, session_id: str
@@ -3196,8 +3260,29 @@ class PostgresMarketStructureRepository:
         snapshot_ids: Sequence[str],
         batch_ids: Sequence[str],
         final_state_hash: Optional[str],
+        restart_closures: Sequence[BookValidityIntervalVersion] = (),
     ) -> dict[str, Any]:
         with market_storage_lifecycle_repository.dataset_snapshot_session(database=db) as session:
+            # Neither v1 quality identity includes time. A retry after the
+            # validity commit must not shift a previously recorded closure.
+            if restart_closures:
+                expected = {
+                    v.version_id: (v.interval_id, v.closing_quality_hash, v.known_at,
+                                   v.closing_effective_at, v.closing_position.connection_epoch,
+                                   v.closing_position.receive_ordinal, v.closing_position.event_ordinal,
+                                   v.closing_position.provider_sequence_num, v.last_state_hash)
+                    for v in restart_closures
+                }
+                stored = session.execute(text("""
+                    SELECT id, interval_id, closing_quality_hash, known_at, closing_effective_at,
+                           closing_connection_epoch, closing_receive_ordinal, closing_event_ordinal,
+                           closing_sequence_num, last_state_hash
+                    FROM market.book_validity_interval_versions
+                    WHERE id = ANY(:ids) AND status = 'closed_invalidated'
+                      AND opening_session_id = :session_id AND closing_session_id = :session_id
+                """), {"ids": list(expected), "session_id": session_id})
+                if {row[0]: tuple(row[1:]) for row in stored} != expected:
+                    raise RuntimeError("market_book_replay_reconciliation_failed: restart closure mismatch")
             ordered = {"snapshot": [], "update": []}
             terminal = None
             claimed = {}

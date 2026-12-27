@@ -124,6 +124,15 @@ SHA-256, reconstructs typed facts, reconciles their IDs with PostgreSQL, then
 verifies checkpoint object bytes and applies only later deltas. No provider is
 called.
 
+Within one received frame, replay applies transport invalidations in stored
+event order. A gap at the same position precedes the market event. A later
+disconnect or recovery gap invalidates the book after the last accepted event.
+A restart gap must match its original raw record and typed quality evidence.
+When a restart closes a valid interval, replay matches the recorded closure
+position, quality, last state, effective time and knowledge time inside the
+same reconciliation transaction. The two quality identities omit clocks.
+A missing or inconsistent restart witness stops replay.
+
 Compaction requires an explicit set of at least two contiguous active manifests
 from one definition, source session, and connection epoch. It verifies every
 source checksum, writes a new immutable object, proves the exact ordered raw
