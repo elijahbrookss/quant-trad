@@ -324,3 +324,145 @@ def test_supervisor_successful_recovery_clears_prior_runtime_failure():
         supervisor.stop(timeout_seconds=3)
     assert supervisor.snapshot()["state"] == "stopped"
     assert "supported" not in supervisor.snapshot()["errors"]
+
+
+@pytest.mark.parametrize("generation_changed", [False, True])
+def test_supervisor_samples_current_writer_then_latches_and_drains(
+    tmp_path, monkeypatch, generation_changed,
+):
+    from market_data.archive import SpoolBacklogTracker
+    from portal.backend.service.market import collector_safety, collector_supervisor
+    from portal.backend.service.market.continuous_stream_collector import _LIVE_SPOOL
+
+    archive = tmp_path / "archive"
+    working = tmp_path / "work"
+    monkeypatch.setenv("MARKET_STRUCTURE_WORKING_ROOT", str(working))
+    monkeypatch.setattr(collector_supervisor, "DEFAULT_STORAGE_ROOT", archive)
+    scan_threads = []
+    scan = collector_safety.spool_backlog_bytes
+
+    def record_scan(*args, **kwargs):
+        scan_threads.append(threading.get_ident())
+        return scan(*args, **kwargs)
+
+    monkeypatch.setattr(collector_safety, "spool_backlog_bytes", record_scan)
+    tail = working / "spool/supported/segment.sealed"
+
+    class _Writer(_Adapter):
+        drained = False
+
+        async def run(self, **kwargs):
+            tail.parent.mkdir(parents=True)
+            if generation_changed:
+                # The prior generation saw no files. Its count must not qualify its successor.
+                tracker = SpoolBacklogTracker.from_disk(
+                    root=working / "spool", definition_id="supported",
+                )
+                definition["control_generation"] += 1
+            tail.write_bytes(b"x" * 950)
+            if not generation_changed:
+                tracker = SpoolBacklogTracker.from_disk(
+                    root=working / "spool", definition_id="supported",
+                )
+            token = _LIVE_SPOOL.set((asyncio.current_task(), tracker))
+            try:
+                result = await super().run(**kwargs)
+                self.drained = True
+                return result
+            finally:
+                _LIVE_SPOOL.reset(token)
+
+    writer = _Writer()
+    repository = _Repository()
+    definition = repository.list_stream_definitions()[0]
+    monkeypatch.setattr(repository, "list_stream_definitions", lambda: [definition])
+    operations = _OperationsRepository()
+    supervisor = ContinuousCollectorSupervisor(
+        owner_id="test-worker", repository=repository, operations_repository=operations,
+        registry=CollectorAdapterRegistry((writer,)), poll_seconds=0.02,
+    )
+
+    async def supervise():
+        task = asyncio.create_task(supervisor._run())
+        try:
+            while not writer.drained:
+                await asyncio.sleep(0.01)
+        finally:
+            supervisor._stop.set()
+            await task
+
+    asyncio.run(asyncio.wait_for(supervise(), timeout=3))
+    assert len(scan_threads) == (2 if generation_changed else 1)
+    assert threading.get_ident() not in scan_threads
+    assert repository.safety_events[0]["event_type"] == "halted"
+    assert repository.safety_events[0]["reason"] == "spool_utilization_critical"
+    assert operations.actions[0]["action"].value == "pause"
+    assert writer.drained and tail.read_bytes() == b"x" * 950
+
+
+def test_missing_spool_defers_admission_without_persistent_pause(tmp_path, monkeypatch):
+    from portal.backend.service.market import collector_supervisor
+
+    working = tmp_path / "working"
+    monkeypatch.setenv("MARKET_STRUCTURE_WORKING_ROOT", str(working))
+    monkeypatch.setattr(collector_supervisor, "DEFAULT_STORAGE_ROOT", tmp_path)
+    # A file occupies the expected spool directory for the first poll only.
+    working.mkdir()
+    blocked = working / "spool"
+    blocked.write_bytes(b"preserve")
+    repository = _Repository()
+    definition = repository.list_stream_definitions()[0]
+    operations = _OperationsRepository()
+    passes = []
+
+    def definitions():
+        passes.append(1)
+        if len(passes) == 2:
+            blocked.rename(working / "retained")
+        return [definition]
+
+    monkeypatch.setattr(repository, "list_stream_definitions", definitions)
+
+    class _Start(_Adapter):
+        async def run(self, **kwargs):
+            self.started_on_pass = len(passes)
+            supervisor._stop.set()
+            return await super().run(**kwargs)
+
+    writer = _Start()
+    supervisor = ContinuousCollectorSupervisor(
+        owner_id="worker", repository=repository, operations_repository=operations,
+        registry=CollectorAdapterRegistry((writer,)), poll_seconds=0.02,
+    )
+    asyncio.run(asyncio.wait_for(supervisor._run(), timeout=3))
+    assert writer.started_on_pass == 2
+    assert not operations.actions and not repository.safety_events
+    assert (working / "retained").read_bytes() == b"preserve"
+
+
+def test_shutdown_during_off_loop_safety_read_prevents_actions_and_new_tasks(tmp_path, monkeypatch):
+    from portal.backend.service.market import collector_safety, collector_supervisor
+
+    monkeypatch.setattr(collector_supervisor, "DEFAULT_STORAGE_ROOT", tmp_path)
+    repository = _Repository()
+    operations = _OperationsRepository()
+    started = []
+
+    class _Start(_Adapter):
+        async def run(self, **kwargs):
+            started.append(kwargs["definition_id"])
+            return await super().run(**kwargs)
+
+    def stop_on_second(_root, *, definition_id):
+        if definition_id == "unsupported":
+            supervisor._stop.set()
+            return 1024
+        return 0
+
+    supervisor = ContinuousCollectorSupervisor(
+        owner_id="worker", repository=repository, operations_repository=operations,
+        registry=CollectorAdapterRegistry((_Start(),)), poll_seconds=0.02,
+    )
+    monkeypatch.setattr(collector_safety, "spool_backlog_bytes", stop_on_second)
+    asyncio.run(asyncio.wait_for(supervisor._run(), timeout=3))
+    assert not operations.actions and not repository.safety_events and not started

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 from dataclasses import dataclass
@@ -9,7 +10,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Mapping
 
-from market_data.archive import spool_backlog_bytes
+from core.storage_mounts import StorageMountError, configured_working_root
+from market_data.archive import (
+    SpoolBacklogTracker,
+    checked_spool_directory,
+    spool_backlog_bytes,
+)
 from market_data.stream_enrollment import (
     QUALIFICATION_EVIDENCE_VERSION,
     CollectorSafetyPolicy,
@@ -17,6 +23,8 @@ from market_data.stream_enrollment import (
 )
 
 from ..storage.repos.market_structure import PostgresMarketStructureRepository
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -32,6 +40,7 @@ def evaluate_collector_safety(
     repository: PostgresMarketStructureRepository,
     adapter_supported: bool,
     storage_root: Path,
+    tracker: SpoolBacklogTracker | None = None,
 ) -> tuple[QualificationEvidence, SafetyEvaluation]:
     config = dict(definition.get("config") or {})
     fleet_id = str(config.get("fleet_id") or "").strip()
@@ -39,12 +48,25 @@ def evaluate_collector_safety(
         raise ValueError("collector_qualification_invalid: fleet_id is absent")
     policy = CollectorSafetyPolicy.from_dict(config.get("safety_policy") or {})
     definition_id = str(definition["id"])
-    spool_root = storage_root / "spool"
     storage_root.mkdir(parents=True, exist_ok=True)
     usage = shutil.disk_usage(storage_root)
-    spool_bytes = spool_backlog_bytes(spool_root, definition_id=definition_id)
+    spool_root = configured_working_root(storage_root).expanduser() / "spool"
+    spool_bytes = None
+    try:
+        if tracker is None:
+            spool_bytes = spool_backlog_bytes(spool_root, definition_id=definition_id)
+        elif tracker.owns(root=spool_root, definition_id=definition_id):
+            directory = checked_spool_directory(spool_root, definition_id=definition_id)
+            spool_bytes = tracker.confirmed_bytes
+            if directory is None and spool_bytes:
+                spool_bytes = None
+    except (StorageMountError, OSError) as exc:
+        logger.error(
+            "spool_measurement_unavailable | definition_id=%s error=%s",
+            definition_id, exc,
+        )
     max_spool_bytes = int(definition["max_spool_bytes"])
-    spool_ratio = spool_bytes / max_spool_bytes
+    spool_ratio = spool_bytes / max_spool_bytes if spool_bytes is not None else None
     growth = repository.stream_storage_growth(definition_id=definition_id)
     bytes_per_hour = float(growth["bytes_per_hour"])
     projected_exhaustion_hours = (
@@ -72,7 +94,7 @@ def evaluate_collector_safety(
         reasons.append("storage_not_writable")
     if usage.free <= policy.critical_free_bytes:
         reasons.append("filesystem_free_bytes_critical")
-    if spool_ratio >= policy.critical_spool_ratio:
+    if spool_ratio is not None and spool_ratio >= policy.critical_spool_ratio:
         reasons.append("spool_utilization_critical")
     if (
         projected_exhaustion_hours is not None
@@ -86,7 +108,7 @@ def evaluate_collector_safety(
     warning_reasons: list[str] = []
     if usage.free <= policy.warning_free_bytes:
         warning_reasons.append("filesystem_free_bytes_warning")
-    if spool_ratio >= policy.warning_spool_ratio:
+    if spool_ratio is not None and spool_ratio >= policy.warning_spool_ratio:
         warning_reasons.append("spool_utilization_warning")
     if (
         projected_exhaustion_hours is not None
@@ -114,6 +136,13 @@ def evaluate_collector_safety(
         ],
         "policy_hash": policy.policy_hash,
     }
+    measured_reasons = tuple(sorted(reasons or warning_reasons))
+    if spool_bytes is None:
+        # Withhold admission on unknown evidence without inventing a
+        # threshold breach. Independent measured warnings/halts still apply.
+        reasons.append("spool_measurement_unavailable")
+        if severity == "healthy":
+            severity = "unavailable"
     qualification = QualificationEvidence(
         schema_version=QUALIFICATION_EVIDENCE_VERSION,
         definition_id=definition_id,
@@ -131,7 +160,7 @@ def evaluate_collector_safety(
     )
     return qualification, SafetyEvaluation(
         severity=severity,
-        reasons=tuple(sorted(reasons or warning_reasons)),
+        reasons=measured_reasons or qualification.reasons,
         evidence=evidence,
     )
 

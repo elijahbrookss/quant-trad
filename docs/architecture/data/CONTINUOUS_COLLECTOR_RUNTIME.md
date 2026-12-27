@@ -508,6 +508,17 @@ support, exact product registration, writable storage, actual filesystem free
 bytes, current spool utilization, and applicable persistent latches. Operators
 do not supply an optimistic storage budget to make a stream eligible.
 
+Free bytes and projected archive growth refer to the archive filesystem.
+Spool utilization counts the stream's open and sealed bytes under its configured
+working root, which defaults to the archive root. The supervisor reads the
+current writer's reconciled byte count for the same definition and control
+generation. Without a confirmed count it measures the files off the capture
+loop. A failed scan never replaces tracked bytes. If the working mount or a
+measurement is unavailable, the stream drains or waits for fresh qualification
+on the next pass. Unknown bytes alone do not create or clear a persistent halt.
+Measured warnings and critical thresholds still apply. The writer still checks
+capacity before every append and requires reconciliation after uncertain writes.
+
 Warning thresholds append immutable safety evidence and trigger Grafana without
 stopping collection. Critical thresholds append evidence, latch the stream,
 disable desired work, and let the normal collector shutdown drain archives and

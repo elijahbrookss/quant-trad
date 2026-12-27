@@ -426,7 +426,7 @@ def test_incremental_spool_backlog_tracks_append_seal_and_acknowledged_discard(
     assert tracker.current_bytes == segment.open_path.stat().st_size
 
     segment.seal()
-    assert tracker.current_bytes == segment.sealed_path.stat().st_size
+    assert tracker.current_bytes == tracker.confirmed_bytes == segment.sealed_path.stat().st_size
     segment.mark_database_acknowledged(
         manifest_id="manifest-a",
         object_key="raw/example.parquet",
@@ -434,7 +434,7 @@ def test_incremental_spool_backlog_tracks_append_seal_and_acknowledged_discard(
     )
     segment.discard_acknowledged_spool()
 
-    assert tracker.current_bytes == 0
+    assert tracker.current_bytes == tracker.confirmed_bytes == 0
     assert not segment.sealed_path.exists()
     assert not segment.ack_path.exists()
 
@@ -456,10 +456,10 @@ def test_incremental_capacity_check_never_walks_the_spool_tree_per_frame(
         backlog_tracker=tracker,
     )
 
-    def _unexpected_tree_walk(_self, _pattern):
+    def _unexpected_tree_walk(_path):
         raise AssertionError("capacity check traversed historical spool paths")
 
-    monkeypatch.setattr(Path, "rglob", _unexpected_tree_walk)
+    monkeypatch.setattr(archive_module.os, "scandir", _unexpected_tree_walk)
     tracker.require_capacity(
         max_backlog_bytes=1024**2,
         next_frame_bytes=4096,
@@ -516,7 +516,7 @@ def test_spool_reconciliation_does_not_overwrite_concurrent_mutations(
     result = tracker.reconcile()
 
     assert result.applied is False
-    assert tracker.current_bytes == segment.current_bytes
+    assert tracker.current_bytes == tracker.confirmed_bytes == segment.current_bytes
 
 
 def test_verified_object_deletion_requires_matching_evidence(tmp_path: Path) -> None:
@@ -551,3 +551,51 @@ def test_verified_object_deletion_requires_matching_evidence(tmp_path: Path) -> 
     )
     assert recovered.already_absent is True
     assert recovered.byte_count == 0
+
+
+def test_spool_rename_during_scan_cannot_erase_the_segment(tmp_path, monkeypatch):
+    root = tmp_path / "spool"
+    tracker = SpoolBacklogTracker.from_disk(root=root, definition_id="stream")
+    segment = DurableRawSpoolSegment(
+        root=root, definition_id="stream", session_id="session", connection_epoch=0,
+        backlog_tracker=tracker,
+    )
+    segment.append(_record(segment, 1))
+
+    def overlap(*_args, **_kwargs):
+        # A walk listed the old name but could not stat it after the rename.
+        segment.seal()
+        return 0
+
+    with monkeypatch.context() as m:
+        m.setattr(archive_module, "spool_backlog_bytes", overlap)
+        assert not tracker.reconcile().applied
+    assert tracker.confirmed_bytes == segment.sealed_path.stat().st_size
+    segment.mark_database_acknowledged(
+        manifest_id="manifest-a", object_key="raw/example.parquet", object_sha256="a" * 64,
+    )
+    segment.discard_acknowledged_spool()
+    assert tracker.confirmed_bytes == 0
+
+
+def test_failed_seal_sync_requires_reconciliation_and_preserves_data(tmp_path, monkeypatch):
+    tracker = SpoolBacklogTracker.from_disk(root=tmp_path, definition_id="stream")
+    segment = DurableRawSpoolSegment(
+        root=tmp_path, definition_id="stream", session_id="session", connection_epoch=0,
+        backlog_tracker=tracker,
+    )
+    segment.append(_record(segment, 1))
+    expected = segment.open_path.read_bytes()
+
+    def failed_sync(_directory):
+        raise OSError("injected directory sync failure")
+
+    with monkeypatch.context() as m:
+        m.setattr(archive_module, "_fsync_directory", failed_sync)
+        with pytest.raises(OSError, match="sync failure"):
+            segment.seal()
+    assert tracker.confirmed_bytes is None
+    with pytest.raises(RuntimeError, match="accounting_uncertain"):
+        tracker.require_capacity(max_backlog_bytes=1024**2, next_frame_bytes=1)
+    assert segment.sealed_path.read_bytes() == expected
+    assert tracker.reconcile().applied and tracker.confirmed_bytes == len(expected)

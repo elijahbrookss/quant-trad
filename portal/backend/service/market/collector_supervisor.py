@@ -21,11 +21,12 @@ from ..storage.repos.collector_operations import (
     PostgresCollectorOperationsRepository,
     collector_operations_repository,
 )
-from .continuous_stream_collector import DEFAULT_STORAGE_ROOT
 from .continuous_stream_collector import (
+    DEFAULT_STORAGE_ROOT,
     CoinbaseContinuousTransportAdapter,
     CoinbaseLevel2BookProjectionAdapter,
     CoinbaseMarketTradeProjectionAdapter,
+    live_spool_tracker,
 )
 from .continuous_stream_runtime import (
     ContinuousStreamRuntime,
@@ -329,12 +330,33 @@ class ContinuousCollectorSupervisor:
                     self.registry.resolve(definition)
                 except ValueError:
                     adapter_supported = False
-                qualification, safety = evaluate_collector_safety(
+                state = tasks.get(definition_id)
+                tracker = None
+                generation = int(definition.get("control_generation") or 0)
+                if (
+                    state is not None
+                    and not state.stop_event.is_set()
+                    and state.control_generation == generation
+                ):
+                    tracker = live_spool_tracker(state.task)
+                checks = dict(
                     definition=definition,
                     repository=self.repository,
                     adapter_supported=adapter_supported,
                     storage_root=DEFAULT_STORAGE_ROOT,
                 )
+                if tracker is None or tracker.confirmed_bytes is None:
+                    # Scan off the capture loop when there is no authoritative count.
+                    # This does not clear the writer's own reconciliation requirement.
+                    qualification, safety = await asyncio.to_thread(
+                        evaluate_collector_safety, **checks
+                    )
+                else:
+                    qualification, safety = evaluate_collector_safety(
+                        **checks, tracker=tracker
+                    )
+                if self._stop.is_set():
+                    break
                 if safety.severity == "warning":
                     window = int(now.timestamp()) // 300
                     reason_key = ",".join(safety.reasons)
@@ -353,8 +375,11 @@ class ContinuousCollectorSupervisor:
                         evidence=safety.evidence,
                     )
                 if not qualification.qualified:
-                    if "safety_halt_active" not in qualification.reasons:
-                        reason_key = ",".join(qualification.reasons)
+                    if (
+                        safety.severity == "critical"
+                        and "safety_halt_active" not in qualification.reasons
+                    ):
+                        reason_key = ",".join(safety.reasons)
                         request_digest = hashlib.sha256(
                             (
                                 f"{definition_id}:{qualification.policy_hash}:"
@@ -390,10 +415,7 @@ class ContinuousCollectorSupervisor:
                         + ",".join(qualification.reasons)
                     )
                     continue
-                desired[definition_id] = (
-                    definition,
-                    int(definition.get("control_generation") or 0),
-                )
+                desired[definition_id] = (definition, generation)
 
             for definition_id, state in list(tasks.items()):
                 desired_item = desired.get(definition_id)
@@ -403,6 +425,7 @@ class ContinuousCollectorSupervisor:
                 )
                 expected_stop = bool(
                     desired_item is None or changed or self._stop.is_set()
+                    or state.stop_event.is_set()
                 )
                 if expected_stop:
                     state.stop_event.set()
@@ -470,6 +493,8 @@ class ContinuousCollectorSupervisor:
                 del tasks[definition_id]
 
             for definition_id, (definition, control_generation) in desired.items():
+                if self._stop.is_set():
+                    break
                 if definition_id in tasks or definition_id in completed_this_pass:
                     continue
                 if time.monotonic() < restart_after.get(definition_id, 0.0):
