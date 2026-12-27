@@ -926,7 +926,9 @@ class CanonicalFactRetentionExecutor:
                 candidates = [
                     candidate for candidate in candidates
                     if date.fromisoformat(candidate["storage_day"]) not in self._retry_states
-                    or date.fromisoformat(candidate["storage_day"]) == retry_day
+                    # Cleanup can wrap the scan. Only keep working on the
+                    # selected day if its last step actually succeeded.
+                    or (retry_followthrough and date.fromisoformat(candidate["storage_day"]) == retry_day)
                 ]
             if not candidates:
                 next_day = plan["next_after_storage_day"]
@@ -987,7 +989,12 @@ class CanonicalFactRetentionExecutor:
                 observe(stage="step_finished", completed_steps=len(outcomes),
                         storage_day=day.isoformat(), action=item["action"],
                         status=result.get("status"))
-                if result["status"] in {"cold_page_admitted", "book_segments_published"}:
+                # A later day cannot retire before this one. Put actual
+                # verification progress back behind retries due at visit end.
+                # Only hidden admission and final-page work get priority.
+                if result["status"] in {"cold_page_admitted", "book_segments_published"} or (
+                        cold_cleanup and result["status"] == "page_verified"
+                        and item["storage_day"] == plan.get("oldest_header_day")):
                     staged_day, staging_reason = day, result["status"]
                 if cold_cleanup and result["status"] == "page_acknowledged":
                     # One extra turn can reuse the same raw/checkpoint working
