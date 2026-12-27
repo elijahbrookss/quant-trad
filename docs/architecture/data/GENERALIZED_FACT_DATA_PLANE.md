@@ -226,7 +226,19 @@ provider evidence.
 
 Every Fact is addressable by series, observation time/key, revision, known-at,
 commit sequence, source, schema, and state through relational columns and
-B-tree indexes. Payload/provenance GIN indexes support bounded inspection.
+B-tree indexes. Hot material witnesses and lifecycle holds also need the
+provenance GIN index. QT reads the payload from the selected rows and uses
+specific expression indexes for numeric and funding queries. Generic JSON
+containment on the payload has no fast lookup guarantee. Bound any such
+inspection by day and series.
+
+New partitions inherit the parent's indexes. An existing layout may still
+include `ix_market_fact_payload_gin`. Startup accepts either layout and never
+changes it. Retiring this optional index requires a separately reviewed
+operator change after all readers, writers, maintenance and the rollback
+release accept its absence. Preserve the provenance index and every key,
+check and trigger. Older binaries that require the optional index cannot
+restart against the smaller layout until the index is rebuilt and verified.
 
 Two lineage lookups are explicit hot paths rather than generic JSON
 inspection. Exact material witnesses use the `(series_id, material_hash)`
