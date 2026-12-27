@@ -2237,6 +2237,7 @@ class ContinuousStreamRuntime:
         response_facts = ()
         feature_inserted = 0
         feature_noop = 0
+        book_features_computed_at = None
         if valid_states:
             required = (
                 "bbo_series_id",
@@ -2257,12 +2258,13 @@ class ContinuousStreamRuntime:
                 quote_currency=str(config.get("quote_currency") or ""),
                 contract_size=config.get("contract_size"),
             )
+            book_features_computed_at = datetime.now(UTC)
             bbo_facts, depth_facts = derive_book_features(
                 valid_states,
                 contract=valuation,
                 bbo_series_id=int(config["bbo_series_id"]),
                 depth_series_id=int(config["depth_series_id"]),
-                computed_at=datetime.now(UTC),
+                computed_at=book_features_computed_at,
             )
             feature_outcome = self.repository.ingest_market_state_features(
                 bbo_facts=bbo_facts,
@@ -2325,6 +2327,8 @@ class ContinuousStreamRuntime:
             len(bbo_facts) + len(depth_facts) + len(response_facts)
         )
         if not claim.segmented_book:
+            if book_features_computed_at is not None:
+                completion["book_features_computed_at"] = book_features_computed_at.isoformat()
             completion_id = event_writer.append(
                 connection_epoch=connection_epoch, event_type="book_segment_canonicalized",
                 occurred_at=datetime.now(UTC),

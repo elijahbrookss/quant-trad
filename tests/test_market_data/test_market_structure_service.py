@@ -140,8 +140,19 @@ def test_book_replay_proves_open_terminal_second_and_checks_the_full_interval(tm
     assert reads == [(at, close), (at, close)]
     assert replay["features"] == {"bbo_count": 0, "depth_count": 0, "persisted_equal": True}
     assert replay["final_state_hash"] and replay["snapshot_count"] == 1
+    # The database commit can finish after the boundary even when the
+    # exact feature computation preceded it. The receipt clock stays intact.
+    def timed(value):
+        return {**receipt, "occurred_at": close + timedelta(seconds=1),
+                "evidence": {**receipt["evidence"], "book_features_computed_at": value}}
+
+    repo.book_segment_publication = lambda **_: timed(receipt["occurred_at"].isoformat())
+    assert service.replay_book_session(**args) == replay
     for bad in (
         None, {**receipt, "occurred_at": close},
+        timed(None), timed("bad"), timed(at.replace(tzinfo=None).isoformat()),
+        timed(close.isoformat()), timed((at - timedelta(microseconds=1)).isoformat()),
+        {**timed(receipt["occurred_at"].isoformat()), "occurred_at": at},
         {**receipt, "original_hash": "a" * 64}, {**receipt, "original_id": None},
         {**receipt, "original_count": 2},
         {**receipt, "occurred_at": at - timedelta(microseconds=1)},
@@ -183,8 +194,13 @@ def test_book_replay_orders_transport_at_the_stored_event_position(
     row = dict(
         classification=classification, reason=gap.reason, known_at=at, detected_at=at,
         raw_record_id=gap.raw_record_id, connection_epoch=0, receive_ordinal=1, sequence_after=0,
-        evidence_hash=hashlib.sha256(gap.evidence_hash.encode()).hexdigest(),
+        sequence_before=None,
         evidence={**evidence, "event_ordinal": ordinal, "book_quality_evidence_hash": gap.evidence_hash},
+    )
+    row["evidence_hash"] = market_structure_module.stream_quality_event_hash(
+        session_id="session", product_id="BTC-USD", channel="level2", receive_ordinal=1,
+        classification=classification, reason=gap.reason, sequence_before=None, sequence_after=0,
+        raw_record_id=gap.raw_record_id, evidence=row["evidence"],
     )
     row["id"] = f"msq_{row['evidence_hash']}"
     service.repository.list_session_quality_events = lambda **_: [row]
@@ -197,6 +213,8 @@ def test_book_replay_orders_transport_at_the_stored_event_position(
         for changes in (
             {"raw_record_id": "other"},
             {"id": "msq_wrong"},
+            {"evidence_hash": "a" * 64, "id": "msq_" + "a" * 64},
+            {"sequence_before": 12},
             {"evidence_hash": "0" * 64},
             {"detected_at": at + timedelta(seconds=1)},
             {"receive_ordinal": 2},

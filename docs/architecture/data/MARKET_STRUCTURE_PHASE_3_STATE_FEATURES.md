@@ -49,8 +49,11 @@ does not infer native CDE fields.
 For continuous Level 2 capture, the final UTC second can still be open when
 the collector finishes writing features. Replaying later must preserve the
 actual published outputs. If one final BBO is absent, replay requires a unique,
-hash-checked terminal publication event **before** that second closed. It
-matches the original manifest and ordered raw identities and frame hashes,
+hash-checked terminal publication event proving that feature computation
+preceded the close. The receipt records the same UTC instant passed to
+BBO and depth derivation. The later publication time stays separate. Only
+older receipts without that field may use publication as an upper bound.
+An invalid explicit clock fails closed. Replay matches the original manifest and ordered raw identities and frame hashes,
 including after compaction. Every candidate state in that second must belong
 to the same segment. Replay still compares all BBO and depth hashes across
 the full interval. Missing proof, mixed segments, an extra row or any other
