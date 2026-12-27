@@ -326,9 +326,9 @@ def test_supervisor_successful_recovery_clears_prior_runtime_failure():
     assert "supported" not in supervisor.snapshot()["errors"]
 
 
-@pytest.mark.parametrize("generation_changed", [False, True])
+@pytest.mark.parametrize("mode", ["steady", "generation", "uncertain", "shutdown"])
 def test_supervisor_samples_current_writer_then_latches_and_drains(
-    tmp_path, monkeypatch, generation_changed,
+    tmp_path, monkeypatch, mode,
 ):
     from market_data.archive import SpoolBacklogTracker
     from portal.backend.service.market import collector_safety, collector_supervisor
@@ -338,10 +338,14 @@ def test_supervisor_samples_current_writer_then_latches_and_drains(
     working = tmp_path / "work"
     monkeypatch.setenv("MARKET_STRUCTURE_WORKING_ROOT", str(working))
     monkeypatch.setattr(collector_supervisor, "DEFAULT_STORAGE_ROOT", archive)
+    generation_changed = mode == "generation"
     scan_threads = []
+    reconciles = []
     scan = collector_safety.spool_backlog_bytes
 
     def record_scan(*args, **kwargs):
+        if scan_threads:
+            assert writer.drained
         scan_threads.append(threading.get_ident())
         return scan(*args, **kwargs)
 
@@ -364,6 +368,18 @@ def test_supervisor_samples_current_writer_then_latches_and_drains(
                 tracker = SpoolBacklogTracker.from_disk(
                     root=working / "spool", definition_id="supported",
                 )
+            if mode in {"uncertain", "shutdown"}:
+                tracker._begin_mutation()
+                tracker._abandon_mutation()
+                reconcile = tracker.reconcile
+
+                def recover():
+                    reconciles.append(threading.get_ident())
+                    if mode == "shutdown":
+                        supervisor._stop.set()
+                    return reconcile()
+
+                monkeypatch.setattr(tracker, "reconcile", recover)
             token = _LIVE_SPOOL.set((asyncio.current_task(), tracker))
             try:
                 result = await super().run(**kwargs)
@@ -385,7 +401,10 @@ def test_supervisor_samples_current_writer_then_latches_and_drains(
     async def supervise():
         task = asyncio.create_task(supervisor._run())
         try:
-            while not writer.drained:
+            while not writer.drained or (generation_changed and not operations.actions):
+                if task.done():
+                    await task
+                    break
                 await asyncio.sleep(0.01)
         finally:
             supervisor._stop.set()
@@ -393,7 +412,11 @@ def test_supervisor_samples_current_writer_then_latches_and_drains(
 
     asyncio.run(asyncio.wait_for(supervise(), timeout=3))
     assert len(scan_threads) == (2 if generation_changed else 1)
-    assert threading.get_ident() not in scan_threads
+    assert threading.get_ident() not in scan_threads + reconciles
+    assert len(reconciles) == int(mode in {"uncertain", "shutdown"})
+    if mode == "shutdown":
+        assert writer.drained and not repository.safety_events and not operations.actions
+        return
     assert repository.safety_events[0]["event_type"] == "halted"
     assert repository.safety_events[0]["reason"] == "spool_utilization_critical"
     assert operations.actions[0]["action"].value == "pause"
@@ -589,3 +612,41 @@ def test_acknowledged_halt_and_pause_are_fresh_requests(tmp_path, monkeypatch):
     assert len({row["request_id"] for row in ops.actions}) == 3
     for event, operation in zip(repo.safety_events, ops.actions, strict=True):
         assert event["request_id"].split(":")[1] == operation["request_id"].split(":")[1]
+
+
+def test_pending_recovery_keeps_archive_guards_without_a_competing_walk(tmp_path, monkeypatch):
+    from portal.backend.service.market import collector_safety, collector_supervisor
+
+    monkeypatch.setattr(collector_supervisor, "DEFAULT_STORAGE_ROOT", tmp_path)
+    repo = _Repository()
+    definition = repo.list_stream_definitions()[0]
+    repo.list_stream_definitions = lambda: [definition]
+    operations = _OperationsRepository()
+    polls, scans, starts = [], [], []
+
+    def measure(*_args, **_kwargs):
+        scans.append(True)
+        return 0
+
+    def growth(**_kwargs):
+        polls.append(True)
+        return {"bytes_per_hour": 1e30 if len(polls) >= 3 else 0, "window_seconds": 60}
+
+    class Recovering(_Adapter):
+        async def run(self, **kwargs):
+            starts.append(True)
+            result = await super().run(**kwargs)
+            supervisor._stop.set()
+            return result
+
+    repo.stream_storage_growth = growth
+    monkeypatch.setattr(collector_safety, "spool_backlog_bytes", measure)
+    supervisor = ContinuousCollectorSupervisor(
+        owner_id="recovery", repository=repo, operations_repository=operations,
+        registry=CollectorAdapterRegistry((Recovering(),)), poll_seconds=0.25,
+    )
+    asyncio.run(asyncio.wait_for(supervisor._run(), timeout=3))
+    assert len(scans) == len(starts) == 1 and len(polls) == 3
+    assert repo.safety_events[0]["reason"] == "projected_storage_exhaustion_critical"
+    assert repo.safety_events[0]["evidence"]["spool_bytes"] is None
+    assert operations.actions[0]["action"].value == "pause"

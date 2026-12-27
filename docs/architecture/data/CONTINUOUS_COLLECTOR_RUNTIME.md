@@ -512,10 +512,13 @@ Free bytes and projected archive growth refer to the archive filesystem.
 Spool utilization counts the stream's open and sealed bytes under its configured
 working root, which defaults to the archive root. The supervisor reads the
 current writer's reconciled byte count for the same definition and control
-generation. Without a confirmed count it measures the files off the capture
-loop. A failed scan never replaces tracked bytes. If the working mount or a
-measurement is unavailable, the stream drains or waits for fresh qualification
-on the next pass. Unknown bytes alone do not create or clear a persistent halt.
+generation. A stream with no active owner is measured from its files off the
+capture loop. An uncertain writer instead uses its existing reconciliation
+guard. A scan that fails or overlaps a mutation cannot replace tracked bytes.
+A pending measurement permits only the existing task to finish recovery. A new
+owner must wait for any drain and a fresh check. If the mount or the measurement
+is unavailable, the stream drains or waits for fresh qualification. Unknown
+bytes alone do not create or clear a persistent halt.
 Measured warnings and critical thresholds still apply. The writer still checks
 capacity before every append and requires reconciliation after uncertain writes.
 

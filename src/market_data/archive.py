@@ -176,21 +176,26 @@ def checked_spool_directory(root: Path, *, definition_id: str | None) -> Path | 
     directory = Path(root)
     if definition_id is not None:
         directory /= _safe_component(definition_id)
-    require_configured_working_mount(directory)
     try:
-        mode = directory.stat().st_mode
+        mode = directory.lstat().st_mode
     except FileNotFoundError:
+        require_configured_working_mount(directory)
         return None  # No segment yet.
     if not stat.S_ISDIR(mode):
         raise NotADirectoryError(str(directory))
+    require_configured_working_mount(directory)
     if not os.access(directory, os.R_OK | os.X_OK):
         raise PermissionError(str(directory))
     return directory
 
 
-def spool_backlog_bytes(root: Path, *, definition_id: str | None = None) -> int:
+def spool_backlog_bytes(
+    root: Path, *, definition_id: str | None = None, require_directory: bool = False,
+) -> int:
     directory = checked_spool_directory(root, definition_id=definition_id)
     if directory is None:
+        if require_directory:
+            raise FileNotFoundError("market_spool_directory_lost: tracked bytes remain")
         return 0
     # glob silently skips unreadable subtrees. A partial sum must never
     # replace the writer's count or qualify a new owner.
@@ -199,6 +204,8 @@ def spool_backlog_bytes(root: Path, *, definition_id: str | None = None) -> int:
     while pending:
         with os.scandir(pending.pop()) as entries:
             for entry in entries:
+                if entry.is_symlink():
+                    raise OSError(f"market_spool_unexpected_link: {entry.path}")
                 if entry.is_dir(follow_symlinks=False):
                     pending.append(entry.path)
                 elif entry.name.endswith((".open", ".sealed")):
@@ -348,10 +355,12 @@ class SpoolBacklogTracker:
         with self._lock:
             start_version = self._mutation_version
             start_active = self._active_mutations
+            require_directory = self._bytes > 0
         try:
             observed = spool_backlog_bytes(
                 self.root,
                 definition_id=self.definition_id,
+                require_directory=require_directory,
             )
         except (StorageMountError, OSError):
             # Retain all durable deltas and the per-frame guard. Require a
@@ -367,6 +376,8 @@ class SpoolBacklogTracker:
                 and self._mutation_version == start_version
             )
             if applied:
+                # A concurrent older scan may no longer replace this one.
+                self._mutation_version += 1
                 self._bytes = observed
                 self._uncertain = False
                 self._scan_failed = False

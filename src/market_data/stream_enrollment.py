@@ -257,7 +257,9 @@ class QualificationEvidence:
     def __post_init__(self) -> None:
         if self.schema_version != QUALIFICATION_EVIDENCE_VERSION:
             raise ValueError("unsupported qualification evidence schema")
-        if self.spool_bytes is None and "spool_measurement_unavailable" not in self.reasons:
+        if self.spool_bytes is None and not {
+            "spool_measurement_pending", "spool_measurement_unavailable",
+        }.intersection(self.reasons):
             raise ValueError("unavailable spool measurement must disqualify the stream")
         for name in ("definition_id", "fleet_id", "policy_hash"):
             object.__setattr__(self, name, _required(getattr(self, name), field=name))

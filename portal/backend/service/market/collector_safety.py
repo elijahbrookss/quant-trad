@@ -41,6 +41,7 @@ def evaluate_collector_safety(
     adapter_supported: bool,
     storage_root: Path,
     tracker: SpoolBacklogTracker | None = None,
+    owner_active: bool = False,
 ) -> tuple[QualificationEvidence, SafetyEvaluation]:
     config = dict(definition.get("config") or {})
     fleet_id = str(config.get("fleet_id") or "").strip()
@@ -52,14 +53,18 @@ def evaluate_collector_safety(
     usage = shutil.disk_usage(storage_root)
     spool_root = configured_working_root(storage_root).expanduser() / "spool"
     spool_bytes = None
+    pending = False
     try:
-        if tracker is None:
+        if tracker is None and not owner_active:
             spool_bytes = spool_backlog_bytes(spool_root, definition_id=definition_id)
-        elif tracker.owns(root=spool_root, definition_id=definition_id):
+        else:
             directory = checked_spool_directory(spool_root, definition_id=definition_id)
-            spool_bytes = tracker.confirmed_bytes
-            if directory is None and spool_bytes:
-                spool_bytes = None
+            if tracker is None:
+                pending = True  # Recovery or drain still owns the files.
+            elif tracker.owns(root=spool_root, definition_id=definition_id):
+                spool_bytes = tracker.confirmed_bytes
+                if directory is None and spool_bytes:
+                    spool_bytes = None
     except (StorageMountError, OSError) as exc:
         logger.error(
             "spool_measurement_unavailable | definition_id=%s error=%s",
@@ -140,7 +145,9 @@ def evaluate_collector_safety(
     if spool_bytes is None:
         # Withhold admission on unknown evidence without inventing a
         # threshold breach. Independent measured warnings/halts still apply.
-        reasons.append("spool_measurement_unavailable")
+        reasons.append(
+            "spool_measurement_pending" if pending else "spool_measurement_unavailable"
+        )
         if severity == "healthy":
             severity = "unavailable"
     qualification = QualificationEvidence(

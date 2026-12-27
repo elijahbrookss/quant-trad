@@ -507,7 +507,7 @@ def test_spool_reconciliation_does_not_overwrite_concurrent_mutations(
         backlog_tracker=tracker,
     )
 
-    def _scan_with_concurrent_append(_root, *, definition_id=None):
+    def _scan_with_concurrent_append(_root, *, definition_id=None, require_directory=False):
         assert definition_id == "coinbase-btc-trades"
         segment.append(_record(segment, 1))
         return segment.current_bytes
@@ -599,3 +599,50 @@ def test_failed_seal_sync_requires_reconciliation_and_preserves_data(tmp_path, m
         tracker.require_capacity(max_backlog_bytes=1024**2, next_frame_bytes=1)
     assert segment.sealed_path.read_bytes() == expected
     assert tracker.reconcile().applied and tracker.confirmed_bytes == len(expected)
+
+
+def test_missing_positive_spool_does_not_reconcile_as_first_use(tmp_path):
+    tracker = SpoolBacklogTracker.from_disk(root=tmp_path, definition_id="stream")
+    assert tracker.confirmed_bytes == 0 and tracker.reconcile().applied
+    segment = DurableRawSpoolSegment(
+        root=tmp_path, definition_id="stream", session_id="session", connection_epoch=0,
+        backlog_tracker=tracker,
+    )
+    segment.append(_record(segment, 1))
+    segment.seal()
+    expected = segment.sealed_path.stat().st_size
+    (tmp_path / "stream").rename(tmp_path / "retained")
+    with pytest.raises(FileNotFoundError, match="directory_lost"):
+        tracker.reconcile()
+    assert tracker.current_bytes == expected and tracker.confirmed_bytes is None
+    (tmp_path / "retained").rename(tmp_path / "stream")
+    assert tracker.reconcile().applied and tracker.confirmed_bytes == expected
+    segment.mark_database_acknowledged(
+        manifest_id="manifest-a", object_key="raw/example.parquet", object_sha256="a" * 64,
+    )
+    segment.discard_acknowledged_spool()
+    assert tracker.reconcile().applied and tracker.confirmed_bytes == 0
+
+
+def test_spool_scans_refuse_symlink_loops(tmp_path):
+    directory = tmp_path / "stream"
+    directory.mkdir()
+    (directory / "loop").symlink_to(directory)
+    with pytest.raises(OSError, match="unexpected_link"):
+        spool_backlog_bytes(tmp_path, definition_id="stream")
+
+
+def test_older_scan_cannot_replace_a_newer_reconciliation(tmp_path, monkeypatch):
+    tracker = SpoolBacklogTracker.from_disk(root=tmp_path, definition_id="stream")
+    observations = []
+
+    def stale_scan(*_args, **_kwargs):
+        if observations:
+            return 950
+        observations.append(0)
+        assert tracker.reconcile().applied
+        return 0
+
+    monkeypatch.setattr(archive_module, "spool_backlog_bytes", stale_scan)
+    assert not tracker.reconcile().applied
+    assert tracker.confirmed_bytes == 950

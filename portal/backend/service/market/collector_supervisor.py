@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Mapping, Protocol, Sequence
 
+from core.storage_mounts import StorageMountError
 from market_data.collector_operations import CollectorAction, CollectorKind
 
 from ..storage.repos.market_structure import (
@@ -331,29 +332,42 @@ class ContinuousCollectorSupervisor:
                 except ValueError:
                     adapter_supported = False
                 state = tasks.get(definition_id)
-                tracker = None
                 generation = int(definition.get("control_generation") or 0)
-                if (
-                    state is not None
-                    and not state.stop_event.is_set()
-                    and state.control_generation == generation
-                ):
-                    tracker = live_spool_tracker(state.task)
                 checks = dict(
                     definition=definition,
                     repository=self.repository,
                     adapter_supported=adapter_supported,
                     storage_root=DEFAULT_STORAGE_ROOT,
                 )
-                if tracker is None or tracker.confirmed_bytes is None:
-                    # Scan off the capture loop when there is no authoritative count.
-                    # This does not clear the writer's own reconciliation requirement.
+                current_owner = False
+                if state is None or state.task.done():
                     qualification, safety = await asyncio.to_thread(
                         evaluate_collector_safety, **checks
                     )
                 else:
+                    current_owner = (
+                        not state.stop_event.is_set()
+                        and state.control_generation == generation
+                    )
+                    tracker = live_spool_tracker(state.task) if current_owner else None
+                    if tracker is not None and tracker.confirmed_bytes is None:
+                        # Never sample mutable paths outside the writer's fence.
+                        try:
+                            scan = await asyncio.to_thread(tracker.reconcile)
+                        except (StorageMountError, OSError):
+                            logger.exception(
+                                "collector_safety_reconciliation_failed | definition_id=%s",
+                                definition_id,
+                            )
+                        else:
+                            if not scan.applied:
+                                tracker = None
+                        if self._stop.is_set():
+                            break
+                        if live_spool_tracker(state.task) is not tracker:
+                            tracker = None
                     qualification, safety = evaluate_collector_safety(
-                        **checks, tracker=tracker
+                        **checks, tracker=tracker, owner_active=True
                     )
                 if self._stop.is_set():
                     break
@@ -372,6 +386,11 @@ class ContinuousCollectorSupervisor:
                         evidence=safety.evidence,
                     )
                 if not qualification.qualified:
+                    if current_owner and qualification.reasons == ("spool_measurement_pending",):
+                        # Only this already-admitted task may finish recovery.
+                        # No replacement can start until its files are released.
+                        desired[definition_id] = (definition, generation)
+                        continue
                     if (
                         safety.severity == "critical"
                         and "safety_halt_active" not in qualification.reasons
