@@ -307,6 +307,79 @@ def test_collector_safety_halt_is_persistent_idempotent_and_acknowledged() -> No
     )
 
 
+@pytest.fixture
+def stream_safety_events():
+    token = uuid.uuid4().hex
+    scope = f"stream-{token}"
+
+    def record(name, event, **evidence):
+        return market_structure_repository.record_safety_event(
+            request_id=f"{token}-{name}", scope_type="stream", scope_id=scope,
+            event_type=event, severity="operator", actor_id="test",
+            reason=name, policy_hash="a" * 64, evidence=evidence,
+        )
+
+    return scope, record
+
+
+def test_only_new_safety_events_change_the_current_halt(stream_safety_events) -> None:
+    scope, record = stream_safety_events
+
+    def latch():
+        with db.session() as session:
+            return session.execute(text("""
+                SELECT active, halt_event_id, acknowledged_event_id, updated_at
+                FROM market.collector_safety_state WHERE scope_type='stream' AND scope_id=:scope
+            """), {"scope": scope}).one()
+
+    with pytest.raises(ValueError, match="collector_safety_halt_mismatch"):
+        record("missing", "acknowledged", halt_event_id="unknown")
+    first = record("first", "halted")
+    ack = record("ack", "acknowledged", halt_event_id=first["id"])
+    released = latch()
+    assert record("first", "halted")["id"] == first["id"]
+    assert latch() == released and not released.active
+
+    newer = record("newer", "halted")
+    active = latch()
+    assert record("ack", "acknowledged", halt_event_id=first["id"])["id"] == ack["id"]
+    assert latch() == active and active.active and active.halt_event_id == newer["id"]
+    with pytest.raises(ValueError, match="collector_safety_request_conflict"):
+        record("ack", "acknowledged", halt_event_id=newer["id"])
+    with pytest.raises(ValueError, match="collector_safety_halt_mismatch"):
+        record("stale", "acknowledged", halt_event_id=first["id"])
+    assert latch() == active
+    with db.session() as session:
+        assert session.scalar(text("""
+            SELECT count(*) FROM market.collector_safety_events WHERE scope_id=:scope
+        """), {"scope": scope}) == 3
+    assert not record("operator", "acknowledged")["active"]  # Untargeted calls remain valid.
+
+
+def test_targeted_acknowledgement_cannot_clear_a_concurrent_replacement_halt(stream_safety_events) -> None:
+    scope, record = stream_safety_events
+
+    first = record("first", "halted")
+    ready = Barrier(2, timeout=5)
+
+    def acknowledge():
+        ready.wait()
+        try:
+            record("ack", "acknowledged", halt_event_id=first["id"])
+        except ValueError as exc:
+            # The new halt got the row lock first. The stale request must fail.
+            assert "collector_safety_halt_mismatch" in str(exc)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(acknowledge)
+        ready.wait()
+        newer = record("newer", "halted")
+        pending.result(timeout=5)
+
+    active = market_structure_repository.active_safety_halts(definition_id=scope)
+    assert any(row["scope_id"] == scope and row["halt_event_id"] == newer["id"] for row in active)
+
+
 def test_continuous_validation_evidence_reports_active_elapsed_time() -> None:
     token = uuid.uuid4().hex
     instrument_id = f"ms-evidence-{token[:20]}"

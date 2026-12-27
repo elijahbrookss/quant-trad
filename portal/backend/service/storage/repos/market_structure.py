@@ -777,6 +777,55 @@ class PostgresMarketStructureRepository:
             ).mappings().all()
         return [dict(row) for row in rows]
 
+    def record_automatic_warning(
+        self,
+        *,
+        request_id: str,
+        definition_id: str,
+        owner_id: str,
+        reason: str,
+        policy_hash: str,
+        evidence: Mapping[str, Any],
+    ) -> None:
+        """Retain the first immutable sample for this stream/policy/reason window."""
+        intent = {
+            "scope_type": "stream",
+            "scope_id": definition_id,
+            "event_type": "warning",
+            "severity": "warning",
+            "reason": reason,
+            "policy_hash": policy_hash,
+        }
+
+        def already_sampled() -> bool:
+            with db.session() as session:
+                stored = session.execute(
+                    text("""
+                        SELECT scope_type, scope_id, event_type, severity, actor_id,
+                               reason, policy_hash
+                        FROM market.collector_safety_events WHERE request_id = :request_id
+                    """),
+                    {"request_id": request_id},
+                ).mappings().first()
+            return (
+                stored is not None
+                and str(stored["actor_id"]).startswith("supervisor:")
+                and all(stored[key] == value for key, value in intent.items())
+            )
+
+        if already_sampled():
+            return
+        try:
+            self.record_safety_event(
+                request_id=request_id, actor_id=f"supervisor:{owner_id}",
+                evidence=evidence, **intent,
+            )
+        except ValueError as exc:
+            # A concurrent supervisor may have recorded the first sample.
+            # Every unrelated conflict still fails the strict request contract.
+            if str(exc) != "collector_safety_request_conflict" or not already_sampled():
+                raise
+
     def record_safety_event(
         self,
         *,
@@ -827,7 +876,7 @@ class PostgresMarketStructureRepository:
             },
         )
         with db.session() as session:
-            session.execute(
+            inserted = session.execute(
                 text(
                     """
                     INSERT INTO market.collector_safety_events (
@@ -839,6 +888,7 @@ class PostgresMarketStructureRepository:
                         :severity, :occurred_at, :actor_id, :reason, :policy_hash,
                         :evidence_hash, CAST(:evidence AS jsonb)
                     ) ON CONFLICT (request_id) DO NOTHING
+                    RETURNING *
                     """
                 ),
                 {
@@ -855,8 +905,10 @@ class PostgresMarketStructureRepository:
                     "evidence_hash": evidence_hash,
                     "evidence": _json(evidence_payload),
                 },
-            )
-            stored = session.execute(
+            ).mappings().one_or_none()
+            # Only a newly appended event owns a state transition. A replay
+            # still checks the original intent but cannot overwrite a later halt.
+            stored = inserted if inserted is not None else session.execute(
                 text(
                     """
                     SELECT * FROM market.collector_safety_events
@@ -887,8 +939,20 @@ class PostgresMarketStructureRepository:
             }
             if stored_identity != requested_identity:
                 raise ValueError("collector_safety_request_conflict")
-            if event in {"halted", "acknowledged"}:
+            if inserted is not None and event in {"halted", "acknowledged"}:
                 active = event == "halted"
+                if not active and "halt_event_id" in evidence_payload:
+                    # Serialize a targeted acknowledgement with replacement halts.
+                    current_halt = session.scalar(
+                        text("""
+                            SELECT halt_event_id FROM market.collector_safety_state
+                            WHERE scope_type = :scope AND scope_id = :scope_id
+                            FOR UPDATE
+                        """),
+                        {"scope": scope, "scope_id": scoped_id},
+                    )
+                    if current_halt is None or current_halt != evidence_payload["halt_event_id"]:
+                        raise ValueError(f"collector_safety_halt_mismatch: scope={scope}:{scoped_id}")
                 session.execute(
                     text(
                         """
