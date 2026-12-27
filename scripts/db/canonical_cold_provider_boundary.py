@@ -119,7 +119,7 @@ def capture(session, *, phase, definition_id, spool_root, object_store, max_rows
         checkpoints, book = [], []
     files.assert_unchanged()
     spool = []
-    for path in discover_spool_segments(spool_root, definition_id=definition_id):
+    for path in discover_spool_segments(spool_root, definition_id=definition_id, require_writable=False):
         if path.stat().st_size > 1024**2 or len(spool) >= max_rows:
             raise RuntimeError("provider fixture observation exceeded spool budget")
         header, rows_in_segment, truncated = _read_spool_file(path, repair_tail=False)

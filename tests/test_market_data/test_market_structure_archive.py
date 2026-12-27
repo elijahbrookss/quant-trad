@@ -131,6 +131,23 @@ def test_spool_discovery_scopes_paths_by_definition_before_open(
     )
 
 
+def test_spool_discovery_rejects_links_only_in_the_selected_definition(tmp_path):
+    root = tmp_path / "spool"
+    directory = root / "selected"
+    sibling = root / "sibling"
+    sibling.mkdir(parents=True)
+    (sibling / "loop").symlink_to(sibling)
+    assert discover_spool_segments(root, definition_id="selected") == ()
+    directory.mkdir()
+    assert discover_spool_segments(root, definition_id="selected") == ()
+    # Even a zero-byte segment must be inspected before releasing ownership.
+    pending = directory / "pending.open"
+    pending.touch()
+    assert discover_spool_segments(root, definition_id="selected") == (pending,)
+    with pytest.raises(OSError, match="unexpected_link"):
+        discover_spool_segments(root, definition_id="sibling")
+
+
 def test_spool_rejects_duplicate_or_reordered_receive_positions(tmp_path: Path) -> None:
     segment = _segment(tmp_path / "spool")
     segment.append(_record(segment, 1))

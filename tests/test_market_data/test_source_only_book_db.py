@@ -348,6 +348,34 @@ def test_managed_recovery_renews_only_while_owned(storage, managed, tmp_path, mo
     assert elapsed == 675
 
 
+def test_empty_interruption_requires_a_working_mount_before_commit(managed, tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+    from core.storage_mounts import StorageMountError
+    from portal.backend.service.market.book_projection import interrupted_book_boundary
+
+    f = managed
+    root = tmp_path / "working" / "spool"
+    at = datetime.now(UTC)
+    evidence, result = interrupted_book_boundary(None, None, None, at)
+    with monkeypatch.context() as m:
+        m.setenv("MARKET_STRUCTURE_WORKING_ROOT", str(root.parent))
+        m.setenv("QT_MARKET_DATA_WORKING_EXPECTED_UUID", "absent-device")
+        with pytest.raises(StorageMountError, match="storage_mount_unavailable"):
+            f.repo.interrupt_book_session(f.claim, at=at, evidence=evidence, result=result, spool_root=root)
+    assert f.repo.book_interruption(session_id=f.claim.session_id) is None
+    assert not root.parent.exists()
+
+    # A first session can stop before creating any spool files.
+    root.parent.mkdir()
+    f.repo.interrupt_book_session(f.claim, at=at, evidence=evidence, result=result, spool_root=root)
+    marker = f.repo.book_interruption(session_id=f.claim.session_id)
+    assert marker and not root.exists()
+    assert f.runtime._close_interrupted_book(
+        definition_id=f.claim.definition_id, owner_id="resume", spool_root=root, object_store=f.store,
+    ) == f.claim.session_id
+    assert f.repo.book_interruption(session_id=f.claim.session_id) == marker
+
+
 def test_interrupt_rejects_unacknowledged_spool(storage, managed, tmp_path):
     f = managed
     _capture(f, tmp_path, [SNAPSHOT])

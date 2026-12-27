@@ -172,21 +172,38 @@ def _safe_component(value: str) -> str:
     return safe
 
 
-def checked_spool_directory(root: Path, *, definition_id: str | None) -> Path | None:
+def checked_spool_directory(
+    root: Path, *, definition_id: str | None, require_writable: bool = True,
+) -> Path | None:
     directory = Path(root)
     if definition_id is not None:
         directory /= _safe_component(definition_id)
     try:
         mode = directory.lstat().st_mode
     except FileNotFoundError:
-        require_configured_working_mount(directory)
+        require_configured_working_mount(directory, require_writable=require_writable)
         return None  # No segment yet.
     if not stat.S_ISDIR(mode):
         raise NotADirectoryError(str(directory))
-    require_configured_working_mount(directory)
+    require_configured_working_mount(directory, require_writable=require_writable)
     if not os.access(directory, os.R_OK | os.X_OK):
         raise PermissionError(str(directory))
     return directory
+
+
+def _spool_entries(directory: Path) -> Iterator[os.DirEntry[str]]:
+    # Glob can silently skip unreadable subtrees. Neither accounting nor
+    # recovery may use a partial walk as evidence that the spool is empty.
+    pending = [str(directory)]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if entry.is_symlink():
+                    raise OSError(f"market_spool_unexpected_link: {entry.path}")
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(entry.path)
+                elif entry.name.endswith((".open", ".sealed")):
+                    yield entry
 
 
 def spool_backlog_bytes(
@@ -197,26 +214,16 @@ def spool_backlog_bytes(
         if require_directory:
             raise FileNotFoundError("market_spool_directory_lost: tracked bytes remain")
         return 0
-    # glob silently skips unreadable subtrees. A partial sum must never
-    # replace the writer's count or qualify a new owner.
-    pending = [str(directory)]
     total = 0
-    while pending:
-        with os.scandir(pending.pop()) as entries:
-            for entry in entries:
-                if entry.is_symlink():
-                    raise OSError(f"market_spool_unexpected_link: {entry.path}")
-                if entry.is_dir(follow_symlinks=False):
-                    pending.append(entry.path)
-                elif entry.name.endswith((".open", ".sealed")):
-                    try:
-                        info = entry.stat()
-                    except FileNotFoundError:
-                        # Seal/discard can race a scan. Overlapping mutations
-                        # disqualify the entire reconciliation below.
-                        continue
-                    if stat.S_ISREG(info.st_mode):
-                        total += info.st_size
+    for entry in _spool_entries(directory):
+        try:
+            info = entry.stat()
+        except FileNotFoundError:
+            # Only live accounting can tolerate seal/discard races. Tracker
+            # reconciliation rejects measurements overlapping a mutation.
+            continue
+        if stat.S_ISREG(info.st_mode):
+            total += info.st_size
     return total
 
 
@@ -1635,22 +1642,19 @@ def discover_spool_segments(
     root: Path,
     *,
     definition_id: str | None = None,
+    require_writable: bool = True,
 ) -> tuple[Path, ...]:
-    root_path = Path(root)
-    if definition_id is not None:
-        root_path = root_path / _safe_component(definition_id)
-    if not root_path.exists():
-        return ()
-    return tuple(
-        sorted(
-            (
-                path
-                for path in root_path.rglob("*")
-                if path.is_file() and path.suffix in {".open", ".sealed"}
-            ),
-            key=str,
-        )
+    directory = checked_spool_directory(
+        root, definition_id=definition_id, require_writable=require_writable,
     )
+    if directory is None:
+        return ()
+    paths = []
+    for entry in _spool_entries(directory):
+        if not stat.S_ISREG(entry.stat(follow_symlinks=False).st_mode):
+            raise OSError(f"market_spool_invalid_segment: {entry.path}")
+        paths.append(Path(entry.path))
+    return tuple(sorted(paths, key=str))
 
 
 __all__ = [

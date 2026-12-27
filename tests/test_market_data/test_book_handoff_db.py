@@ -1,4 +1,5 @@
 """An isolated clean first handoff retains both formats in one logical series."""
+import os
 from datetime import timedelta
 from dataclasses import asdict, replace
 from types import SimpleNamespace
@@ -259,8 +260,23 @@ def test_closed_legacy_source_fenced_once(storage, tmp_path, monkeypatch):
     # An unacknowledged predecessor cannot be made invisible by a new owner.
     spool = tmp_path/"spool"/prior.definition_id
     spool.mkdir(exist_ok=True, parents=True)
-    pending = spool/"unacknowledged.sealed"
+    hidden = spool / "prior-session" / "epoch=0"
+    hidden.mkdir(parents=True)
+    pending = hidden / "unacknowledged.sealed"
     pending.write_bytes(b"fixture")
+    scandir = os.scandir
+
+    def deny_epoch(path):
+        if str(path) == str(hidden):
+            raise PermissionError(str(hidden))
+        return scandir(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "scandir", deny_epoch)
+        with pytest.raises(PermissionError, match="epoch=0"):
+            switch(closing)
+    f.repo.heartbeat(prior, lease_seconds=600)
+    assert pending.read_bytes() == b"fixture"
     with pytest.raises(RuntimeError, match="pending_spool"):
         switch(closing)
     pending.rename(tmp_path/"withheld-fixture")

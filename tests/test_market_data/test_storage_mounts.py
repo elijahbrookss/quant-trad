@@ -13,7 +13,7 @@ from core.storage_mounts import (
     inspect_filesystem,
     require_configured_archive_mount,
 )
-from market_data.archive import DurableRawSpoolSegment, FilesystemRawArchiveObjectStore
+from market_data.archive import DurableRawSpoolSegment, FilesystemRawArchiveObjectStore, discover_spool_segments
 
 
 @pytest.fixture
@@ -103,6 +103,9 @@ def test_read_only_remount_blocks_writes_but_allows_explicit_read_probe(
     with pytest.raises(StorageMountError, match="storage_mount_read_only"):
         require_configured_archive_mount()
     assert require_configured_archive_mount(require_writable=False).read_only
+    with pytest.raises(StorageMountError, match="storage_mount_read_only"):
+        discover_spool_segments(root / "spool", definition_id="d")
+    assert discover_spool_segments(root / "spool", definition_id="d", require_writable=False) == ()
     assert list(root.iterdir()) == []
 
 
@@ -220,6 +223,8 @@ def test_working_identity_missing_mount_and_symlink_escape_fail_before_spool_cre
     assert not working.exists()
     working.mkdir()
     monkeypatch.setenv("QT_MARKET_DATA_WORKING_EXPECTED_UUID", "wrong-uuid")
+    with pytest.raises(StorageMountError, match="identity_mismatch"):
+        discover_spool_segments(working / "spool", definition_id="d", require_writable=False)
     with pytest.raises(StorageMountError, match="identity_mismatch"):
         DurableRawSpoolSegment(root=working/"spool", definition_id="d", session_id="s", connection_epoch=0)
     assert not (working/"spool").exists()

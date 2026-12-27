@@ -290,9 +290,12 @@ opening a new session. It:
 5. closes or invalidates prior coverage at its last already-proven event;
 6. records recovery lifecycle evidence and releases the recovery claim.
 
-Recovery discovery selects the definition directory before it opens any spool
-header, so concurrently starting definitions never parse or race sibling
-definition spools. A segment that disappears between that scoped discovery and
+Recovery, session handoff and interruption check the configured working
+mount and scan only the selected definition. A new definition may have no
+directory yet. An unreadable subtree, unexpected link or unavailable mount
+blocks the transition. Even a zero-byte open or sealed segment is pending.
+
+A segment that disappears between that scoped discovery and
 open fails that definition's recovery with the definition, path, and recovery
 phase; disappearance is not proof that another owner archived the segment.
 Corrupt headers and definition-identity mismatches likewise fail loudly.
