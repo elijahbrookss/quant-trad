@@ -777,6 +777,55 @@ class PostgresMarketStructureRepository:
             ).mappings().all()
         return [dict(row) for row in rows]
 
+    def record_automatic_warning(
+        self,
+        *,
+        request_id: str,
+        definition_id: str,
+        owner_id: str,
+        reason: str,
+        policy_hash: str,
+        evidence: Mapping[str, Any],
+    ) -> None:
+        """Retain the first immutable sample for this stream/policy/reason window."""
+        intent = {
+            "scope_type": "stream",
+            "scope_id": definition_id,
+            "event_type": "warning",
+            "severity": "warning",
+            "reason": reason,
+            "policy_hash": policy_hash,
+        }
+
+        def already_sampled() -> bool:
+            with db.session() as session:
+                stored = session.execute(
+                    text("""
+                        SELECT scope_type, scope_id, event_type, severity, actor_id,
+                               reason, policy_hash
+                        FROM market.collector_safety_events WHERE request_id = :request_id
+                    """),
+                    {"request_id": request_id},
+                ).mappings().first()
+            return (
+                stored is not None
+                and str(stored["actor_id"]).startswith("supervisor:")
+                and all(stored[key] == value for key, value in intent.items())
+            )
+
+        if already_sampled():
+            return
+        try:
+            self.record_safety_event(
+                request_id=request_id, actor_id=f"supervisor:{owner_id}",
+                evidence=evidence, **intent,
+            )
+        except ValueError as exc:
+            # A concurrent supervisor may have recorded the first sample.
+            # Every unrelated conflict still fails the strict request contract.
+            if str(exc) != "collector_safety_request_conflict" or not already_sampled():
+                raise
+
     def record_safety_event(
         self,
         *,

@@ -361,15 +361,12 @@ class ContinuousCollectorSupervisor:
                     window = int(now.timestamp()) // 300
                     reason_key = ",".join(safety.reasons)
                     request_digest = hashlib.sha256(
-                        f"{definition_id}:{window}:{reason_key}".encode("utf-8")
+                        f"{definition_id}:{qualification.policy_hash}:{window}:{reason_key}".encode()
                     ).hexdigest()
-                    self.repository.record_safety_event(
+                    self.repository.record_automatic_warning(
                         request_id=f"auto-warning:{request_digest}",
-                        scope_type="stream",
-                        scope_id=definition_id,
-                        event_type="warning",
-                        severity="warning",
-                        actor_id=f"supervisor:{self.owner_id}",
+                        definition_id=definition_id,
+                        owner_id=self.owner_id,
                         reason=reason_key,
                         policy_hash=qualification.policy_hash,
                         evidence=safety.evidence,
@@ -380,11 +377,11 @@ class ContinuousCollectorSupervisor:
                         and "safety_halt_active" not in qualification.reasons
                     ):
                         reason_key = ",".join(safety.reasons)
+                        # The qualification binds the stream, policy, measurements
+                        # and evaluation time. A new breach after acknowledgement
+                        # must not replay the original halt or pause.
                         request_digest = hashlib.sha256(
-                            (
-                                f"{definition_id}:{qualification.policy_hash}:"
-                                f"{reason_key}"
-                            ).encode("utf-8")
+                            f"{generation}:{qualification.evidence_hash}".encode()
                         ).hexdigest()
                         self.repository.record_safety_event(
                             request_id=f"auto-halt:{request_digest}",

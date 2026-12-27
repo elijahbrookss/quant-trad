@@ -520,8 +520,11 @@ Measured warnings and critical thresholds still apply. The writer still checks
 capacity before every append and requires reconciliation after uncertain writes.
 
 Warning thresholds append immutable safety evidence and trigger Grafana without
-stopping collection. Critical thresholds append evidence, latch the stream,
-disable desired work, and let the normal collector shutdown drain archives and
+stopping collection. The first sample for each stream, policy and warning
+reason set owns its five-minute window across polls and restarts. A critical
+reading after acknowledgement gets a fresh halt and pause tied to that
+evaluation and control generation. Critical thresholds append evidence, latch
+the stream, disable desired work, and let the normal collector shutdown drain archives and
 canonicalization before the lease is released. Local spool exhaustion remains
 an immediate fail-closed condition.
 

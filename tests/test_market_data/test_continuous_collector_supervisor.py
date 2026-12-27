@@ -466,3 +466,126 @@ def test_shutdown_during_off_loop_safety_read_prevents_actions_and_new_tasks(tmp
     monkeypatch.setattr(collector_safety, "spool_backlog_bytes", stop_on_second)
     asyncio.run(asyncio.wait_for(supervisor._run(), timeout=3))
     assert not operations.actions and not repository.safety_events and not started
+
+
+def _one_poll(repository, operations, definition, owner="owner"):
+    supervisor = ContinuousCollectorSupervisor(
+        owner_id=owner, repository=repository, operations_repository=operations,
+        registry=CollectorAdapterRegistry((_Adapter(),)), poll_seconds=0.25,
+    )
+    supervisor.poll_seconds = 0.01
+    supplied = False
+
+    def definitions():
+        nonlocal supplied
+        if supplied:
+            supervisor._stop.set()
+            return []
+        supplied = True
+        return [definition]
+
+    repository.list_stream_definitions = definitions
+    asyncio.run(asyncio.wait_for(supervisor._run(), timeout=3))
+
+
+def test_changed_warning_keeps_the_first_sample_despite_restart(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from portal.backend.service.market import collector_supervisor
+    from portal.backend.service.storage.repos import market_structure
+
+    class Clock(datetime):
+        minute = 1
+
+        @classmethod
+        def now(cls, tz=UTC):
+            return datetime(2026, 12, 27, 1, cls.minute, tzinfo=tz)
+
+    monkeypatch.setattr(collector_supervisor, "datetime", Clock)
+    monkeypatch.setattr(collector_supervisor, "DEFAULT_STORAGE_ROOT", tmp_path)
+    tail = tmp_path / "spool/supported/tail.open"
+    tail.parent.mkdir(parents=True)
+    ledger = {}
+
+    # Exercise the real request identity checks without any external I/O.
+    def execute(statement, params):
+        key = params["request_id"]
+        if "INSERT INTO market.collector_safety_events" in str(statement):
+            ledger.setdefault(key, dict(params))
+            return
+        assert "market.collector_safety_events" in str(statement)
+        return SimpleNamespace(mappings=lambda: SimpleNamespace(
+            one=lambda: ledger[key], first=lambda: ledger.get(key),
+        ))
+
+    session = SimpleNamespace(execute=execute)
+    monkeypatch.setattr(market_structure, "db", SimpleNamespace(session=lambda: nullcontext(session)))
+    repo = _Repository()
+    store = market_structure.PostgresMarketStructureRepository()
+    repo.record_safety_event = store.record_safety_event
+    repo.record_automatic_warning = store.record_automatic_warning
+    definition = repo.list_stream_definitions()[0]
+    operations = _OperationsRepository()
+    for count, owner in ((750, "one"), (850, "one"), (875, "restarted")):
+        tail.write_bytes(b"x" * count)
+        _one_poll(repo, operations, definition, owner=owner)
+    assert not operations.actions and len(ledger) == 1
+    first = next(iter(ledger.values()))
+    assert first["actor_id"] == "supervisor:one"
+    assert '"spool_bytes":750' in first["evidence"].replace(" ", "")
+    Clock.minute = 6
+    _one_poll(repo, operations, definition, owner="restarted")
+    assert len(ledger) == 2
+    # A racing writer can fill the window between the read and the insert.
+    Clock.minute = 1
+    lookup = session.execute
+    lost_race = []
+
+    def raced(statement, params):
+        if "SELECT scope_type" in str(statement) and not lost_race:
+            lost_race.append(True)
+            return SimpleNamespace(mappings=lambda: SimpleNamespace(first=lambda: None))
+        return lookup(statement, params)
+
+    session.execute = raced
+    _one_poll(repo, operations, definition, owner="concurrent")
+    assert lost_race and len(ledger) == 2
+    with pytest.raises(ValueError, match="collector_safety_request_conflict"):
+        store.record_automatic_warning(
+            request_id=first["request_id"], definition_id="different", owner_id="restarted",
+            reason=first["reason"], policy_hash=first["policy_hash"], evidence={},
+        )
+    with pytest.raises(ValueError, match="collector_safety_request_conflict"):
+        store.record_safety_event(
+            request_id=first["request_id"], scope_type="stream", scope_id="supported",
+            event_type="warning", severity="warning", actor_id=first["actor_id"],
+            reason=first["reason"], policy_hash=first["policy_hash"], evidence={"new": True},
+        )
+
+
+def test_acknowledged_halt_and_pause_are_fresh_requests(tmp_path, monkeypatch):
+    from portal.backend.service.market import collector_supervisor
+
+    monkeypatch.setattr(collector_supervisor, "DEFAULT_STORAGE_ROOT", tmp_path)
+    tail = tmp_path / "spool/supported/tail.open"
+    tail.parent.mkdir(parents=True)
+    tail.write_bytes(b"x" * 950)
+    repo = _Repository()
+    definition = repo.list_stream_definitions()[0]
+    ops = _OperationsRepository()
+    _one_poll(repo, ops, definition)
+    repo.active_safety_halts = lambda **_: [{"scope_type": "stream", "scope_id": "supported"}]
+    _one_poll(repo, ops, definition)
+    assert len(repo.safety_events) == len(ops.actions) == 1
+    repo.active_safety_halts = lambda **_: []
+    definition["control_generation"] += 2
+    _one_poll(repo, ops, definition)
+    # Acknowledgement after a halt but before pause can also leave the same generation.
+    tail.write_bytes(b"x" * 970)
+    _one_poll(repo, ops, definition)
+    assert len({row["request_id"] for row in repo.safety_events}) == 3
+    assert len({row["request_id"] for row in ops.actions}) == 3
+    for event, operation in zip(repo.safety_events, ops.actions, strict=True):
+        assert event["request_id"].split(":")[1] == operation["request_id"].split(":")[1]
