@@ -312,8 +312,7 @@ class ContinuousCollectorSupervisor:
                 or definition["series_id"] != release.series_id):
             raise RuntimeError("book_handoff_inactive_or_stale")
         release.successor_config(definition["config"])
-        if release.delivery == "retained":
-            self.repository.check_retained_handoff(release, definition["config"])
+        self.repository.check_book_handoff(release, definition["config"])
         adapter._request_release(release)
 
     def start(self) -> None:
