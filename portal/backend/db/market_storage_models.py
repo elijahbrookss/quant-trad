@@ -59,8 +59,6 @@ class MarketFactHotPayloadRecord(Base):
 # remains necessary after ID foreign keys move to the global registry.
 MarketFactHotPayloadRecord.__table__.add_is_dependent_on(MarketFactVersionRecord.__table__)
 
-Index("ix_market_fact_payload_gin", MarketFactHotPayloadRecord.payload,
-      postgresql_using="gin", postgresql_ops={"payload": "jsonb_path_ops"})
 Index("ix_market_fact_provenance_gin", MarketFactHotPayloadRecord.provenance,
       postgresql_using="gin", postgresql_ops={"provenance": "jsonb_path_ops"})
 Index(
