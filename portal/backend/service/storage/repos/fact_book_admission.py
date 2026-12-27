@@ -50,6 +50,44 @@ def resolve_book_source_revisions(session, *, rows, object_store, max_rows, max_
     return [sources[identity] for identity in sorted(sources)]
 
 
+def _hot_book_position_ids(session, indexed, *, max_rows, check_budget, budget_error):
+    """Plan the dated headers once per batch, retaining each root's own clocks.
+
+    The lateral limit keeps the lookup keyed to the requested series/position.
+    Limit the whole batch before sorting. If either limit truncates the
+    selection, the extra row rejects the batch before any result is used.
+    """
+    locators = [{name: item[name] for name in ("root_id", "series_id", "observation_key", "commit_seq")} |
+                {"known_at": item["known_at"].isoformat()} for item in indexed.values()]
+    selections = defaultdict(list)
+    count = 0
+    for offset in range(0, len(locators), 128):
+        if check_budget is not None:
+            check_budget()
+        found = session.execute(text("""
+            WITH matches AS (
+                SELECT requested.root_id, source.id, source.market_commit_seq
+                FROM jsonb_to_recordset(CAST(:requests AS jsonb)) AS requested(
+                    root_id text,series_id bigint,observation_key text,commit_seq bigint,known_at timestamptz)
+                CROSS JOIN LATERAL (
+                    SELECT source.id,source.market_commit_seq FROM market.fact_versions AS source
+                    WHERE source.series_id=requested.series_id AND source.fact_type='market.l2_book'
+                      AND source.observation_key=requested.observation_key
+                      AND source.market_commit_seq<=requested.commit_seq AND source.known_at<=requested.known_at
+                    LIMIT :limit
+                ) AS source
+                LIMIT :limit
+            )
+            SELECT root_id,id FROM matches ORDER BY root_id,market_commit_seq,id
+        """), {"requests": json.dumps(locators[offset:offset + 128]), "limit": max_rows - count + 1}).all()
+        count += len(found)
+        if count > max_rows:
+            raise RuntimeError(f"{budget_error}: reduce archive page size")
+        for root, identity in found:
+            selections[root].append(identity)
+    return selections, count
+
+
 def resolve_book_position_revisions(session, *, requests, object_store, max_rows, max_logical_bytes,
                                     max_file_bytes=128 * 1024**2, check_budget=None):
     """Resolve named immutable book witnesses without constructing fake Facts.
@@ -73,27 +111,10 @@ def resolve_book_position_revisions(session, *, requests, object_store, max_rows
         key = ":".join(str(position[name]) for name in
                        ("definition_id", "session_id", "connection_epoch", "receive_ordinal", "event_ordinal"))
         indexed[item["root_id"]] = {**item, "observation_key": key}
-    locators = [{name: item[name] for name in ("root_id", "series_id", "observation_key", "commit_seq")} |
-                {"known_at": item["known_at"].isoformat()} for item in indexed.values()]
-    selections = defaultdict(list)
-    count = 0
-    for offset in range(0, len(locators), 128):
-        if check_budget is not None:
-            check_budget()
-        found = session.execute(text("""
-            SELECT requested.root_id, source.id
-            FROM jsonb_to_recordset(CAST(:requests AS jsonb)) AS requested(
-                root_id text,series_id bigint,observation_key text,commit_seq bigint,known_at timestamptz)
-            JOIN market.fact_versions AS source ON source.series_id=requested.series_id
-              AND source.fact_type='market.l2_book' AND source.observation_key=requested.observation_key
-              AND source.market_commit_seq<=requested.commit_seq AND source.known_at<=requested.known_at
-            ORDER BY requested.root_id,source.market_commit_seq,source.id LIMIT :limit
-        """), {"requests": json.dumps(locators[offset:offset + 128]), "limit": max_rows - count + 1}).all()
-        count += len(found)
-        if count > max_rows:
-            raise RuntimeError("canonical_book_source_budget_exceeded: reduce archive page size")
-        for root, identity in found:
-            selections[root].append(identity)
+    selections, count = _hot_book_position_ids(
+        session, indexed, max_rows=max_rows, check_budget=check_budget,
+        budget_error="canonical_book_source_budget_exceeded",
+    )
     reader = PostgresCanonicalFactStorageRepository(object_store_factory=lambda: object_store,
         limits=FactArchiveLimits(max_rows=max(10_000, max_rows), max_logical_bytes=max_logical_bytes,
                                 max_file_bytes=max_file_bytes))
@@ -190,13 +211,12 @@ def verify_book_metadata_and_checkpoints(session, *, rows, object_store, byte_ve
         raise RuntimeError("canonical_book_metadata_budget_exceeded: reduce archive page size")
     dependencies = {}
     checkpoint_contexts = []
-    source_selections = {}
+    checkpoint_requests = {}
     cold_candidates = {}
     reader = PostgresCanonicalFactStorageRepository(object_store_factory=lambda: object_store,
         limits=FactArchiveLimits(max_rows=max(10_000, max_rows), max_logical_bytes=max_logical_bytes,
                                 max_file_bytes=max_file_bytes))
     cold = reader.cold_history(session) if _cold_enabled(session) else None
-    source_count = 0
     wanted = None if bound_checkpoint_ids is None else set(bound_checkpoint_ids)
     for (series_id, interval_id, product_id), (row, position) in scopes.items():
         if check_budget is not None:
@@ -275,29 +295,36 @@ def verify_book_metadata_and_checkpoints(session, *, rows, object_store, byte_ve
             # canonical book Fact can commit. Both clocks are bounded by the
             # page root. Exact position and state checks below keep proof of the
             # checkpoint itself independent of the later canonical acceptance.
-            source_ids = session.execute(text("""
-                SELECT id FROM market.fact_versions
-                WHERE series_id=:series AND fact_type='market.l2_book' AND observation_key=:key
-                  AND market_commit_seq<=:seq AND known_at<=:known_at
-                ORDER BY market_commit_seq,id LIMIT :limit
-            """), {"series": series_id, "key": source_key, "seq": row["market_commit_seq"],
-                   "known_at": row["known_at"], "limit": max_rows - source_count + 1}).scalars().all()
+            checkpoint_requests[checkpoint["id"]] = {
+                "root_id": checkpoint["id"], "series_id": series_id, "observation_key": source_key,
+                "commit_seq": row["market_commit_seq"], "known_at": row["known_at"],
+            }
+            checkpoint_contexts.append((checkpoint, opening, position, contract))
+    source_selections, _ = _hot_book_position_ids(
+        session, checkpoint_requests, max_rows=max_rows, check_budget=check_budget,
+        budget_error="canonical_book_checkpoint_source_budget_exceeded",
+    )
+    if cold is not None:
+        # Charge hot and cold edges in checkpoint order, including repeated sources.
+        source_count = 0
+        for checkpoint_id, request in checkpoint_requests.items():
+            if check_budget is not None:
+                check_budget()
+            source_ids = source_selections[checkpoint_id]
             source_count += len(source_ids)
-            if cold is not None:
-                candidates = set(cold.key_candidate_ids(
-                    session, series_id=series_id, key=source_key, max_candidates=max_rows - source_count,
-                )) - set(source_ids)
-                cold_candidates[checkpoint["id"]] = (
-                    candidates, row["market_commit_seq"], row["known_at"], series_id, source_key,
-                )
-                source_count += len(candidates)
             if source_count > max_rows:
                 raise RuntimeError("canonical_book_checkpoint_source_budget_exceeded: reduce archive page size")
-            source_selections[checkpoint["id"]] = source_ids
-            checkpoint_contexts.append((checkpoint, opening, position, contract))
+            candidates = set(cold.key_candidate_ids(
+                session, series_id=request["series_id"], key=request["observation_key"],
+                max_candidates=max_rows - source_count,
+            )) - set(source_ids)
+            cold_candidates[checkpoint_id] = candidates
+            source_count += len(candidates)
+            if source_count > max_rows:
+                raise RuntimeError("canonical_book_checkpoint_source_budget_exceeded: reduce archive page size")
     sources = {row["id"]: row for row in rows}
     requested = ({identity for ids in source_selections.values() for identity in ids}
-                 | {identity for ids, *_ in cold_candidates.values() for identity in ids})
+                 | {identity for ids in cold_candidates.values() for identity in ids})
     additional = read_checkpoint_dependency_rows(session, sorted(requested - sources.keys()), reader=reader,
         byte_verifier=byte_verifier, max_logical_bytes=max_logical_bytes,
         max_objects=max_objects, check_budget=check_budget,
@@ -305,13 +332,14 @@ def verify_book_metadata_and_checkpoints(session, *, rows, object_store, byte_ve
     for source in additional.values():
         record_from_storage_row(source)
     sources.update(additional)
-    for checkpoint_id, (candidates, commit, known_at, series_id, source_key) in cold_candidates.items():
+    for checkpoint_id, candidates in cold_candidates.items():
+        request = checkpoint_requests[checkpoint_id]
         for identity in sorted(candidates):
             row = sources[identity]
-            if (row["series_id"] != series_id or row["observation_key"] != source_key
+            if (row["series_id"] != request["series_id"] or row["observation_key"] != request["observation_key"]
                     or row["fact_type"] != "market.l2_book"):
                 raise RuntimeError(f"canonical_book_checkpoint_source_scope_mismatch: checkpoint_id={checkpoint_id}")
-            if row["market_commit_seq"] <= commit and row["known_at"] <= known_at:
+            if row["market_commit_seq"] <= request["commit_seq"] and row["known_at"] <= request["known_at"]:
                 source_selections[checkpoint_id].append(identity)
     retained = set()
     for checkpoint, opening, position, contract in checkpoint_contexts:
