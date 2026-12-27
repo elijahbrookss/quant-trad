@@ -330,7 +330,7 @@ class QualificationEvidence:
     product_contract_registered: bool
     storage_writable: bool
     filesystem_free_bytes: int
-    spool_bytes: int
+    spool_bytes: int | None
     max_spool_bytes: int
     active_halt_scopes: tuple[str, ...]
     reasons: tuple[str, ...]
@@ -339,6 +339,10 @@ class QualificationEvidence:
     def __post_init__(self) -> None:
         if self.schema_version != QUALIFICATION_EVIDENCE_VERSION:
             raise ValueError("unsupported qualification evidence schema")
+        if self.spool_bytes is None and not {
+            "spool_measurement_pending", "spool_measurement_unavailable",
+        }.intersection(self.reasons):
+            raise ValueError("unavailable spool measurement must disqualify the stream")
         for name in ("definition_id", "fleet_id", "policy_hash"):
             object.__setattr__(self, name, _required(getattr(self, name), field=name))
         evaluated = self.evaluated_at

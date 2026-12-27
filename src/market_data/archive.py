@@ -26,7 +26,7 @@ from typing import Any, Callable, Protocol
 
 from core.settings import get_settings
 from core.storage_mounts import (
-    require_configured_archive_mount, require_configured_working_mount,
+    StorageMountError, require_configured_archive_mount, require_configured_working_mount,
     require_configured_staging_mount,
 )
 from .archive_namespace import archive_namespace
@@ -172,24 +172,51 @@ def _safe_component(value: str) -> str:
     return safe
 
 
-def spool_backlog_bytes(root: Path, *, definition_id: str | None = None) -> int:
-    root_path = Path(root)
+def checked_spool_directory(root: Path, *, definition_id: str | None) -> Path | None:
+    directory = Path(root)
     if definition_id is not None:
-        root_path = root_path / _safe_component(definition_id)
-    if not root_path.exists():
+        directory /= _safe_component(definition_id)
+    try:
+        mode = directory.lstat().st_mode
+    except FileNotFoundError:
+        require_configured_working_mount(directory)
+        return None  # No segment yet.
+    if not stat.S_ISDIR(mode):
+        raise NotADirectoryError(str(directory))
+    require_configured_working_mount(directory)
+    if not os.access(directory, os.R_OK | os.X_OK):
+        raise PermissionError(str(directory))
+    return directory
+
+
+def spool_backlog_bytes(
+    root: Path, *, definition_id: str | None = None, require_directory: bool = False,
+) -> int:
+    directory = checked_spool_directory(root, definition_id=definition_id)
+    if directory is None:
+        if require_directory:
+            raise FileNotFoundError("market_spool_directory_lost: tracked bytes remain")
         return 0
+    # glob silently skips unreadable subtrees. A partial sum must never
+    # replace the writer's count or qualify a new owner.
+    pending = [str(directory)]
     total = 0
-    for path in root_path.rglob("*"):
-        if path.suffix not in {".open", ".sealed"}:
-            continue
-        try:
-            if path.is_file():
-                total += path.stat().st_size
-        except FileNotFoundError:
-            # A segment may be atomically renamed or deleted while an off-thread
-            # reconciliation walks the tree. The tracker applies the scan only
-            # when no tracked mutation overlapped it.
-            continue
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if entry.is_symlink():
+                    raise OSError(f"market_spool_unexpected_link: {entry.path}")
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(entry.path)
+                elif entry.name.endswith((".open", ".sealed")):
+                    try:
+                        info = entry.stat()
+                    except FileNotFoundError:
+                        # Seal/discard can race a scan. Overlapping mutations
+                        # disqualify the entire reconciliation below.
+                        continue
+                    if stat.S_ISREG(info.st_mode):
+                        total += info.st_size
     return total
 
 
@@ -229,6 +256,7 @@ class SpoolBacklogTracker:
         self._mutation_version = 0
         self._active_mutations = 0
         self._uncertain = False
+        self._scan_failed = False
         self._lock = threading.Lock()
 
     @classmethod
@@ -257,6 +285,12 @@ class SpoolBacklogTracker:
     def current_bytes(self) -> int:
         with self._lock:
             return self._bytes
+
+    @property
+    def confirmed_bytes(self) -> int | None:
+        """Completed durable deltas only. Uncertain accounting cannot qualify a stream."""
+        with self._lock:
+            return None if self._uncertain or self._scan_failed else self._bytes
 
     def require_capacity(
         self,
@@ -321,10 +355,19 @@ class SpoolBacklogTracker:
         with self._lock:
             start_version = self._mutation_version
             start_active = self._active_mutations
-        observed = spool_backlog_bytes(
-            self.root,
-            definition_id=self.definition_id,
-        )
+            require_directory = self._bytes > 0
+        try:
+            observed = spool_backlog_bytes(
+                self.root,
+                definition_id=self.definition_id,
+                require_directory=require_directory,
+            )
+        except (StorageMountError, OSError):
+            # Retain all durable deltas and the per-frame guard. Require a
+            # fresh measurement for supervision until a clean scan applies.
+            with self._lock:
+                self._scan_failed = True
+            raise
         with self._lock:
             tracked_before = self._bytes
             applied = (
@@ -333,8 +376,11 @@ class SpoolBacklogTracker:
                 and self._mutation_version == start_version
             )
             if applied:
+                # A concurrent older scan may no longer replace this one.
+                self._mutation_version += 1
                 self._bytes = observed
                 self._uncertain = False
+                self._scan_failed = False
             tracked_after = self._bytes
         return SpoolBacklogReconciliation(
             tracked_bytes_before=tracked_before,
@@ -568,8 +614,17 @@ class DurableRawSpoolSegment:
             if _sha256_file(self.sealed_path) != _sha256_file(self.open_path):
                 raise RuntimeError("market_spool_conflict: sealed segment differs")
             return self.sealed_path
-        os.replace(self.open_path, self.sealed_path)
-        _fsync_directory(self.sealed_path.parent)
+        if self.backlog_tracker is not None:
+            self.backlog_tracker._begin_mutation()
+        try:
+            os.replace(self.open_path, self.sealed_path)
+            _fsync_directory(self.sealed_path.parent)
+        except BaseException:
+            if self.backlog_tracker is not None:
+                self.backlog_tracker._abandon_mutation()
+            raise
+        if self.backlog_tracker is not None:
+            self.backlog_tracker._finish_mutation(0)
         return self.sealed_path
 
     def records(self) -> Iterator[RawStreamRecord]:

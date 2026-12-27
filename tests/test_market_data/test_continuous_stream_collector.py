@@ -30,6 +30,7 @@ from portal.backend.service.market.continuous_stream_collector import (
     _ProjectionResync,
     _SegmentCheckpoint,
     _SessionEventWriter,
+    live_spool_tracker,
 )
 from portal.backend.service.market.market_structure_service import _CaptureAnalyzer
 from portal.backend.service.storage.repos.market_structure import StreamClaim
@@ -1707,6 +1708,8 @@ def test_continuous_runtime_accepts_registered_non_coinbase_transport_and_projec
             self.connect_attempts = 0
 
         async def connect(self):
+            self.owner = asyncio.current_task()
+            self.tracker = live_spool_tracker(self.owner)
             self.connect_attempts += 1
             if self.connect_attempts == 1:
                 raise ConnectionError("injected connect failure")
@@ -1716,6 +1719,7 @@ def test_continuous_runtime_accepts_registered_non_coinbase_transport_and_projec
             return None
 
         async def raw_messages(self):
+            self.child_tracker = live_spool_tracker(asyncio.current_task())
             yield ProviderRawMessage.build(
                 provider="FUTURE_PROVIDER",
                 venue="DIRECT",
@@ -1828,6 +1832,9 @@ def test_continuous_runtime_accepts_registered_non_coinbase_transport_and_projec
     assert result["raw_records"] == 1
     assert result["quotes"] == 1
     assert stream.connect_attempts == 2
+    assert stream.tracker.owns(root=working / "spool", definition_id=claim.definition_id)
+    assert stream.child_tracker is None
+    assert live_spool_tracker(stream.owner) is None
     assert repository.released is True
     assert [row["event_type"] for row in repository.events] == [
         "provider_disconnected",

@@ -120,6 +120,22 @@ def _stable_hash(value: Mapping[str, Any]) -> str:
     return hashlib.sha256(_json(value).encode("utf-8")).hexdigest()
 
 
+def _session_event_material(
+    *, session_id: str, event_ordinal: int, connection_epoch: int, event_type: str,
+    occurred_at: datetime, reason: Optional[str], evidence: Optional[Mapping[str, Any]],
+) -> dict[str, Any]:
+    return {
+        "schema_version": "market.stream_session_event.v1",
+        "session_id": session_id,
+        "event_ordinal": int(event_ordinal),
+        "connection_epoch": int(connection_epoch),
+        "event_type": str(event_type),
+        "occurred_at": _utc(occurred_at).isoformat(),
+        "reason": reason,
+        "evidence": dict(evidence or {}),
+    }
+
+
 def _token_hash(value: str) -> str:
     return hashlib.sha256(str(value).encode("utf-8")).hexdigest()
 
@@ -1326,6 +1342,55 @@ class PostgresMarketStructureRepository:
             ).mappings().all()
         return [dict(row) for row in rows]
 
+    def record_automatic_warning(
+        self,
+        *,
+        request_id: str,
+        definition_id: str,
+        owner_id: str,
+        reason: str,
+        policy_hash: str,
+        evidence: Mapping[str, Any],
+    ) -> None:
+        """Retain the first immutable sample for this stream/policy/reason window."""
+        intent = {
+            "scope_type": "stream",
+            "scope_id": definition_id,
+            "event_type": "warning",
+            "severity": "warning",
+            "reason": reason,
+            "policy_hash": policy_hash,
+        }
+
+        def already_sampled() -> bool:
+            with db.session() as session:
+                stored = session.execute(
+                    text("""
+                        SELECT scope_type, scope_id, event_type, severity, actor_id,
+                               reason, policy_hash
+                        FROM market.collector_safety_events WHERE request_id = :request_id
+                    """),
+                    {"request_id": request_id},
+                ).mappings().first()
+            return (
+                stored is not None
+                and str(stored["actor_id"]).startswith("supervisor:")
+                and all(stored[key] == value for key, value in intent.items())
+            )
+
+        if already_sampled():
+            return
+        try:
+            self.record_safety_event(
+                request_id=request_id, actor_id=f"supervisor:{owner_id}",
+                evidence=evidence, **intent,
+            )
+        except ValueError as exc:
+            # A concurrent supervisor may have recorded the first sample.
+            # Every unrelated conflict still fails the strict request contract.
+            if str(exc) != "collector_safety_request_conflict" or not already_sampled():
+                raise
+
     def record_safety_event(
         self,
         *,
@@ -1376,7 +1441,7 @@ class PostgresMarketStructureRepository:
             },
         )
         with db.session() as session:
-            session.execute(
+            inserted = session.execute(
                 text(
                     """
                     INSERT INTO market.collector_safety_events (
@@ -1388,6 +1453,7 @@ class PostgresMarketStructureRepository:
                         :severity, :occurred_at, :actor_id, :reason, :policy_hash,
                         :evidence_hash, CAST(:evidence AS jsonb)
                     ) ON CONFLICT (request_id) DO NOTHING
+                    RETURNING *
                     """
                 ),
                 {
@@ -1404,8 +1470,10 @@ class PostgresMarketStructureRepository:
                     "evidence_hash": evidence_hash,
                     "evidence": _json(evidence_payload),
                 },
-            )
-            stored = session.execute(
+            ).mappings().one_or_none()
+            # Only a newly appended event owns a state transition. A replay
+            # still checks the original intent but cannot overwrite a later halt.
+            stored = inserted if inserted is not None else session.execute(
                 text(
                     """
                     SELECT * FROM market.collector_safety_events
@@ -1436,8 +1504,20 @@ class PostgresMarketStructureRepository:
             }
             if stored_identity != requested_identity:
                 raise ValueError("collector_safety_request_conflict")
-            if event in {"halted", "acknowledged"}:
+            if inserted is not None and event in {"halted", "acknowledged"}:
                 active = event == "halted"
+                if not active and "halt_event_id" in evidence_payload:
+                    # Serialize a targeted acknowledgement with replacement halts.
+                    current_halt = session.scalar(
+                        text("""
+                            SELECT halt_event_id FROM market.collector_safety_state
+                            WHERE scope_type = :scope AND scope_id = :scope_id
+                            FOR UPDATE
+                        """),
+                        {"scope": scope, "scope_id": scoped_id},
+                    )
+                    if current_halt is None or current_halt != evidence_payload["halt_event_id"]:
+                        raise ValueError(f"collector_safety_halt_mismatch: scope={scope}:{scoped_id}")
                 session.execute(
                     text(
                         """
@@ -2104,16 +2184,11 @@ class PostgresMarketStructureRepository:
         occurred = _utc(occurred_at)
         received = _utc(received_at or occurred)
         known_at = max(occurred, received)
-        material = {
-            "schema_version": "market.stream_session_event.v1",
-            "session_id": claim.session_id,
-            "event_ordinal": int(event_ordinal),
-            "connection_epoch": int(connection_epoch),
-            "event_type": str(event_type),
-            "occurred_at": occurred.isoformat(),
-            "reason": reason,
-            "evidence": dict(evidence or {}),
-        }
+        material = _session_event_material(
+            session_id=claim.session_id, event_ordinal=event_ordinal,
+            connection_epoch=connection_epoch, event_type=event_type,
+            occurred_at=occurred, reason=reason, evidence=evidence,
+        )
         evidence_hash = _stable_hash(material)
         event_id = _version_id("mse", material)
         with (db.session() if _session is None else nullcontext(_session)) as session:
@@ -3054,6 +3129,45 @@ class PostgresMarketStructureRepository:
                 },
             )
         return event_id
+
+    def book_segment_publication(
+        self, *, definition_id: str, session_id: str, connection_epoch: int, spool_segment_id: str,
+    ) -> Optional[Mapping[str, Any]]:
+        """Read one unambiguous, content-checked capture receipt for replay."""
+        with db.session() as session:
+            rows = session.execute(
+                text(
+                    """
+                    SELECT e.*, m.id AS original_id, m.record_count AS original_count,
+                           m.content_fingerprint AS original_hash
+                    FROM market.stream_session_events e
+                    LEFT JOIN market.raw_archive_manifests m
+                      ON m.id = (e.evidence ->> 'manifest_id')
+                     AND m.definition_id = e.definition_id AND m.session_id = e.session_id
+                     AND m.connection_epoch = e.connection_epoch
+                     AND m.spool_segment_id = :spool_segment_id
+                    WHERE e.definition_id = :definition_id AND e.session_id = :session_id
+                      AND e.connection_epoch = :connection_epoch
+                      AND e.event_type = 'book_segment_canonicalized'
+                      AND e.evidence ->> 'spool_segment_id' = :spool_segment_id
+                    LIMIT 2
+                    """
+                ),
+                dict(definition_id=definition_id, session_id=session_id,
+                     connection_epoch=connection_epoch, spool_segment_id=spool_segment_id),
+            ).mappings().all()
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        material = _session_event_material(
+            session_id=session_id, event_ordinal=row["event_ordinal"],
+            connection_epoch=connection_epoch, event_type=row["event_type"],
+            occurred_at=row["occurred_at"], reason=row["reason"], evidence=row["evidence"],
+        )
+        digest = _stable_hash(material)
+        if row["evidence_hash"] != digest or row["id"] != f"mse_{digest}":
+            raise RuntimeError("market_book_replay_invalid: publication receipt mismatch")
+        return dict(row)
 
     def list_session_quality_events(
         self, *, definition_id: str, session_id: str

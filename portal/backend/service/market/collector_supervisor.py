@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Mapping, Protocol, Sequence
 
+from core.storage_mounts import StorageMountError
 from market_data.collector_operations import CollectorAction, CollectorKind
 from market_data.stream_enrollment import BookDeliveryRelease, book_output_series
 
@@ -22,11 +23,12 @@ from ..storage.repos.collector_operations import (
     PostgresCollectorOperationsRepository,
     collector_operations_repository,
 )
-from .continuous_stream_collector import DEFAULT_STORAGE_ROOT
 from .continuous_stream_collector import (
+    DEFAULT_STORAGE_ROOT,
     CoinbaseContinuousTransportAdapter,
     CoinbaseLevel2BookProjectionAdapter,
     CoinbaseMarketTradeProjectionAdapter,
+    live_spool_tracker,
 )
 from .continuous_stream_runtime import (
     ContinuousStreamRuntime,
@@ -406,37 +408,76 @@ class ContinuousCollectorSupervisor:
                     self.registry.resolve(definition)
                 except ValueError:
                     adapter_supported = False
-                qualification, safety = evaluate_collector_safety(
+                state = tasks.get(definition_id)
+                generation = int(definition.get("control_generation") or 0)
+                checks = dict(
                     definition=definition,
                     repository=self.repository,
                     adapter_supported=adapter_supported,
                     storage_root=DEFAULT_STORAGE_ROOT,
                 )
+                current_owner = False
+                if state is None or state.task.done():
+                    qualification, safety = await asyncio.to_thread(
+                        evaluate_collector_safety, **checks
+                    )
+                else:
+                    current_owner = (
+                        not state.stop_event.is_set()
+                        and state.control_generation == generation
+                    )
+                    tracker = live_spool_tracker(state.task) if current_owner else None
+                    if tracker is not None and tracker.confirmed_bytes is None:
+                        # Never sample mutable paths outside the writer's fence.
+                        try:
+                            scan = await asyncio.to_thread(tracker.reconcile)
+                        except (StorageMountError, OSError):
+                            logger.exception(
+                                "collector_safety_reconciliation_failed | definition_id=%s",
+                                definition_id,
+                            )
+                        else:
+                            if not scan.applied:
+                                tracker = None
+                        if self._stop.is_set():
+                            break
+                        if live_spool_tracker(state.task) is not tracker:
+                            tracker = None
+                    qualification, safety = evaluate_collector_safety(
+                        **checks, tracker=tracker, owner_active=True
+                    )
+                if self._stop.is_set():
+                    break
                 if safety.severity == "warning":
                     window = int(now.timestamp()) // 300
                     reason_key = ",".join(safety.reasons)
                     request_digest = hashlib.sha256(
-                        f"{definition_id}:{window}:{reason_key}".encode("utf-8")
+                        f"{definition_id}:{qualification.policy_hash}:{window}:{reason_key}".encode()
                     ).hexdigest()
-                    self.repository.record_safety_event(
+                    self.repository.record_automatic_warning(
                         request_id=f"auto-warning:{request_digest}",
-                        scope_type="stream",
-                        scope_id=definition_id,
-                        event_type="warning",
-                        severity="warning",
-                        actor_id=f"supervisor:{self.owner_id}",
+                        definition_id=definition_id,
+                        owner_id=self.owner_id,
                         reason=reason_key,
                         policy_hash=qualification.policy_hash,
                         evidence=safety.evidence,
                     )
                 if not qualification.qualified:
-                    if "safety_halt_active" not in qualification.reasons:
-                        reason_key = ",".join(qualification.reasons)
+                    if current_owner and qualification.reasons == ("spool_measurement_pending",):
+                        # Only this already-admitted task may finish recovery.
+                        # No replacement can start until its files are released.
+                        desired[definition_id] = (definition, generation)
+                        continue
+                    if (
+                        safety.severity == "critical"
+                        and "safety_halt_active" not in qualification.reasons
+                    ):
+                        reason_key = ",".join(safety.reasons)
+                        # The qualification binds the stream, policy, measurements
+                        # and evaluation time. A new breach after acknowledgement
+                        # must not replay the original halt or pause.
                         request_digest = hashlib.sha256(
-                            (
-                                f"{definition_id}:{qualification.policy_hash}:"
-                                f"{reason_key}"
-                            ).encode("utf-8")
+                            f"{generation}:{qualification.evidence_hash}".encode()
                         ).hexdigest()
                         self.repository.record_safety_event(
                             request_id=f"auto-halt:{request_digest}",
@@ -467,10 +508,7 @@ class ContinuousCollectorSupervisor:
                         + ",".join(qualification.reasons)
                     )
                     continue
-                desired[definition_id] = (
-                    definition,
-                    int(definition.get("control_generation") or 0),
-                )
+                desired[definition_id] = (definition, generation)
 
             for definition_id, state in list(tasks.items()):
                 desired_item = desired.get(definition_id)
@@ -480,6 +518,7 @@ class ContinuousCollectorSupervisor:
                 )
                 expected_stop = bool(
                     desired_item is None or changed or self._stop.is_set()
+                    or state.stop_event.is_set()
                 )
                 if expected_stop:
                     state.stop_event.set()
@@ -547,6 +586,8 @@ class ContinuousCollectorSupervisor:
                 del tasks[definition_id]
 
             for definition_id, (definition, control_generation) in desired.items():
+                if self._stop.is_set():
+                    break
                 if definition_id in tasks or definition_id in completed_this_pass:
                     continue
                 if time.monotonic() < restart_after.get(definition_id, 0.0):

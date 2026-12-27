@@ -508,9 +508,26 @@ support, exact product registration, writable storage, actual filesystem free
 bytes, current spool utilization, and applicable persistent latches. Operators
 do not supply an optimistic storage budget to make a stream eligible.
 
+Free bytes and projected archive growth refer to the archive filesystem.
+Spool utilization counts the stream's open and sealed bytes under its configured
+working root, which defaults to the archive root. The supervisor reads the
+current writer's reconciled byte count for the same definition and control
+generation. A stream with no active owner is measured from its files off the
+capture loop. An uncertain writer instead uses its existing reconciliation
+guard. A scan that fails or overlaps a mutation cannot replace tracked bytes.
+A pending measurement permits only the existing task to finish recovery. A new
+owner must wait for any drain and a fresh check. If the mount or the measurement
+is unavailable, the stream drains or waits for fresh qualification. Unknown
+bytes alone do not create or clear a persistent halt.
+Measured warnings and critical thresholds still apply. The writer still checks
+capacity before every append and requires reconciliation after uncertain writes.
+
 Warning thresholds append immutable safety evidence and trigger Grafana without
-stopping collection. Critical thresholds append evidence, latch the stream,
-disable desired work, and let the normal collector shutdown drain archives and
+stopping collection. The first sample for each stream, policy and warning
+reason set owns its five-minute window across polls and restarts. A critical
+reading after acknowledgement gets a fresh halt and pause tied to that
+evaluation and control generation. Critical thresholds append evidence, latch
+the stream, disable desired work, and let the normal collector shutdown drain archives and
 canonicalization before the lease is released. Local spool exhaustion remains
 an immediate fail-closed condition.
 
@@ -518,6 +535,10 @@ Safety state is a database projection derived from append-only warning, halt,
 and acknowledgement events. The applicable `global:*`, fleet, and stream scopes
 are checked on every supervisor pass, so process/container restart cannot clear
 a halt. A distinct operator acknowledgement is required to release a scope.
+Replaying a request checks its original intent and leaves the current latch
+unchanged. An acknowledgement that supplies `evidence.halt_event_id` must match
+the scope's current halt when it commits. A mismatch rejects the request and
+its event together. Acknowledgement alone never resumes a paused stream.
 
 ## Server Promotion Evidence
 

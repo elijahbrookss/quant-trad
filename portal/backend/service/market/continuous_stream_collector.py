@@ -14,6 +14,7 @@ import hashlib
 import logging
 import threading
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -590,6 +591,16 @@ class CoinbaseLevel2BookProjectionAdapter:
         }
 
 
+# Supervision can sample its own live writer without a second per-stream
+# registry. Child tasks inherit context, so require the exact owner too.
+_LIVE_SPOOL: ContextVar[tuple[asyncio.Task, SpoolBacklogTracker]] = ContextVar("live_spool")
+
+
+def live_spool_tracker(task: asyncio.Task) -> SpoolBacklogTracker | None:
+    binding = task.get_context().get(_LIVE_SPOOL)
+    return binding[1] if binding and binding[0] is task and not task.done() else None
+
+
 class ContinuousStreamRuntime:
     """Provider-neutral long-lived lease, WAL, archive, and reconnect runtime."""
 
@@ -783,6 +794,7 @@ class ContinuousStreamRuntime:
         disconnect_started: float | None = None
         backoff = policy.reconnect.initial_backoff_seconds
         last_lease_heartbeat = time.monotonic()
+        token = _LIVE_SPOOL.set((asyncio.current_task(), backlog_tracker))
         try:
             while not stop_requested():
                 self._raise_if_finalizer_failed(finalizer, definition_id)
@@ -1176,6 +1188,7 @@ class ContinuousStreamRuntime:
                 )
             raise
         finally:
+            _LIVE_SPOOL.reset(token)
             reconciler.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await reconciler

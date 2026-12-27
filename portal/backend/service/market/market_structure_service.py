@@ -39,6 +39,7 @@ from market_data.archive import (
     SpoolBacklogTracker,
     publish_compacted_raw_archives,
     publish_spool_archive,
+    raw_archive_content_fingerprint,
     read_raw_archive_parquet,
 )
 from market_data.book_certification import BookDeliveryRange, CertifiedBookSpan, unpack_book_contract
@@ -2902,6 +2903,46 @@ class MarketStructureService:
             ).to_dict()
         return result
 
+    def _terminal_second_was_open(
+        self, *, definition_id: str, session_id: str,
+        records: Sequence[RawStreamRecord], states: Sequence[BookStateView], start: datetime, end: datetime,
+    ) -> bool:
+        """Require independent evidence that every candidate belonged to the open tail."""
+        last = records[-1]
+        receipt = self.repository.book_segment_publication(
+            definition_id=definition_id, session_id=session_id,
+            connection_epoch=last.connection_epoch, spool_segment_id=last.spool_segment_id,
+        )
+        if not receipt or not start <= receipt["occurred_at"] < end:
+            return False
+        evidence = receipt["evidence"]
+        # Original manifests remain immutable even when compaction has
+        # replaced their physical objects. Bind to actual replayed bytes.
+        segment = [row for row in records if row.spool_segment_id == last.spool_segment_id]
+        if (
+            evidence.get("terminal") is not True
+            or evidence.get("spool_segment_id") != last.spool_segment_id
+            or not receipt["original_id"] or receipt["original_id"] != evidence.get("manifest_id")
+            or evidence.get("record_count") != len(segment)
+            or len(segment) != receipt["original_count"]
+            or any(
+                row.session_id != session_id or row.definition_id != definition_id
+                or row.connection_epoch != last.connection_epoch
+                or row.received_at > receipt["occurred_at"] for row in segment
+            )
+            or receipt["original_hash"] != raw_archive_content_fingerprint(
+                raw_record_ids=(row.raw_record_id for row in segment),
+                raw_frame_sha256=(row.raw_frame_sha256 for row in segment),
+            )
+        ):
+            return False
+        positions = {(row.connection_epoch, row.receive_ordinal) for row in segment}
+        return len(positions) == len(segment) and all(
+            (state.source_position.connection_epoch, state.source_position.receive_ordinal)
+            in positions
+            for state in states if start <= state.effective_at < end
+        )
+
     def replay_book_session(
         self,
         *,
@@ -2966,6 +3007,7 @@ class MarketStructureService:
         )
         operations: list[tuple[str, BookSourcePosition, Any]] = []
         invalidating_classes = {
+            "collector_restart_gap",
             "sequence_gap",
             "out_of_order",
             "heartbeat_gap",
@@ -2991,12 +3033,14 @@ class MarketStructureService:
                 received_at=record.received_at.isoformat(),
                 raw_ref={"raw_record_id": record.raw_record_id},
             )
-            for quality in quality_by_position.get(
+            frame_start = len(operations)
+            boundaries = quality_by_position.pop(
                 (record.connection_epoch, record.receive_ordinal), ()
-            ):
+            )
+            for quality in boundaries:
                 evidence = dict(quality.get("evidence") or {})
                 event_ordinal = int(evidence.pop("event_ordinal", 0))
-                evidence.pop("book_quality_evidence_hash", None)
+                quality_hash = evidence.pop("book_quality_evidence_hash", None)
                 position = BookSourcePosition(
                     definition_id=definition_id,
                     session_id=session_id,
@@ -3010,6 +3054,20 @@ class MarketStructureService:
                     receive_ordinal=record.receive_ordinal,
                     event_ordinal=event_ordinal,
                 )
+                if quality["classification"] == "collector_restart_gap":
+                    gap = BookQualityEvidence(
+                        classification="collector_restart_gap", reason=quality["reason"],
+                        position=position, known_at=quality["known_at"],
+                        raw_record_id=record.raw_record_id, invalidating=True, evidence=evidence,
+                    )
+                    if (
+                        quality["raw_record_id"] != record.raw_record_id
+                        or quality["id"] != f"msq_{quality['evidence_hash']}"
+                        or quality["detected_at"] != quality["known_at"]
+                        or evidence.get("restart_recovery") is not True
+                        or gap.evidence_hash != quality_hash
+                    ):
+                        raise RuntimeError("market_book_replay_invalid: restart gap evidence mismatch")
                 operations.append(
                     (
                         "invalidate",
@@ -3036,6 +3094,15 @@ class MarketStructureService:
                     accepted_at=record.received_at,
                 )
                 operations.append(("event", fact.position, fact))
+            if boundaries:
+                # A gap at the same position precedes the event. A terminal
+                # disconnect or recovery gap has its own ordinal after it.
+                operations[frame_start:] = sorted(
+                    operations[frame_start:], key=lambda op: op[1].event_ordinal,
+                )
+        if any(row["classification"] == "collector_restart_gap"
+               for group in quality_by_position.values() for row in group):
+            raise RuntimeError("market_book_replay_invalid: restart gap has no raw record")
 
         def reduce_operations(
             reducer: Level2BookReconstructor,
@@ -3206,19 +3273,28 @@ class MarketStructureService:
                     end=feature_end,
                     known_at=read_known_at,
                 )
-                replay_bbo_hashes = sorted(row.material_hash for row in replay_bbo)
-                persisted_bbo_hashes = sorted(
-                    row.material_hash for row in persisted_bbo
-                )
-                replay_depth_hashes = sorted(
-                    row.material_hash for row in replay_depth
-                )
-                persisted_depth_hashes = sorted(
-                    row.material_hash for row in persisted_depth
-                )
-                feature_equal = (
-                    replay_bbo_hashes == persisted_bbo_hashes
-                    and replay_depth_hashes == persisted_depth_hashes
+                def equal_material(expected, persisted) -> bool:
+                    return sorted(row.material_hash for row in expected) == sorted(
+                        row.material_hash for row in persisted
+                    )
+
+                # Capture derives closed seconds only. If the terminal segment
+                # finished before the last second closed, replaying later must
+                # not invent that observation. Keep the full read interval and
+                # compare every persisted row, including unexpected tail rows.
+                if len(replay_bbo) == len(persisted_bbo) + 1:
+                    tail = replay_bbo[-1]
+                    if self._terminal_second_was_open(
+                        definition_id=definition_id, session_id=session_id,
+                        records=records, states=replay_states,
+                        start=tail.bucket_start, end=tail.bucket_end,
+                    ):
+                        replay_bbo = replay_bbo[:-1]
+                        replay_depth = tuple(
+                            row for row in replay_depth if row.bucket_start != tail.bucket_start
+                        )
+                feature_equal = equal_material(replay_bbo, persisted_bbo) and equal_material(
+                    replay_depth, persisted_depth
                 )
                 if not feature_equal:
                     raise RuntimeError(
