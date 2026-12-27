@@ -1067,15 +1067,17 @@ class PostgresCanonicalFactArchiveRepository:
                 result.append({"target_kind": "raw_manifest", "target_id": identity,
                                "object_key": reference["object_key"],
                                "object_sha256": reference["object_sha256"]})
-        _timed_verification_detail(
-            observer=measurement_observer, phase="dependency_current_object_hash",
-            operation=verify_current_objects,
-            summarize=lambda _unused: {"object_count": len(references)},
-        )
-        result.extend(checkpoints)
-        if len(result) > self.max_dependency_objects:
-            raise RuntimeError("canonical_archive_dependency_object_budget_exceeded: reduce page row limit")
-        objects.assert_unchanged()
+        # Each claim still checks its digest. No raw reads depend on these
+        # results before the single mandatory exit check over all files.
+        with objects.distinct_references():
+            _timed_verification_detail(
+                observer=measurement_observer, phase="dependency_current_object_hash",
+                operation=verify_current_objects,
+                summarize=lambda _unused: {"object_count": len(references)},
+            )
+            result.extend(checkpoints)
+            if len(result) > self.max_dependency_objects:
+                raise RuntimeError("canonical_archive_dependency_object_budget_exceeded: reduce page row limit")
         sources = {row["id"]: row for row in (*source_rows, *checkpoint_sources)}
         if len(sources) > self.max_raw_mapping_rows:
             raise RuntimeError("canonical_archive_source_dependency_budget_exceeded: reduce page row limit")

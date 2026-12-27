@@ -1816,9 +1816,12 @@ File device/inode/mode/size/mtime/ctime are checked around reads and again befor
 admission. These short-handoff checks never replace a fresh checksum on a later
 run. The object-store mount/root guards apply to every path lookup.
 
-Whole-partition verification and the reclaimer's initial current-byte proof use
-an explicit `ArchiveVerificationBatch.distinct_references()` scope under their
-existing lifecycle fence. Every reference still checks its hash/size claim and
+The final dependency claims on a page, whole-partition verification and the
+reclaimer's initial current-byte proof use an explicit
+`ArchiveVerificationBatch.distinct_references()` scope under their existing
+lifecycle fence. For page publication and verification the scope begins only
+after source reads and expiry checks. Raw decoding and cache lookups retain
+their immediate checks. Every reference still checks its hash/size claim and
 cooperative budget; each distinct file receives a fresh checksum. Repeated
 references defer only redundant path/mount/stamp checks to the scope's mandatory
 successful-exit fence over every verified object. Other callers retain immediate
