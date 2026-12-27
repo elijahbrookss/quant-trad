@@ -419,9 +419,9 @@ class PostgresCanonicalFactReclamationRepository:
             acquired = try_fence(session)
             if not acquired and cold_layout and self.retry_handoff_probe:
                 # The worker and collectors can coincide every minute. Give a
-                # finishing writer one chance to leave without queuing a lock
+                # finishing multi-second writer time to leave without queuing a lock
                 # or repeating the day's shared proof. Keep both original clocks.
-                pause = 0.1
+                pause = 3.0
                 statement = self.limits.statement_timeout_ms / 1000
                 if remaining_count_seconds() >= pause + statement:
                     session.rollback()

@@ -179,7 +179,7 @@ def test_automatic_cold_handoff_reprobes_only_a_clean_refusal(
     monkeypatch.setattr(fact_reclamation, "monotonic", lambda: 15 if delays and case == "expired" else 0)
     reclaimer = PostgresCanonicalFactReclamationRepository(
         archive_repository=archive, enabled=True, retry_handoff_probe=case != "manual",
-        remaining_run_seconds=lambda: 0.05 if case == "short" and attempts else 600,
+        remaining_run_seconds=lambda: 3.99 if case == "short" and attempts else 600,
     )
     with storage.database.session() as holder:
         holder.execute(text("SELECT pg_advisory_xact_lock_shared(hashtextextended(:name,0))"),
@@ -195,7 +195,7 @@ def test_automatic_cold_handoff_reprobes_only_a_clean_refusal(
         finally:
             event.remove(storage.database._engine, "before_cursor_execute", observe)
     assert len(attempts) == probes
-    assert delays == ([] if case in {"short", "manual", "unknown"} else [0.1])
+    assert delays == ([] if case in {"short", "manual", "unknown"} else [3.0])
     state = _physical(storage, day)
     assert state["hot_rows"] == state["header_rows"] == (3 if failure else 0)
 
