@@ -17,6 +17,7 @@ from market_data.collector_operations import (
     CollectorKind,
     CollectorOperationStatus,
 )
+from market_data.structure import MARKET_TRADE_FACT_VERSION, build_trade_coverage_interval_id
 
 from ....db import db
 from .cold_history import _manifest, cold_layout_active, cold_page_is_visible
@@ -603,16 +604,21 @@ class PostgresCollectorOperationsRepository:
         if not normalized_ids:
             return {}
         with db.session() as session:
+            # The activity anchor and coverage head must describe the same connection.
+            session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
             rows = session.execute(
                 text(
                     """
                     SELECT definitions.id AS definition_id,
+                           definitions.contract_version, definitions.provider_product_id,
+                           latest.session_id, latest.connection_epoch,
                            latest.last_provider_activity_at,
                            book_state.lifecycle AS projection_lifecycle,
                            book_state.updated_at AS projection_updated_at
                     FROM market.stream_definitions AS definitions
                     LEFT JOIN LATERAL (
-                        SELECT ranges.max_received_at AS last_provider_activity_at
+                        SELECT manifests.session_id, manifests.connection_epoch,
+                               ranges.max_received_at AS last_provider_activity_at
                         FROM market.raw_archive_manifests AS manifests
                         JOIN market.raw_archive_ranges AS ranges
                           ON ranges.manifest_id = manifests.id
@@ -630,10 +636,57 @@ class PostgresCollectorOperationsRepository:
                 ),
                 {"definition_ids": normalized_ids},
             ).mappings().all()
-        return {
-            str(row["definition_id"]): _public_row(row)
-            for row in rows
-        }
+            telemetry = {
+                row["definition_id"]: _public_row({
+                    "definition_id": row["definition_id"],
+                    "last_provider_activity_at": row["last_provider_activity_at"],
+                    "projection_lifecycle": row["projection_lifecycle"],
+                    "projection_updated_at": row["projection_updated_at"],
+                })
+                for row in rows
+            }
+            trades = {
+                build_trade_coverage_interval_id(
+                    definition_id=row["definition_id"],
+                    session_id=row["session_id"],
+                    connection_epoch=row["connection_epoch"],
+                    provider_product_id=row["provider_product_id"],
+                ): row
+                for row in rows
+                if row["contract_version"] == MARKET_TRADE_FACT_VERSION
+                and row["session_id"] is not None and row["connection_epoch"] is not None
+            }
+            if not trades:
+                return telemetry
+            heads = session.execute(
+                text(
+                    """
+                    SELECT head.*
+                    FROM unnest(CAST(:interval_ids AS text[])) AS requested(interval_id)
+                    CROSS JOIN LATERAL (
+                        SELECT interval_id, definition_id, session_id, connection_epoch,
+                               provider_product_id, channel, status, known_at
+                        FROM market.stream_coverage_interval_versions
+                        WHERE interval_id = requested.interval_id
+                        ORDER BY revision DESC
+                        LIMIT 1
+                    ) AS head
+                    """
+                ),
+                {"interval_ids": list(trades)},
+            ).mappings().all()
+            # Check scope after ranking. Never fall back to an older valid revision.
+            for head in heads:
+                anchor = trades[head["interval_id"]]
+                if head["channel"] == "market_trades" and all(
+                    head[key] == anchor[key]
+                    for key in ("definition_id", "session_id", "connection_epoch", "provider_product_id")
+                ):
+                    telemetry[anchor["definition_id"]].update(_public_row({
+                        "projection_lifecycle": head["status"],
+                        "projection_updated_at": head["known_at"],
+                    }))
+            return telemetry
 
     def recent_facts(
         self,

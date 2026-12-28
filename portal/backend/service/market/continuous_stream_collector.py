@@ -68,6 +68,7 @@ from market_data.structure import (
     UnsupportedMarketTradeSideError,
     aggregate_trade_bucket,
     bucket_start_for,
+    build_trade_coverage_interval_id,
     translate_coinbase_market_trade,
 )
 
@@ -2512,15 +2513,11 @@ class ContinuousStreamRuntime:
         connection_epoch = records[0].connection_epoch
         state = states.setdefault(connection_epoch, _EpochProjectionState())
         analysis = checkpoint.analysis
-        coverage_interval_id = _stable_hash(
-            {
-                "schema_version": "market.trade_coverage_interval_id.v1",
-                "definition_id": claim.definition_id,
-                "session_id": claim.session_id,
-                "connection_epoch": connection_epoch,
-                "product_id": claim.provider_product_id,
-                "channel": "market_trades",
-            }
+        coverage_interval_id = build_trade_coverage_interval_id(
+            definition_id=claim.definition_id,
+            session_id=claim.session_id,
+            connection_epoch=connection_epoch,
+            provider_product_id=claim.provider_product_id,
         )
 
         quality_rows = tuple(analysis.quality_events) + tuple(
