@@ -228,6 +228,66 @@ def test_cleanup_one_timeout_yields_this_visit_and_reduces_next_target(tmp_path,
     assert attempts[2] == 1
 
 
+@pytest.mark.parametrize("case", [
+    "empty", "positive", "second_timeout", "delete", "confirmation", "larger",
+    "turn_short", "run_short", "stop", "external", "lost",
+])
+def test_cleanup_retries_only_the_unlocked_single_id_probe_once(tmp_path, monkeypatch, case):
+    from portal.backend.service.storage.repos.cold_retirement import _FIRST_REMAINING_ID, _prune_candidates
+
+    planned = _plan([_item("verify_page")]) | {"cold_layout": True}
+    executor = module.CanonicalFactRetentionExecutor(repository=SimpleNamespace(plan=lambda **_: planned, database=object()))
+    executor._prune_rows = 2 if case == "larger" else 1
+    clock, attempts = [0.], []
+
+    def fail(statement, params):
+        original = RuntimeError()
+        original.pgcode = "57014"
+        original.diag = SimpleNamespace(message_primary="canceling statement due to " + (
+            "user request" if case == "external" else "statement timeout"))
+        raise OperationalError(str(statement), params, original, connection_invalidated=case == "lost")
+
+    def prune(database, *, deadline, max_rows):
+        attempts.append(max_rows)
+        if len(attempts) == 1 or case == "second_timeout":
+            clock[0] += 2.1 if case == "turn_short" else 1.1
+            if case == "confirmation":
+                fail(_FIRST_REMAINING_ID, {})
+            if case == "delete":
+                fail("DELETE FROM market.fact_identities", {})
+            _prune_candidates(SimpleNamespace(execute=fail), date(2026, 9, 20), max_rows)
+        return {"status": "cold_identity_pruned", "storage_day": "2026-09-20",
+                "rows_removed": int(case == "positive"), "day_complete": case == "empty"}
+
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", prune)
+    monkeypatch.setattr(executor, "_execute_step", lambda **kw: {"status": "page_verified"})
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_steps_per_run=4,
+                                          max_run_seconds=3 if case == "run_short" else 60)
+    if case in {"external", "lost"}:
+        with pytest.raises(OperationalError):
+            executor.run(policy=policy, storage_root=tmp_path, execute=True)
+        assert attempts == [1]
+        return
+    run = executor.run(policy=policy, storage_root=tmp_path, execute=True,
+                       cancelled=lambda: case == "stop" and bool(attempts))
+    if case in {"empty", "positive", "second_timeout"}:
+        assert attempts == [1, 1]
+    else:
+        assert attempts == [2 if case == "larger" else 1]
+    committed = [r for r in run["outcomes"] if r.get("status") == "cold_identity_pruned"]
+    if case in {"empty", "positive"}:
+        assert len(committed) == committed[0]["committed_batches"] == 1
+        assert committed[0]["day_complete"] == (case == "empty")
+        assert committed[0]["rows_removed"] == int(case == "positive")
+    else:
+        assert not committed
+    if case == "stop":
+        assert run["stop_reason"] == "stop_requested"
+    else:
+        assert any(r["status"] == "page_verified" for r in run["outcomes"])
+
+
 @pytest.mark.parametrize("sqlstate,invalidated", [("57014", False), ("55P03", True), ("23503", False)])
 def test_cleanup_never_masks_cancellation_lost_connection_or_constraint(tmp_path, monkeypatch, sqlstate, invalidated):
     planned = _plan([]) | {"cold_layout": True}
