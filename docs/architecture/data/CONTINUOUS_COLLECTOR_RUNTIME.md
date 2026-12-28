@@ -152,6 +152,15 @@ mapping, canonical trade publication, coverage revision, and completed-bucket
 materialization occur off the acquisition loop. A full queue or spool limit is
 a visible hard failure; memory or disk backlog cannot grow without bound.
 
+A live socket checks its lease at each heartbeat. If publication holds the
+lease row, waiting can fill the transport queue and prevent reading a Pong.
+Only the receive loop may defer that renewal until its next check. This requires
+a fresh read-committed match of the complete claim with more than half the
+lease duration and more than two heartbeat intervals remaining on the database
+clock. A deferral grants no new time or write authority. Otherwise the locked
+renewal is required and must reject expiry after waiting. Bounded validation,
+drain, recovery, release and all writes retain their blocking fences.
+
 Before acquisition starts, the runtime performs one exact definition-scoped
 spool scan off the event-loop thread. It then enforces the byte bound from a
 thread-safe, constant-time ledger. A segment updates that ledger only after a

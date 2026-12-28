@@ -1108,6 +1108,63 @@ def _bind_quote_predecessor(session, pin):
     pin["prior"] = _stable_hash(last.result)
 
 
+_STREAM_LEASE_SQL = """
+    SELECT definitions.generation AS definition_generation,
+           definitions.source_id AS definition_source_id,
+           definitions.series_id AS definition_series_id,
+           definitions.provider AS definition_provider,
+           definitions.venue AS definition_venue,
+           definitions.provider_product_id
+               AS definition_provider_product_id,
+           definitions.channels AS definition_channels,
+           definitions.auth_mode AS definition_auth_mode,
+           definitions.contract_version
+               AS definition_contract_version,
+           definitions.max_spool_bytes
+               AS definition_max_spool_bytes,
+           definitions.max_segment_bytes
+               AS definition_max_segment_bytes,
+           definitions.config AS definition_config,
+           leases.*, leases.expires_at > clock_timestamp() AS lease_current
+    FROM market.stream_definitions AS definitions
+    JOIN market.stream_lease_state AS leases
+      ON leases.definition_id = definitions.id
+    WHERE definitions.id = :definition_id
+"""
+
+
+def _validate_stream_lease(
+    row: Mapping[str, Any] | None, claim: StreamClaim,
+) -> Mapping[str, Any]:
+    if (
+        row is None
+        or int(row["definition_generation"]) != claim.definition_generation
+        or int(row["definition_source_id"]) != claim.source_id
+        or int(row["definition_series_id"]) != claim.series_id
+        or str(row["definition_provider"]) != claim.provider
+        or str(row["definition_venue"]) != claim.venue
+        or str(row["definition_provider_product_id"])
+        != claim.provider_product_id
+        or tuple(str(value) for value in row["definition_channels"])
+        != claim.channels
+        or str(row["definition_auth_mode"]) != claim.auth_mode
+        or str(row["definition_contract_version"])
+        != claim.contract_version
+        or int(row["definition_max_spool_bytes"]) != claim.max_spool_bytes
+        or int(row["definition_max_segment_bytes"])
+        != claim.max_segment_bytes
+        or dict(row["definition_config"] or {}) != claim.config
+        or str(row["owner_id"]) != claim.owner_id
+        or str(row["token_hash"]) != _token_hash(claim.lease_token)
+        or int(row["lease_generation"]) != claim.lease_generation
+        or not bool(row["lease_current"])
+    ):
+        raise MarketStructureOwnershipError(
+            "market_stream_ownership_lost: stale worker mutation rejected"
+        )
+    return row
+
+
 class PostgresMarketStructureRepository:
     """One transactional authority for stream facts and projections."""
 
@@ -2141,80 +2198,65 @@ class PostgresMarketStructureRepository:
             from .fact_references import lock_stream_raw_mapping_access
             lock_stream_raw_mapping_access(session)
         row = session.execute(
-            text(
-                """
-                SELECT definitions.generation AS definition_generation,
-                       definitions.source_id AS definition_source_id,
-                       definitions.series_id AS definition_series_id,
-                       definitions.provider AS definition_provider,
-                       definitions.venue AS definition_venue,
-                       definitions.provider_product_id
-                           AS definition_provider_product_id,
-                       definitions.channels AS definition_channels,
-                       definitions.auth_mode AS definition_auth_mode,
-                       definitions.contract_version
-                           AS definition_contract_version,
-                       definitions.max_spool_bytes
-                           AS definition_max_spool_bytes,
-                       definitions.max_segment_bytes
-                           AS definition_max_segment_bytes,
-                       definitions.config AS definition_config,
-                       leases.*, leases.expires_at > clock_timestamp() AS lease_current
-                FROM market.stream_definitions AS definitions
-                JOIN market.stream_lease_state AS leases
-                  ON leases.definition_id = definitions.id
-                WHERE definitions.id = :definition_id
-                FOR UPDATE OF leases
-                """
-            ),
+            text(_STREAM_LEASE_SQL + " FOR UPDATE OF leases"),
             {"definition_id": claim.definition_id},
         ).mappings().first()
-        if (
-            row is None
-            or int(row["definition_generation"]) != claim.definition_generation
-            or int(row["definition_source_id"]) != claim.source_id
-            or int(row["definition_series_id"]) != claim.series_id
-            or str(row["definition_provider"]) != claim.provider
-            or str(row["definition_venue"]) != claim.venue
-            or str(row["definition_provider_product_id"])
-            != claim.provider_product_id
-            or tuple(str(value) for value in row["definition_channels"])
-            != claim.channels
-            or str(row["definition_auth_mode"]) != claim.auth_mode
-            or str(row["definition_contract_version"])
-            != claim.contract_version
-            or int(row["definition_max_spool_bytes"]) != claim.max_spool_bytes
-            or int(row["definition_max_segment_bytes"])
-            != claim.max_segment_bytes
-            or dict(row["definition_config"] or {}) != claim.config
-            or str(row["owner_id"]) != claim.owner_id
-            or str(row["token_hash"]) != _token_hash(claim.lease_token)
-            or int(row["lease_generation"]) != claim.lease_generation
-            or not bool(row["lease_current"])
-        ):
-            raise MarketStructureOwnershipError(
-                "market_stream_ownership_lost: stale worker mutation rejected"
-            )
-        return row
+        return _validate_stream_lease(row, claim)
 
-    def heartbeat(self, claim: StreamClaim, *, lease_seconds: float) -> datetime:
+    def heartbeat(
+        self, claim: StreamClaim, *, lease_seconds: float,
+        receive_interval_seconds: float | None = None,
+    ) -> datetime | None:
+        """Return the new expiry, or None for a checked, unextended live lease."""
         ttl = float(lease_seconds)
         if ttl <= 0:
             raise ValueError("market_stream_heartbeat_invalid: lease must be positive")
         with db.session() as session:
-            self._require_fence(session, claim)
+            params = {"definition_id": claim.definition_id}
+            if receive_interval_seconds is None:
+                self._require_fence(session, claim)
+            else:
+                if not 0 < receive_interval_seconds < ttl:
+                    raise ValueError("market_stream_heartbeat_invalid: invalid receive cadence")
+                locked = session.execute(
+                    text(_STREAM_LEASE_SQL + " FOR UPDATE OF leases SKIP LOCKED"), params,
+                ).mappings().first()
+                if locked is not None:
+                    _validate_stream_lease(locked, claim)
+                else:
+                    # The finalizer can hold this row through cold lookups. Only
+                    # socket intake may defer. This read never grants a write.
+                    live = session.execute(
+                        text(_STREAM_LEASE_SQL + """
+                            AND current_setting('transaction_isolation') = 'read committed'
+                            AND leases.expires_at > clock_timestamp()
+                                + (:margin * interval '1 second')
+                        """),
+                        {**params, "margin": max(ttl / 2, 2 * receive_interval_seconds)},
+                    ).mappings().first()
+                    if live is not None:
+                        _validate_stream_lease(live, claim)
+                        return None
+                    self._require_fence(session, claim)
+
+            # The blocking lock may have outlasted the lease. Never renew
+            # using the transaction start time or resurrect an expired owner.
             row = session.execute(
                 text(
                     """
                     UPDATE market.stream_lease_state
-                    SET heartbeat_at = now(),
-                        expires_at = now() + (:ttl * interval '1 second')
-                    WHERE definition_id = :definition_id
+                    SET heartbeat_at = statement_timestamp(),
+                        expires_at = statement_timestamp() + (:ttl * interval '1 second')
+                    WHERE definition_id = :definition_id AND expires_at > clock_timestamp()
                     RETURNING expires_at
                     """
                 ),
-                {"definition_id": claim.definition_id, "ttl": ttl},
-            ).one()
+                {**params, "ttl": ttl},
+            ).first()
+            if row is None:
+                raise MarketStructureOwnershipError(
+                    "market_stream_ownership_lost: lease expired before renewal"
+                )
         return _utc(row[0])
 
     def release(self, claim: StreamClaim, *, _session=None) -> None:
