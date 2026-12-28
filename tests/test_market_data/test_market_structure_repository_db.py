@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from threading import Barrier
+from time import monotonic, sleep
 
 import pytest
 from sqlalchemy import text
@@ -380,7 +381,8 @@ def test_targeted_acknowledgement_cannot_clear_a_concurrent_replacement_halt(str
     assert any(row["scope_id"] == scope and row["halt_event_id"] == newer["id"] for row in active)
 
 
-def test_continuous_validation_evidence_reports_active_elapsed_time() -> None:
+@pytest.fixture
+def evidence_stream_id() -> str:
     token = uuid.uuid4().hex
     instrument_id = f"ms-evidence-{token[:20]}"
     with db.session() as session:
@@ -426,6 +428,122 @@ def test_continuous_validation_evidence_reports_active_elapsed_time() -> None:
         max_segment_bytes=128 * 1024**2,
         config={},
     )
+    return definition_id
+
+
+def _lock_stream_lease(session, claim):
+    return session.execute(text("""
+        SELECT xmin::text AS version, heartbeat_at, expires_at
+        FROM market.stream_lease_state WHERE definition_id=:id FOR UPDATE
+    """), {"id": claim.definition_id}).one()
+
+
+def test_receive_heartbeat_defers_only_for_current_locked_lease(evidence_stream_id):
+    repo = market_structure_repository
+    claim = repo.claim_stream(
+        definition_id=evidence_stream_id, owner_id="receiver", lease_seconds=90, bounded=True,
+    )
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with db.session() as finalizer:
+                before = _lock_stream_lease(finalizer, claim)
+
+                def receive(owner):
+                    return pool.submit(
+                        repo.heartbeat, owner, lease_seconds=90, receive_interval_seconds=10,
+                    ).result(timeout=5)
+
+                assert receive(claim) is None
+                for stale in (
+                    replace(claim, lease_token="stale"),
+                    replace(claim, owner_id="another"),
+                    replace(claim, lease_generation=claim.lease_generation + 1),
+                    replace(claim, definition_generation=claim.definition_generation + 1),
+                    replace(claim, config={"changed": True}),
+                ):
+                    with pytest.raises(MarketStructureOwnershipError, match="ownership_lost"):
+                        receive(stale)
+        with db.session() as check:
+            assert _lock_stream_lease(check, claim) == before  # Even the tuple version is unchanged.
+        with pytest.raises(MarketStructureOwnershipError, match="claim_conflict"):
+            repo.claim_stream(definition_id=evidence_stream_id, owner_id="another", lease_seconds=90, bounded=True)
+        renewed = repo.heartbeat(claim, lease_seconds=90, receive_interval_seconds=10)
+        with db.session() as check:
+            after = _lock_stream_lease(check, claim)
+            assert after.version != before.version
+            assert after.expires_at == renewed > before.expires_at
+    finally:
+        repo.release(claim)
+
+
+def _wait_for_lease_waiter(finalizer, pending):
+    # Observe an actual PostgreSQL wait on this holder, independent of thread scheduling.
+    deadline = monotonic() + 5
+    while not finalizer.scalar(text("""
+        SELECT EXISTS (SELECT FROM pg_locks
+                       WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))
+    """)):
+        if pending.done():
+            pytest.fail(f"heartbeat completed before lease release: {pending.result()}")
+        assert monotonic() < deadline, "heartbeat did not reach the lease lock"
+        sleep(0.01)
+
+
+@pytest.mark.parametrize("ttl,interval", [(90, None), (45, 10), (60, 30)],
+                         ids=["drain", "half-lease", "two-cadences"])
+def test_heartbeat_waits_for_fenced_renewal(evidence_stream_id, ttl, interval):
+    repo = market_structure_repository
+    claim = repo.claim_stream(
+        definition_id=evidence_stream_id, owner_id="receiver", lease_seconds=ttl, bounded=True,
+    )
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with db.session() as finalizer:
+                _lock_stream_lease(finalizer, claim)
+                options = {} if interval is None else {"receive_interval_seconds": interval}
+                pending = pool.submit(repo.heartbeat, claim, lease_seconds=90, **options)
+                _wait_for_lease_waiter(finalizer, pending)
+                before_release = finalizer.scalar(text("SELECT clock_timestamp()"))
+            renewed = pending.result(timeout=5)
+        with db.session() as check:
+            after = _lock_stream_lease(check, claim)
+            assert after.heartbeat_at >= before_release
+            assert after.expires_at == renewed == after.heartbeat_at + timedelta(seconds=90)
+    finally:
+        repo.release(claim)
+
+
+def test_receive_heartbeat_cannot_resurrect_lease_expired_behind_fence(evidence_stream_id):
+    repo = market_structure_repository
+    claim = repo.claim_stream(
+        definition_id=evidence_stream_id, owner_id="receiver", lease_seconds=2, bounded=True,
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with db.session() as finalizer:
+            before = _lock_stream_lease(finalizer, claim)
+            pending = pool.submit(repo.heartbeat, claim, lease_seconds=90, receive_interval_seconds=10)
+            _wait_for_lease_waiter(finalizer, pending)
+            # Leave the locked tuple untouched. A write here would force PostgreSQL
+            # to reevaluate the original SELECT and could hide a stale clock check.
+            now = finalizer.scalar(text("SELECT clock_timestamp()"))
+            assert now < before.expires_at
+            sleep((before.expires_at - now).total_seconds())
+            assert finalizer.scalar(text("SELECT clock_timestamp()")) >= before.expires_at
+        with pytest.raises(MarketStructureOwnershipError, match="ownership_lost"):
+            pending.result(timeout=5)
+    with db.session() as check:
+        assert _lock_stream_lease(check, claim) == before
+    successor = repo.claim_stream(
+        definition_id=evidence_stream_id, owner_id="successor", lease_seconds=90, bounded=True,
+    )
+    try:
+        assert successor.lease_generation == claim.lease_generation + 1
+    finally:
+        repo.release(successor)
+
+
+def test_continuous_validation_evidence_reports_active_elapsed_time(evidence_stream_id) -> None:
+    definition_id = evidence_stream_id
     claim = market_structure_repository.claim_stream(
         definition_id=definition_id,
         owner_id="continuous-evidence-db-test",

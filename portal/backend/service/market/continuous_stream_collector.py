@@ -821,7 +821,7 @@ class ContinuousStreamRuntime:
         connection_epoch = -1
         disconnect_started: float | None = None
         backoff = policy.reconnect.initial_backoff_seconds
-        last_lease_heartbeat = time.monotonic()
+        last_lease_check = time.monotonic()
         token = _LIVE_SPOOL.set((asyncio.current_task(), backlog_tracker))
         try:
             while not stop_requested():
@@ -875,15 +875,18 @@ class ContinuousStreamRuntime:
                         done, _ = await asyncio.wait({pending}, timeout=1.0)
                         now_monotonic = time.monotonic()
                         if (
-                            now_monotonic - last_lease_heartbeat
+                            now_monotonic - last_lease_check
                             >= policy.heartbeat_seconds
                         ):
                             await asyncio.to_thread(
                                 self.repository.heartbeat,
                                 claim,
+                                receive_interval_seconds=(
+                                    None if bounded_validation else policy.heartbeat_seconds
+                                ),
                                 lease_seconds=policy.lease_seconds,
                             )
-                            last_lease_heartbeat = now_monotonic
+                            last_lease_check = now_monotonic
                         if not done:
                             if (
                                 analyzer.last_heartbeat_at is not None
