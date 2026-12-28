@@ -355,14 +355,12 @@ def _retained_response_bounds(states):
     return first, last, len(seconds) * _QUOTE_ROWS_PER_SECOND
 
 
-def _retained_response_flows(flows, first, last, *, quote_rows):
+def _retained_response_flows(flows, first, last):
     # Up to 62 eligible one-second buckets, each with at most two directions.
     eligible = [flow for flow in flows if flow.bucket_end > first
                 and flow.bucket_start + timedelta(seconds=1) <= last]
     if len(eligible) > 62:
         raise ValueError("book_response_limit: too many eligible flow buckets")
-    if quote_rows + 2 * len(eligible) > _MAX_FRESH_ROWS:
-        raise ValueError("book_response_limit: too many fresh quote and response rows")
     return eligible
 
 
@@ -5619,8 +5617,11 @@ class PostgresMarketStructureRepository:
             raise RuntimeError("market_book_response_inputs_changed")
         # The original two-second margins can clip irrelevant edge buckets.
         # A response needs a pre-state and a post-state at least one second later.
-        eligible = _retained_response_flows(flows, first, last, quote_rows=quote_rows)
-        check_response_inputs(states, trades, eligible, contract=valuation, require_complete=False)
+        eligible = _retained_response_flows(flows, first, last)
+        check_response_inputs(
+            states, trades, eligible, contract=valuation, require_complete=False,
+            max_response_rows=_MAX_FRESH_ROWS - quote_rows,
+        )
         responses = derive_response_features(
             states, trades, eligible, contract=valuation, series_id=release.response_feature_series_id,
             computed_at=clock,

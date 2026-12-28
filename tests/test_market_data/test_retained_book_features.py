@@ -356,28 +356,51 @@ def test_response_work_counts_actual_eligible_flow_ends_including_aligned_last()
                              bucket_end=base + timedelta(seconds=i + 1)) for i in range(-1, 65)]
     # Original maximum of 62 complete ends. Padded edge rows cannot contribute.
     first = base + timedelta(microseconds=1)
-    assert _retained_response_flows(flows, first, base + timedelta(seconds=62), quote_rows=252) == flows[1:63]
-    assert _retained_response_flows(flows[::2], first, base + timedelta(days=1), quote_rows=8) == flows[2::2]
+    assert _retained_response_flows(flows, first, base + timedelta(seconds=62)) == flows[1:63]
+    assert _retained_response_flows(flows[::2], first, base + timedelta(days=1)) == flows[2::2]
     with pytest.raises(ValueError, match="book_response_limit"):
-        _retained_response_flows(flows, first, base + timedelta(seconds=63), quote_rows=8)
+        _retained_response_flows(flows, first, base + timedelta(seconds=63))
 
 
-@pytest.mark.parametrize("seconds,flows", [(63, 62), (67, 0), (69, 3), (72, 26), (73, 2), (73, 42), (94, 0)])
-def test_retained_response_shares_fresh_output_budget(seconds, flows):
-    from portal.backend.service.storage.repos.market_structure import _retained_response_bounds, _retained_response_flows
+@pytest.mark.parametrize("seconds,buckets,two_sided", [
+    (76, 44, 5), (76, 44, 28), (76, 44, 29), (73, 42, 42), (73, 43, 43),
+    (94, 0, 0), (94, 1, 0), (63, 62, 62), (67, 0, 0), (69, 3, 3), (72, 26, 26), (73, 2, 2),
+])
+def test_retained_budget_counts_distinct_verified_directions(seconds, buckets, two_sided):
+    from market_data.book_calculation import check_response_inputs
+    from market_data.market_state import trade_flow_input_fingerprint
+    from market_data.structure import MarketSide
+    from tests.test_market_data.test_market_state_phase3 import BASE, _contract, _state, _trade
+    from portal.backend.service.storage.repos.market_structure import _retained_response_bounds
 
-    base = BASE_TIME.replace(microsecond=0)
-    states = [SimpleNamespace(effective_at=base + timedelta(seconds=i)) for i in range(seconds)]
-    first, last, quote_rows = _retained_response_bounds(states)
+    states = [_state(i + 1, str(i)) for i in range(seconds)]
+    _, _, quote_rows = _retained_response_bounds(states)
     assert quote_rows == 4 * seconds
-    buckets = [SimpleNamespace(bucket_start=base + timedelta(seconds=i),
-                               bucket_end=base + timedelta(seconds=i + 1)) for i in range(flows)]
-    assert _retained_response_flows(buckets, first, last, quote_rows=quote_rows) == buckets
-    if quote_rows + 2 * flows == 376 and flows < 62:
-        buckets.append(SimpleNamespace(bucket_start=base + timedelta(seconds=flows),
-                                       bucket_end=base + timedelta(seconds=flows + 1)))
+    trades, flows = [], []
+    for i in range(buckets):
+        # Multiple trades of the same side produce at most one response.
+        sides = (MarketSide.BUY, MarketSide.SELL if i < two_sided else MarketSide.BUY)
+        block = [_trade(f"{i}-{j}", offset=f"{i}.{j}", side=side, price="100.02",
+                        receive_ordinal=2 * i + j + 1) for j, side in enumerate(sides)]
+        trades.extend(block)
+        flows.append(SimpleNamespace(
+            bucket_start=BASE + timedelta(seconds=i), trade_count=len(block), interval_seconds=1,
+            aggregate_material_hash="a" * 64, input_fingerprint=trade_flow_input_fingerprint("a" * 64, block),
+        ))
+
+    def check():
+        check_response_inputs(states, trades, flows, contract=_contract(), require_complete=False,
+                              max_response_rows=376 - quote_rows)
+
+    if quote_rows + buckets + two_sided > 376:
         with pytest.raises(ValueError, match="book_response_limit"):
-            _retained_response_flows(buckets, first, last, quote_rows=quote_rows)
+            check()
+    else:
+        check()
+    if flows:
+        flows[-1].input_fingerprint = "f" * 64
+        with pytest.raises(ValueError, match="exact directed trades disagree"):
+            check()
 
 
 def test_response_refuses_excess_fresh_winners_before_opening_snapshot(monkeypatch):

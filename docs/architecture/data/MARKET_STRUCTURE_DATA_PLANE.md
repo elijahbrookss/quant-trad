@@ -1619,12 +1619,14 @@ timestamps advance faster than local delivery. Bound fresh output before
 reservation using one allowance of 376 rows. Charge one BBO and all three
 approved depth bands per distinct occupied UTC second, including open
 seconds. Refuse excess quote work before opening the response snapshot.
-Charge two possible directions per eligible one-second flow ending after
-the first fresh state and no later than the last. Retain the independent
-62-flow limit because each flow scans states and trades. Check both limits
-before deriving responses. For example, 73 occupied seconds leave room
-for 42 flows. Keep the existing carry and ladder budgets and the single
-transaction for quotes and responses.
+An eligible one-second flow ends after the first fresh state and no later
+than the last. Limit these to 62 before matching trades because each flow
+scans states and trades. Reconcile each bucket with its exact directed trades
+and charge one slot per distinct aggressor side with a quoted notional in
+that bucket. Check the combined allowance before deriving responses. For
+example, 76 occupied seconds leave 72 slots for directional responses.
+Keep the existing carry and ladder budgets and the single transaction for
+quotes and responses.
 
 The last `response_count` IDs in a completed response decision are its
 exact committed response versions, including unchanged versions. The

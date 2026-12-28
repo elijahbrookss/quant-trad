@@ -127,6 +127,16 @@ def test_response_pin_replays_original_trade_and_flow_cut(storage, tmp_path, mon
         with pytest.raises(ValueError, match="book_response_limit"):
             submit(cut)
 
+    # Tighten only this fixture. With an eligible one-sided bucket, zero
+    # slots must fail before reservation and one must reach the real writer.
+    _, _, quote_rows = market_structure._retained_response_bounds(states)
+    if not late:
+        with monkeypatch.context() as limit:
+            limit.setattr(market_structure, "_MAX_FRESH_ROWS", quote_rows)
+            with pytest.raises(ValueError, match="too many fresh quote and response rows"):
+                submit(cut)
+        assert not f.repo.book_quote_context(session_id=f.claim.session_id, ordinal=1)[2]
+
     ingest = f.repo.ingest_market_state_features
 
     def crash(**kwargs):
@@ -134,6 +144,7 @@ def test_response_pin_replays_original_trade_and_flow_cut(storage, tmp_path, mon
         raise RuntimeError("lost before receipt")
 
     with monkeypatch.context() as patch:
+        patch.setattr(market_structure, "_MAX_FRESH_ROWS", quote_rows + int(not late))
         patch.setattr(f.repo, "ingest_market_state_features", crash)
         with pytest.raises(RuntimeError, match="lost before receipt"):
             submit(cut)
