@@ -788,3 +788,69 @@ def test_maintenance_liveness_cannot_impersonate_collection(monkeypatch, collect
         assert all(item["actual_state"] == "HEALTHY" for item in snapshot["collectors"])
     else:
         assert all(item["actual_state"] != "HEALTHY" for item in snapshot["collectors"])
+
+
+@pytest.mark.parametrize("lifecycle", ["invalid", "open_valid", "closed_valid", None])
+def test_trade_flow_coverage_is_distinct_from_provider_freshness(monkeypatch, lifecycle):
+    service = _service()
+    monkeypatch.setattr(service.operations_repository, "continuous_stream_telemetry",
+        lambda **_: {"coinbase-trades": {
+            "last_provider_activity_at": NOW - timedelta(seconds=1),
+            "projection_lifecycle": lifecycle,
+            "projection_updated_at": NOW if lifecycle else None,
+        }},
+    )
+    stream = next(item for item in service.fleet_snapshot()["collectors"]
+                  if item["collector_id"] == "coinbase-trades")
+    invalid = lifecycle == "invalid"
+    assert stream["operational_state"] == "RUNNING"
+    assert stream["actual_state"] == ("DEGRADED" if invalid else "HEALTHY")
+    assert stream["health_status"] == ("DELAYED" if invalid else "HEALTHY")
+    assert stream["attention_reason"] == ("trade_coverage_invalid" if invalid else None)
+    assert stream["acquisition"]["projection_lifecycle"] == lifecycle
+    assert stream["acquisition"]["projection_ready"] is (False if invalid else None)
+    assert stream["acquisition"]["freshness_ok"] is True
+    provider = service.provider_summary_snapshot()["providers"][0]
+    assert provider["attention_count"] == int(invalid)
+    assert provider["health_status"] == stream["health_status"]
+    if invalid:
+        # The original rejection can age out of the last 50 events.
+        monkeypatch.setattr(service, "detail", lambda **_: {
+            "collector": stream, "observed_at": NOW.isoformat(), "quality_events": [],
+            "recent_facts": [], "gaps": [],
+        })
+        diagnostic = service.diagnose(collector_kind="continuous_stream", collector_id="coinbase-trades")
+        assert diagnostic["recommended_action"] == "inspect_gap_evidence"
+        assert diagnostic["likely_failing_boundary"] == "gaps_recovery"
+
+
+@pytest.mark.parametrize(
+    ("condition", "health", "reason"),
+    [
+        ("stale", "DELAYED", "acquisition_delayed"),
+        ("dead", "DELAYED", "acquisition_delayed"),
+        ("error", "FAILED", "acquisition_failed"),
+        ("paused", "NOT_APPLICABLE", None),
+    ],
+)
+def test_trade_coverage_preserves_transport_error_and_stop_precedence(condition, health, reason):
+    service = _service()
+    definition = service.stream_repository.list_stream_definitions()[0]
+    if condition == "paused":
+        definition["desired_state"] = "paused"
+    stream = service._project_continuous(
+        definition=definition,
+        worker={"worker_id": "worker", "state": "idle", "alive": condition != "dead",
+                "heartbeat_at": NOW if condition != "dead" else NOW - timedelta(days=1)},
+        supervisor={"errors": {"coinbase-trades": "bad"} if condition == "error" else {}},
+        telemetry={},
+        stream_telemetry={
+            "last_provider_activity_at": NOW - timedelta(days=int(condition == "stale")),
+            "projection_lifecycle": "invalid",
+        },
+        now=NOW,
+    )
+    service._attach_operator_projection(stream)
+    assert stream["attention_reason"] == reason
+    assert stream["health_status"] == health
+    assert stream["acquisition"]["projection_ready"] is False

@@ -27,6 +27,7 @@ from market_data.collector_operations import (
     CollectorDiagnosticStatus,
     CollectorKind,
 )
+from market_data.structure import MARKET_TRADE_FACT_VERSION, CoverageStatus
 
 from ..storage.repos.collector_operations import (
     PostgresCollectorOperationsRepository,
@@ -306,7 +307,14 @@ class CollectorOperationsService:
             elif health_status == CollectorHealthStatus.FAILED:
                 attention_reason = "acquisition_failed"
             elif health_status == CollectorHealthStatus.DELAYED:
-                attention_reason = "acquisition_delayed"
+                acquisition = collector["acquisition"]
+                attention_reason = (
+                    "trade_coverage_invalid"
+                    if acquisition.get("projection_ready") is False
+                    and acquisition.get("freshness_ok") is True
+                    and collector["worker"]["alive"]
+                    else "acquisition_delayed"
+                )
         collector["operational_state"] = operational_state.value
         collector["health_status"] = health_status.value
         collector["needs_attention"] = attention_reason is not None
@@ -619,6 +627,13 @@ class CollectorOperationsService:
         )
         if projection_ready is False:
             freshness_ok = False
+        # A trade channel can keep receiving frames and accepting trades after
+        # losing flow coverage. Even open coverage does not prove bucket readiness.
+        if (
+            definition.get("contract_version") == MARKET_TRADE_FACT_VERSION
+            and projection_lifecycle == CoverageStatus.INVALID.value
+        ):
+            projection_ready = False
         active = bool(task) or bool(definition.get("lease_current"))
         retrying = bool(error and not task and desired_state == CollectorDesiredState.RUNNING)
         actual_state = self._actual_state(
@@ -632,6 +647,8 @@ class CollectorOperationsService:
             has_acquisition_evidence=last_provider_activity is not None,
             freshness_ok=freshness_ok,
         )
+        if actual_state == CollectorActualState.HEALTHY and projection_ready is False:
+            actual_state = CollectorActualState.DEGRADED
         return {
             "collector_id": str(definition["id"]),
             "collector_kind": CollectorKind.CONTINUOUS_STREAM.value,
@@ -1300,17 +1317,22 @@ class CollectorOperationsService:
                 },
             )
         )
+        lifecycle = collector["acquisition"].get("projection_lifecycle")
+        invalid = lifecycle == "invalid"
         boundaries.append(
             self._diagnostic_item(
                 CollectorDiagnosticBoundary.GAPS_RECOVERY,
                 CollectorDiagnosticStatus.WARNING
-                if detail["gaps"]
+                if invalid or detail["gaps"]
                 else CollectorDiagnosticStatus.PASS,
-                "gap evidence requires inspection"
+                "current stream projection is invalid"
+                if invalid
+                else "gap evidence requires inspection"
                 if detail["gaps"]
                 else "no recent gap evidence is recorded",
                 {
                     "gap_evidence_count": len(detail["gaps"]),
+                    "projection_lifecycle": lifecycle,
                     "recovery_supported": collector["capabilities"]["recovery"],
                 },
             )
