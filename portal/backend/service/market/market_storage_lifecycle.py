@@ -257,13 +257,15 @@ class MarketStorageLifecycleService:
         # The archive owner takes a SHARED raw-evidence fence and the reclaimer
         # later tries an EXCLUSIVE handoff. Never invoke either while the raw
         # lifecycle connection above still owns its exclusive session lock.
+        # A busy admission applied no raw actions. Like an idle turn, a turn
+        # earned by a later page takes its own admission and shared fences.
         canonical_run = {"status": "disabled", "outcomes": [], "failure_count": 0}
         if policy.canonical_retention.execution_enabled:
             canonical_run = self.canonical_executor.run(
                 policy=policy.canonical_retention, storage_root=storage_root, execute=True,
                 after_storage_day=canonical_after_storage_day,
                 cancelled=cancelled, progress=progress,
-                **({"_between_pages": _between_pages} if _between_pages and raw_admitted
+                **({"_between_pages": _between_pages} if _between_pages
                    and not any(row.get("status") == "failed" for row in outcomes) else {}),
             )
             outcomes.extend(canonical_run["outcomes"])
