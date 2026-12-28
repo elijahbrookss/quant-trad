@@ -663,7 +663,14 @@ Measure dropped partition blocks separately from identity cleanup.
 
 The executor starts with one identity. A full batch committed in under
 100 ms can double the next target up to 1,024. A confirmed statement timeout
-halves it, down to one, and defers cleanup for the rest of this visit.
+halves it, down to one, and normally ends cleanup for this visit.
+One exception applies when the target is already one and the candidate
+query times out before either writer lock. The next visit may have to
+read the same cold index pages again. With at least two seconds left in
+both the four-second turn and the run, try once more immediately in a
+fresh transaction. This repeats selection and every applicable check.
+End cleanup for the visit regardless of the result. A timeout during
+deletion or locked confirmation never gets this retry.
 An external cancellation propagates. A lock refusal
 yields to other work. Each turn stops at day completion, 32 commits, 10,000
 rows, or the first commit after four seconds, within the usual run budget.
