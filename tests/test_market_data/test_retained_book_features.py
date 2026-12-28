@@ -316,7 +316,7 @@ def test_response_bounds_count_occupied_utc_seconds_across_offsets_and_out_of_or
     states = [SimpleNamespace(effective_at=(base + timedelta(seconds=i, milliseconds=ms)).astimezone(offset))
               for i in reversed(range(63)) for ms in (750, 250)]
     assert _retained_response_bounds(states) == (base + timedelta(milliseconds=250),
-                                                  base + timedelta(seconds=62, milliseconds=750))
+                                                  base + timedelta(seconds=62, milliseconds=750), 252)
 
 
 def test_response_bounds_keep_both_occurrences_of_a_repeated_hour():
@@ -329,9 +329,9 @@ def test_response_bounds_keep_both_occurrences_of_a_repeated_hour():
     last = first + timedelta(hours=1)
     for times in ((first, last), (last, first)):
         states = [SimpleNamespace(effective_at=t.astimezone(zone)) for t in times]
-        assert _retained_response_bounds(states) == (first, last)
+        assert _retained_response_bounds(states) == (first, last, 8)
     mixed = [SimpleNamespace(effective_at=first.replace(tzinfo=None)), SimpleNamespace(effective_at=last)]
-    assert _retained_response_bounds(mixed) == (first, last)
+    assert _retained_response_bounds(mixed) == (first, last, 8)
 
 
 def test_retained_flow_admission_does_not_extend_research_response_window():
@@ -356,10 +356,28 @@ def test_response_work_counts_actual_eligible_flow_ends_including_aligned_last()
                              bucket_end=base + timedelta(seconds=i + 1)) for i in range(-1, 65)]
     # Original maximum of 62 complete ends. Padded edge rows cannot contribute.
     first = base + timedelta(microseconds=1)
-    assert _retained_response_flows(flows, first, base + timedelta(seconds=62)) == flows[1:63]
-    assert _retained_response_flows(flows[::2], first, base + timedelta(days=1)) == flows[2::2]
+    assert _retained_response_flows(flows, first, base + timedelta(seconds=62), quote_rows=252) == flows[1:63]
+    assert _retained_response_flows(flows[::2], first, base + timedelta(days=1), quote_rows=8) == flows[2::2]
     with pytest.raises(ValueError, match="book_response_limit"):
-        _retained_response_flows(flows, first, base + timedelta(seconds=63))
+        _retained_response_flows(flows, first, base + timedelta(seconds=63), quote_rows=8)
+
+
+@pytest.mark.parametrize("seconds,flows", [(63, 62), (67, 0), (69, 3), (72, 26), (73, 2), (73, 42), (94, 0)])
+def test_retained_response_shares_fresh_output_budget(seconds, flows):
+    from portal.backend.service.storage.repos.market_structure import _retained_response_bounds, _retained_response_flows
+
+    base = BASE_TIME.replace(microsecond=0)
+    states = [SimpleNamespace(effective_at=base + timedelta(seconds=i)) for i in range(seconds)]
+    first, last, quote_rows = _retained_response_bounds(states)
+    assert quote_rows == 4 * seconds
+    buckets = [SimpleNamespace(bucket_start=base + timedelta(seconds=i),
+                               bucket_end=base + timedelta(seconds=i + 1)) for i in range(flows)]
+    assert _retained_response_flows(buckets, first, last, quote_rows=quote_rows) == buckets
+    if quote_rows + 2 * flows == 376 and flows < 62:
+        buckets.append(SimpleNamespace(bucket_start=base + timedelta(seconds=flows),
+                                       bucket_end=base + timedelta(seconds=flows + 1)))
+        with pytest.raises(ValueError, match="book_response_limit"):
+            _retained_response_flows(buckets, first, last, quote_rows=quote_rows)
 
 
 def test_response_refuses_excess_fresh_winners_before_opening_snapshot(monkeypatch):
@@ -369,6 +387,6 @@ def test_response_refuses_excess_fresh_winners_before_opening_snapshot(monkeypat
         pytest.fail("opened a response snapshot before checking fresh output work")
 
     monkeypatch.setattr(market_structure.market_storage_lifecycle_repository, "dataset_snapshot_session", unexpected)
-    states = [SimpleNamespace(effective_at=BASE_TIME + timedelta(seconds=2 * i)) for i in range(64)]
+    states = [SimpleNamespace(effective_at=BASE_TIME + timedelta(seconds=2 * i)) for i in range(95)]
     with pytest.raises(ValueError, match="too many fresh quote seconds"):
         market_structure.market_structure_repository._retained_book_responses(states, contract=_contract(), saved=None)

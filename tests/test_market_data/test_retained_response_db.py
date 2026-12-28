@@ -28,7 +28,7 @@ pytestmark = pytest.mark.db
 
 
 def _response_source(storage, tmp_path, monkeypatch, *, ends, late=False, terminal=True, deep=False, tail_us=None,
-                     source_day=None):
+                     source_day=None, spacing_us=160_000):
     flow = _flow_fixture(storage, tmp_path, monkeypatch)
     feature_id = storage.repo.register_series(instrument_id="storage-fixture", fact_type="market.trade_flow_feature",
         contract_version="market.trade_flow_feature.v1", timeframe_seconds=1)
@@ -65,7 +65,7 @@ def _response_source(storage, tmp_path, monkeypatch, *, ends, late=False, termin
     def capture(f, root):
         events = [(1_000_000, "10"), (1_400_000, "9"), (1_600_000, "4"), (2_200_000, "7")]
         if deep:
-            events.extend((2_200_000 + i * 160_000, str(7 + i % 2)) for i in range(1, 351))
+            events.extend((2_200_000 + i * spacing_us, str(7 + i % 2)) for i in range(1, 351))
         if tail_us is not None:
             events[0] = (125_419, "10")
             events.append((tail_us, "8"))
@@ -291,14 +291,15 @@ def test_response_owner_keeps_original_spool_decisions(storage, tmp_path, monkey
     assert [row.fact for row in actual] == [canonicalize_response_feature(row) for row in expected]
 
 
-def test_response_deep_spool_matches_all_full_book_outputs(storage, tmp_path, monkeypatch):
+@pytest.mark.parametrize("spacing_us,seconds", [(160_000, 58), (203_000, 73)])
+def test_response_deep_spool_matches_all_full_book_outputs(storage, tmp_path, monkeypatch, spacing_us, seconds):
     from market_data.canonical_adapters import (
         DERIVED_MARKET_STATE_SOURCE, canonicalize_bbo_feature, canonicalize_depth_feature,
     )
     from market_data.market_state import ResponsePoint, derive_book_features
 
     f, flow, feature, day, scope, archive = _response_source(
-        storage, tmp_path, monkeypatch, ends=(354,), deep=True)
+        storage, tmp_path, monkeypatch, ends=(354,), deep=True, spacing_us=spacing_us)
     assert _archive_day(archive, day)["status"] == "partition_verified"
     _placement(monkeypatch, storage.today - timedelta(days=1))
     span, = f.service.certified_book_spans(**scope)
@@ -310,7 +311,7 @@ def test_response_deep_spool_matches_all_full_book_outputs(storage, tmp_path, mo
 
     def compare(states, **options):
         assert len(states) == len(span.states)
-        assert sum(isinstance(s, ResponsePoint) for s in states) == 296
+        assert sum(isinstance(s, ResponsePoint) for s in states) == 354 - seconds
         for actual, original in zip(states, span.states, strict=True):
             assert (actual.source_position, actual.state_hash, actual.known_at, actual.effective_at) == (
                 original.source_position, original.state_hash, original.known_at, original.effective_at)
@@ -327,16 +328,16 @@ def test_response_deep_spool_matches_all_full_book_outputs(storage, tmp_path, mo
     response = derive_response_features(
         span.states, [flow.trades[0]], [feature], contract=valuation, series_id=config["response_feature_series_id"],
         computed_at=datetime.fromisoformat(pin["response"]["computed_at"]))
-    assert (len(bbo), len(depth), len(response)) == (58, 174, 1)
+    assert (len(bbo), len(depth), len(response)) == (seconds, 3 * seconds, 1)
     ids = set()
     for expected, adapter in ((bbo, canonicalize_bbo_feature), (depth, canonicalize_depth_feature),
                               (response, canonicalize_response_feature)):
         actual = storage.repo.read_facts(series_id=expected[0].series_id, start=flow.start,
-                                         end=flow.start + timedelta(seconds=61))
+                                         end=flow.start + timedelta(seconds=seconds + 1))
         ids.update(row.fact_version_id for row in actual)
         assert {row.fact.row_hash for row in actual} == {
             adapter(item, source=DERIVED_MARKET_STATE_SOURCE).row_hash for item in expected}
-    assert len(ids) == 233 and ids == set(receipt["versions"])
+    assert len(ids) == 4 * seconds + 1 and ids == set(receipt["versions"])
 
 
 @pytest.mark.parametrize("tail_us", [61_541_116, 62_000_000, 62_000_001, 126_000_001])
