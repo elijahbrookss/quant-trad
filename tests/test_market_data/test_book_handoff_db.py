@@ -651,7 +651,7 @@ def test_live_supervisor_handoff_resync_and_restart(storage, tmp_path, monkeypat
                 requests.poll(supervisor, stopping=lambda: False, max_age=30)
                 assert requests.pending is None and requests.challenge is not None  # The sibling remains legacy.
         finally:
-            supervisor._stop.set()
+            supervisor._request_stop(30)
             await task
         if fail_close:
             assert supervisor.snapshot()["state"] == "failed", supervisor.snapshot()
