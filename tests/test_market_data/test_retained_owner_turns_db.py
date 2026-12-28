@@ -1,4 +1,5 @@
 """Real supervisor and receipts in disposable PostgreSQL. No collector enrollment."""
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from threading import Event
@@ -225,7 +226,8 @@ def test_changed_policy_revision_fences_source_even_after_turn_admission(storage
     assert _counts(storage) == (1, 0, 0, 0)
 
 
-def test_committed_pages_and_delivery_alternate_inside_one_visit(storage, tmp_path, monkeypatch):
+@pytest.mark.parametrize("raw_busy", [False, True])
+def test_committed_pages_and_delivery_alternate_inside_one_visit(storage, tmp_path, monkeypatch, raw_busy):
     f, *_ = _response_source(storage, tmp_path, monkeypatch, ends=(1, 4), source_day=storage.today)
     day = storage.today - timedelta(days=45)
     with monkeypatch.context() as patch:
@@ -242,12 +244,13 @@ def test_committed_pages_and_delivery_alternate_inside_one_visit(storage, tmp_pa
     worker = _supervisor(storage, tmp_path, settings, f)
     advance, run = MarketStructureService.advance_book_quotes, worker.run_once
     pages, receipts, visits = [], [], []
+    lifecycle = market_lifecycle.market_storage_lifecycle_repository
 
     def probe(self, **kwargs):
         assert worker.snapshot()["current_phase"]["name"] == "retained_delivery"
-        # Independent transactions can acquire the raw and storage fences and
-        # see this page. Release both before actual certification and delivery.
-        with market_lifecycle.market_storage_lifecycle_repository.lifecycle_lock(owner_id="probe"):
+        # Without the competing reader, also prove this worker released the
+        # exclusive raw fence. In both cases the page must already be visible.
+        with nullcontext() if raw_busy else lifecycle.lifecycle_lock(owner_id="probe"):
             with storage.database.session() as tx:
                 lock_header_storage(tx)
                 pages.append(tx.scalar(text(
@@ -267,13 +270,22 @@ def test_committed_pages_and_delivery_alternate_inside_one_visit(storage, tmp_pa
 
     monkeypatch.setattr(worker, "run_once", visit)
     monkeypatch.setattr(MarketStructureService, "advance_book_quotes", probe)
-    worker.start()
-    try:
-        worker._thread.join(timeout=15)
-        assert not worker._thread.is_alive(), worker.snapshot()
-    finally:
-        worker.stop(timeout_seconds=5)
+    # A real independent reader prevents exclusive expiry but permits shared
+    # source checks. Keep it until both page publication and delivery finish.
+    with lifecycle.dataset_snapshot_session(database=storage.database) if raw_busy else nullcontext():
+        worker.start()
+        try:
+            worker._thread.join(timeout=15)
+            assert not worker._thread.is_alive(), worker.snapshot()
+        finally:
+            worker.stop(timeout_seconds=5)
     assert len(visits) == 1, worker.snapshot()
+    if raw_busy:
+        assert visits[0]["plan"]["raw_phase"] == {
+            "status": "deferred", "reason": "lifecycle_busy", "applied_action_count": 0,
+        }
+    else:
+        assert visits[0]["plan"]["raw_phase"] == {"status": "admitted"}
     assert not visits[0]["failure_count"], (visits[0]["canonical_retention"]["outcomes"], worker.snapshot()["last_error"])
     assert [row["status"] for row in visits[0]["canonical_retention"]["outcomes"]] == [
         "partition_sealed", "page_acknowledged", "page_acknowledged", "page_acknowledged"]

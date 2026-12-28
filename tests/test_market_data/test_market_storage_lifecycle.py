@@ -349,8 +349,11 @@ def test_raw_admission_busy_defers_without_planning_or_mutation_and_runs_canonic
     service.canonical_executor = SimpleNamespace(run=canonical)
     policy = MarketStorageLifecyclePolicy(execution_enabled=True,
         canonical_retention=CanonicalFactRetentionPolicy(execution_enabled=True))
-    result = service.run(policy=policy, execute=True, storage_root=tmp_path)
+    turn = object()
+    result = service.run(policy=policy, execute=True, storage_root=tmp_path, _between_pages=turn)
     assert len(calls) == 1 and calls[0]["policy"] is policy.canonical_retention
+    # The canonical executor decides whether a page actually earned a turn.
+    assert calls[0].get("_between_pages") is turn
     assert calls[0]["execute"] is True and calls[0]["storage_root"] == tmp_path
     assert result["status"] == ("degraded" if canonical_failed else "deferred")
     assert result["failure_count"] == int(canonical_failed)
@@ -699,8 +702,9 @@ def test_expiration_query_limit_preserves_sources_and_does_not_starve_canonical_
     repository.lifecycle_lock = lock
     calls = []
 
-    def canonical(**_kwargs):
+    def canonical(**kwargs):
         assert not repository.lock_entered
+        assert "_between_pages" not in kwargs
         calls.append("canonical")
         return {"outcomes": [{"action": "stage_page", "status": "page_acknowledged"}]}
 
@@ -710,7 +714,7 @@ def test_expiration_query_limit_preserves_sources_and_does_not_starve_canonical_
         canonical_retention=CanonicalFactRetentionPolicy(execution_enabled=True))
     with pytest.raises(MarketArchiveWitnessLimitExceeded):
         service.plan(policy=policy, storage_root=tmp_path)
-    result = service.run(policy=policy, execute=True, storage_root=tmp_path)
+    result = service.run(policy=policy, execute=True, storage_root=tmp_path, _between_pages=object())
     assert result["status"] == "degraded" and result["failure_count"] == 1
     assert result["plan"]["archive_expirations"] == []
     assert result["plan"]["planning_failures"] == [result["outcomes"][0]]

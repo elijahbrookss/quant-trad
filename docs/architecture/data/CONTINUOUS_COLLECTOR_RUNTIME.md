@@ -641,7 +641,10 @@ enter `run_once`, even at startup. Maintenance begins the visit.
 
 After a committed page acknowledgement, verification or hidden staging
 step, one retained decision may run before the next fresh canonical plan.
-The raw phase must have released its lock after successful admission.
+Raw maintenance must have released its exclusive lock or deferred at
+entry with `lifecycle_busy` and zero actions. A reader can prevent expiry
+while still allowing shared source checks. The deferral stays visible
+and earns no turn itself. The same rule applies during the idle interval.
 No archive transaction stays open. Require another ordinary step available
 and enough remaining visit time for the turn, a full plan and one full
 statement. Each turn uses one statement budget. The visit clock keeps

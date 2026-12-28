@@ -172,6 +172,27 @@ def test_unsuccessful_maintenance_never_dispatches_from_stale_witness(monkeypatc
     assert not calls
 
 
+def test_raw_admission_busy_keeps_the_idle_turn(monkeypatch):
+    worker = _owner()
+    calls = []
+
+    def normal(now, elapse):
+        if now:
+            worker._stop.set()
+        result = _run()
+        result.update(status="deferred", outcomes=[{
+            "action": "raw_lifecycle_admission", "status": "deferred", "reason": "lifecycle_busy",
+        }])
+        return result
+
+    def advance(owner, now, elapse):
+        calls.append(owner)
+        worker._stop.set()
+
+    _walk(monkeypatch, worker, normal=normal, advance=advance)
+    assert calls == ["A"]
+
+
 @pytest.mark.parametrize("phase", ["bounded", "scan_complete", "no_eligible_work", "blocked"])
 def test_independent_recovery_refusal_preserves_admitted_turn(monkeypatch, phase):
     worker = _owner(recovery_runner=lambda **kw: dict(state="blocked", reason="backup_reserve"))
