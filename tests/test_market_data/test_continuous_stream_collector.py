@@ -1651,10 +1651,18 @@ def test_continuous_level2_recovery_rewinds_partially_committed_spool(
     assert not retained.sealed_path.exists()
 
 
+@pytest.mark.parametrize("bounded_validation", [False, True])
 @pytest.mark.parametrize("separate_working", [False, True])
 def test_continuous_runtime_accepts_registered_non_coinbase_transport_and_projection(
-    tmp_path: Path, monkeypatch, separate_working,
+    tmp_path: Path, monkeypatch, separate_working, bounded_validation,
 ) -> None:
+    from portal.backend.service.market import continuous_stream_collector as capture
+
+    # One heartbeat falls due with a completed receive. Only the live reader
+    # may continue on an already verified, unextended lease.
+    elapsed = 0.0
+    monkeypatch.setattr(capture, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    checks = []
     working = tmp_path/"live" if separate_working else tmp_path
     if separate_working:
         monkeypatch.setenv("MARKET_STRUCTURE_WORKING_ROOT", str(working))
@@ -1709,8 +1717,11 @@ def test_continuous_runtime_accepts_registered_non_coinbase_transport_and_projec
             self.events.append(dict(kwargs))
             return f"future-event-{len(self.events)}"
 
-        def heartbeat(self, _claim, **_kwargs):
-            return datetime.now(UTC)
+        def heartbeat(self, _claim, *, lease_seconds, receive_interval_seconds=None):
+            checks.append((lease_seconds, receive_interval_seconds))
+            if receive_interval_seconds is None:
+                return datetime.now(UTC) + timedelta(seconds=lease_seconds)
+            return None
 
         def release(self, _claim):
             self.released = True
@@ -1733,6 +1744,8 @@ def test_continuous_runtime_accepts_registered_non_coinbase_transport_and_projec
             return None
 
         async def raw_messages(self):
+            nonlocal elapsed
+            elapsed = 11.0
             self.child_tracker = live_spool_tracker(asyncio.current_task())
             yield ProviderRawMessage.build(
                 provider="FUTURE_PROVIDER",
@@ -1835,7 +1848,7 @@ def test_continuous_runtime_accepts_registered_non_coinbase_transport_and_projec
             definition_id=claim.definition_id,
             owner_id="worker",
             stop_requested=lambda: stop["requested"],
-            bounded_validation=False,
+            bounded_validation=bounded_validation,
             storage_root=tmp_path,
             transport=_Transport(),
             projection=_Projection(),
@@ -1845,6 +1858,7 @@ def test_continuous_runtime_accepts_registered_non_coinbase_transport_and_projec
     assert result["status"] == "stopped"
     assert result["raw_records"] == 1
     assert result["quotes"] == 1
+    assert checks == [(90.0, None if bounded_validation else 10.0)]
     assert stream.connect_attempts == 2
     assert stream.tracker.owns(root=working / "spool", definition_id=claim.definition_id)
     assert stream.child_tracker is None
