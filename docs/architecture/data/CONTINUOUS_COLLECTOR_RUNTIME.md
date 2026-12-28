@@ -648,11 +648,16 @@ statement. Each turn uses one statement budget. The visit clock keeps
 running. A stop request or handoff to a fresh whole-day visit skips
 the opportunity. The retry order stays intact.
 
-A deferred or failed canonical action or a confirmed identity cleanup
-statement timeout (`57014`) prevents further retained turns inside this
-visit. If cleanup finds the lifecycle lock busy or receives a lock
-refusal (`55P03`), only that cleanup attempt yields. A successful page
-can still admit a turn, and cleanup keeps its next ordinary opportunity.
+A deferred or failed canonical action prevents further retained turns
+inside this visit. The same applies to an identity cleanup statement
+timeout (`57014`) except during the candidate read before writer locks.
+That read can time out scanning an already emptied day. Cleanup yields
+for the visit after any [permitted retry](GENERALIZED_FACT_DATA_PLANE.md).
+A later committed page can still earn its usual turn.
+If the retry times out during locking, deletion or confirmation, the
+turn stays blocked. If cleanup finds the lifecycle lock busy or receives
+a lock refusal (`55P03`) without a prior timeout, only that attempt yields.
+Cleanup keeps its next ordinary opportunity.
 
 Failed raw or canonical work, an unavailable or disabled cold plan and
 archive-write blockers preclude delivery during that interval. A clean
