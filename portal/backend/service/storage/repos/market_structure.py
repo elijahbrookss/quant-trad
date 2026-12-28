@@ -57,6 +57,7 @@ from market_data.canonical_adapters import (
 from market_data.contracts import TypedFeatureRecord
 from market_data.canonical_storage import record_from_storage_row
 from market_data.market_state import (
+    APPROVED_DEPTH_BANDS_BPS,
     BasisFeatureFact,
     BboFeatureFact,
     DepthFeatureFact,
@@ -335,6 +336,12 @@ def _require_retained_handoff(session, release, config):
     _retained_series_clock(session, release, config)
 
 
+# Share the previous fresh output ceiling (63 quote seconds and 62 two-sided
+# flows). Keep the separate flow cap because each flow scans the input tape.
+_MAX_FRESH_ROWS = 376
+_QUOTE_ROWS_PER_SECOND = 1 + len(APPROVED_DEPTH_BANDS_BPS)
+
+
 def _retained_response_bounds(states):
     """Keep the exact fresh extent and bound occupied UTC seconds, including open ones."""
     first = last = _utc(states[0].effective_at)
@@ -342,18 +349,20 @@ def _retained_response_bounds(states):
     for state in states:
         at = _utc(state.effective_at)
         seconds.add(at.replace(microsecond=0))
-        if len(seconds) > 63:
+        if len(seconds) * _QUOTE_ROWS_PER_SECOND > _MAX_FRESH_ROWS:
             raise ValueError("book_response_limit: too many fresh quote seconds")
         first, last = min(first, at), max(last, at)
-    return first, last
+    return first, last, len(seconds) * _QUOTE_ROWS_PER_SECOND
 
 
-def _retained_response_flows(flows, first, last):
+def _retained_response_flows(flows, first, last, *, quote_rows):
     # Up to 62 eligible one-second buckets, each with at most two directions.
     eligible = [flow for flow in flows if flow.bucket_end > first
                 and flow.bucket_start + timedelta(seconds=1) <= last]
     if len(eligible) > 62:
         raise ValueError("book_response_limit: too many eligible flow buckets")
+    if quote_rows + 2 * len(eligible) > _MAX_FRESH_ROWS:
+        raise ValueError("book_response_limit: too many fresh quote and response rows")
     return eligible
 
 
@@ -5560,7 +5569,7 @@ class PostgresMarketStructureRepository:
         release = BookDeliveryRelease(**config["book_delivery_release"])
         if release.delivery != "retained":
             raise ValueError("market_book_retained_contract_required")
-        first, last = _retained_response_bounds(states)
+        first, last, quote_rows = _retained_response_bounds(states)
         start, end = first - timedelta(seconds=2), last + timedelta(seconds=2)
         # Reuse a bounded caller without changing its deadline or resetting its clock.
         control = current_execution_control()
@@ -5610,7 +5619,7 @@ class PostgresMarketStructureRepository:
             raise RuntimeError("market_book_response_inputs_changed")
         # The original two-second margins can clip irrelevant edge buckets.
         # A response needs a pre-state and a post-state at least one second later.
-        eligible = _retained_response_flows(flows, first, last)
+        eligible = _retained_response_flows(flows, first, last, quote_rows=quote_rows)
         check_response_inputs(states, trades, eligible, contract=valuation, require_complete=False)
         responses = derive_response_features(
             states, trades, eligible, contract=valuation, series_id=release.response_feature_series_id,
