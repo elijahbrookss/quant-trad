@@ -1676,3 +1676,55 @@ def test_cleanup_lock_miss_keeps_turn_and_next_cleanup_but_statement_timeout_yie
                         _between_pages=lambda *a: events.append("turn"))
     assert events == (["cleanup", "page", "page"] if miss == "57014" else ["cleanup", "page", "turn", "cleanup"])
     assert result["failure_count"] == 0
+
+
+@pytest.mark.parametrize("retry", [
+    "larger", "probe", "empty", "positive", "busy", "55P03", "confirm", "delete", "fence",
+])
+def test_committed_pages_keep_turns_after_prelock_timeout_unless_retry_times_out_past_probe(tmp_path, monkeypatch, retry):
+    from sqlalchemy.exc import OperationalError
+
+    from portal.backend.service.storage.repos.cold_retirement import _FIRST_REMAINING_ID, _prune_candidates
+
+    worker, _ = _scoped_pages(monkeypatch, dict(_item(), archived_rows=0, expected_rows=10))
+    events = []
+    success = retry in ("empty", "positive")
+    worker._prune_rows = 2 if retry == "larger" else 1
+
+    def timeout(statement, params):
+        cause = RuntimeError()
+        cause.pgcode = "57014"
+        cause.diag = SimpleNamespace(message_primary="canceling statement due to statement timeout")
+        raise OperationalError(str(statement), params, cause)
+
+    def prune(db, *, max_rows, deadline):
+        events.append("probe")
+        assert max_rows == worker._prune_rows and len(events) <= 2
+        if len(events) == 1 or retry == "probe":
+            _prune_candidates(SimpleNamespace(execute=timeout), DAY, max_rows)
+        if retry == "busy":
+            raise module.MarketStorageLifecycleBusyError("cold_fact_identity_prune_lifecycle_busy")
+        if retry == "55P03":
+            cause = RuntimeError("lock unavailable")
+            cause.pgcode = "55P03"
+            raise OperationalError("SELECT locked", {}, cause)
+        if success:
+            return dict(status="cold_identity_pruned", storage_day=DAY.isoformat(),
+                        rows_removed=int(retry == "positive"), day_complete=retry == "empty")
+        timeout({"confirm": _FIRST_REMAINING_ID, "delete": "DELETE FROM market.fact_identities",
+                 "fence": "SELECT pg_try_advisory_xact_lock(1)"}[retry], {})
+
+    def page(**kwargs):
+        events.append("page")
+        return {"status": "page_acknowledged", "row_count": 1}
+
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", prune)
+    monkeypatch.setattr(worker, "_execute_step", page)
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_run_seconds=600,
+                                         max_steps_per_run=3 + int(success))
+    result = worker.run(policy=policy, storage_root=tmp_path, execute=True,
+                        _between_pages=lambda *args: events.append("turn"))
+    attempts = 1 if retry == "larger" else 2
+    expected = ["page"] * 3 if retry in ("confirm", "delete", "fence") else ["page", "turn", "page", "turn", "page"]
+    assert events == ["probe"] * attempts + expected
+    assert worker._prune_rows == 1 and result["failure_count"] == 0

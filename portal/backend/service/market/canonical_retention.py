@@ -784,11 +784,11 @@ class CanonicalFactRetentionExecutor:
             check_budget()
             return deadline - monotonic()
 
-        cleanup_timed_out = False
+        cleanup_timeout_phase = None
 
         def prune_one():
-            nonlocal cleanup_timed_out
-            if cleanup_timed_out:
+            nonlocal cleanup_timeout_phase
+            if cleanup_timeout_phase is not None:
                 return False
             # A decision owns bounded independent commits. A cancellation can
             # only roll back the current transaction, never earlier removals.
@@ -810,19 +810,27 @@ class CanonicalFactRetentionExecutor:
                     sqlstate = getattr(original, "pgcode", None)
                     if getattr(exc, "connection_invalidated", False):
                         raise
+                    statement = getattr(exc, "statement", "") or ""
+                    phase = ("probe" if statement.lstrip().startswith("WITH chosen AS MATERIALIZED (") else
+                             "delete" if "DELETE FROM market.fact_identities" in statement else "fence")
                     if sqlstate == "57014" and (
                         getattr(getattr(original, "diag", None), "message_primary", None)
                         == "canceling statement due to statement timeout"
                     ):
+                        # The first-ID seek can traverse cold, deleted entries.
+                        # The candidate query runs before either writer lock.
+                        # At the floor, retry once while those pages may be warm.
+                        retry = (cleanup_timeout_phase is None and phase == "probe"
+                                 and rows == self._prune_rows == 1
+                                 and min(deadline, began + 4) - monotonic() >= 2)
+                        cleanup_timeout_phase = phase
                         self._prune_rows = max(1, rows // 2)
-                        # A single attempt can consume the entire statement
-                        # budget while blocking writers. Yield this whole visit.
-                        cleanup_timed_out = True
+                        if retry:
+                            check_budget()
+                            logger.warning("canonical_cold_identity_cleanup_probe_retry | sqlstate=57014 rows=1")
+                            continue
                     elif sqlstate != "55P03":
                         raise
-                    statement = getattr(exc, "statement", "") or ""
-                    phase = ("probe" if "WITH chosen AS MATERIALIZED" in statement else
-                             "delete" if "DELETE FROM market.fact_identities" in statement else "fence")
                     logger.warning(
                         "canonical_cold_identity_cleanup_deferred | sqlstate=%s phase=%s rows=%s next_rows=%s",
                         sqlstate, phase, rows, self._prune_rows,
@@ -844,7 +852,7 @@ class CanonicalFactRetentionExecutor:
                     "canonical_cold_identity_cleanup_committed | storage_day=%s removed=%s complete=%s seconds=%.6f",
                     cleanup["storage_day"], cleanup["rows_removed"], cleanup["day_complete"], now - batch_start,
                 )
-                if cleanup["day_complete"] or now - began >= 4:
+                if cleanup_timeout_phase is not None or cleanup["day_complete"] or now - began >= 4:
                     break
                 # Grow only on a full, fast batch with substantial margin under
                 # the one-second statement cap. Never grow on a lock refusal.
@@ -1143,7 +1151,10 @@ class CanonicalFactRetentionExecutor:
                 # turn, the next plan and a full statement on the same clock.
                 if (_between_pages and remaining_steps and cold_cleanup and storage_policy_witness
                         and result["status"] in {"page_acknowledged", "page_verified", "cold_page_admitted"}
-                        and not cleanup_timed_out and (retry_day is None or retry_attempted)
+                        # A canceled pre-lock read stops cleanup only. The
+                        # retry may instead have timed out behind a writer fence.
+                        and cleanup_timeout_phase in (None, "probe")
+                        and (retry_day is None or retry_attempted)
                         and not any(row["status"] in {"failed", "deferred"} for row in outcomes)
                         and not (cancelled and cancelled())
                         and deadline - monotonic() >= policy.max_plan_seconds

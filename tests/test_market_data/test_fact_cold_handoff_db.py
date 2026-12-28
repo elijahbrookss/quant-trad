@@ -24,6 +24,38 @@ from tests.test_market_data.test_fact_storage_tiers_db import BASE, _ingest, _pl
 pytestmark = pytest.mark.db
 
 
+def _confirm_empty_after_timeout(database, root, day):
+    """A real server cancellation must roll back before the empty-day retry."""
+    from sqlalchemy import event
+
+    from core.market_storage_lifecycle import CanonicalFactRetentionPolicy
+    from portal.backend.service.market.canonical_retention import CanonicalFactRetentionExecutor
+    from portal.backend.service.storage.repos.fact_retention import PostgresCanonicalFactRetentionRepository
+
+    probes = []
+
+    def delay_first_probe(conn, cursor, statement, parameters, context, executemany):
+        if "WITH chosen AS MATERIALIZED" in statement and "market.fact_identities" in statement:
+            probes.append(conn.get_transaction())
+            if len(probes) == 1:
+                # OFFSET is evaluated even when the day has no rows left.
+                statement += " OFFSET (SELECT 0 FROM pg_sleep(3))"
+        return statement, parameters
+
+    executor = CanonicalFactRetentionExecutor(repository=PostgresCanonicalFactRetentionRepository(database=database))
+    event.listen(database._engine, "before_cursor_execute", delay_first_probe, retval=True)
+    try:
+        result = executor.run(policy=CanonicalFactRetentionPolicy(execution_enabled=True, max_steps_per_run=1),
+                              storage_root=root, execute=True)
+    finally:
+        event.remove(database._engine, "before_cursor_execute", delay_first_probe)
+    assert len(probes) == 2 and probes[0] is not probes[1]
+    outcome, = result["outcomes"]
+    assert outcome["day_complete"] and outcome["rows_removed"] == 0 and outcome["committed_batches"] == 1
+    with database.session() as session:
+        assert session.scalar(text("SELECT 1 FROM market.cold_fact_pruned_days WHERE storage_day=:d"), {"d": day})
+
+
 def test_recurring_handoff_requires_an_unchanged_cold_only_dependency(storage, tmp_path, monkeypatch):
     source_day, derived_day = (storage.today - timedelta(days=days) for days in (2, 1))
     monkeypatch.setenv("MARKET_STRUCTURE_STORAGE_ROOT", str(tmp_path))
@@ -83,7 +115,7 @@ def test_recurring_handoff_requires_an_unchanged_cold_only_dependency(storage, t
     assert checks == ["page", "page"]
     deny_stage = False
     assert prune_oldest_retired_identities(storage.database, deadline=lambda: None)["rows_removed"] > 0
-    assert prune_oldest_retired_identities(storage.database, deadline=lambda: None)["day_complete"]
+    _confirm_empty_after_timeout(storage.database, store.root, source_day)
     with storage.database.session() as session:
         assert not session.scalar(text("SELECT EXISTS (SELECT FROM market.fact_identities WHERE id=:id)"),
                                   {"id": source.fact_version_id})
