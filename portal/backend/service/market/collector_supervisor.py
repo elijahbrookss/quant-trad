@@ -226,6 +226,7 @@ class ContinuousCollectorSupervisor:
         )
         self.poll_seconds = max(0.25, float(poll_seconds))
         self._stop = threading.Event()
+        self._drain_deadline = 0.0
         self._thread = threading.Thread(
             target=self._thread_main,
             name="continuous-collector-supervisor",
@@ -242,9 +243,19 @@ class ContinuousCollectorSupervisor:
     def start(self) -> None:
         self._thread.start()
 
+    def _request_stop(self, timeout_seconds: float) -> None:
+        # Publish one deadline before signalling the adapters. A second caller
+        # can wait for the same drain but cannot extend it.
+        with self._snapshot_lock:
+            if not self._stop.is_set():
+                self._drain_deadline = time.monotonic() + timeout_seconds
+                self._stop.set()
+
     def stop(self, *, timeout_seconds: float = 30.0) -> None:
-        self._stop.set()
-        self._thread.join(timeout=max(1.0, timeout_seconds))
+        timeout_seconds = max(1.0, timeout_seconds)
+        self._request_stop(timeout_seconds)
+        remaining = max(0.0, self._drain_deadline - time.monotonic())
+        self._thread.join(timeout=min(timeout_seconds, remaining))
         if self._thread.is_alive():
             raise RuntimeError(
                 "continuous_collector_supervisor_stop_timeout: "
@@ -566,7 +577,7 @@ class ContinuousCollectorSupervisor:
         if tasks:
             done, pending = await asyncio.wait(
                 [state.task for state in tasks.values()],
-                timeout=30.0,
+                timeout=max(0.0, self._drain_deadline - time.monotonic()),
             )
             for definition_id, state in tasks.items():
                 if state.task in pending:

@@ -279,11 +279,68 @@ def test_supervisor_stop_refuses_unrecovered_failure_during_restart_backoff():
     assert "retained unpublished WAL" in supervisor.snapshot()["errors"]["supported"]
 
 
+def test_repeated_stop_cannot_extend_join_or_exceed_caller_budget(monkeypatch):
+    from types import SimpleNamespace
+
+    from portal.backend.service.market import collector_supervisor
+
+    now = 1000.0
+    waits = []
+    supervisor = ContinuousCollectorSupervisor(owner_id="repeated-stop")
+    monkeypatch.setattr(collector_supervisor, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(supervisor._thread, "join", lambda *, timeout: waits.append(timeout))
+    monkeypatch.setattr(supervisor._thread, "is_alive", lambda: True)
+    for now, budget in [(1000, 270), (1045, 3), (1220, 270), (1271, 270)]:
+        with pytest.raises(RuntimeError, match="supervisor_stop_timeout"):
+            supervisor.stop(timeout_seconds=budget)
+    assert waits == [270, 3, 50, 0]
+
+
+@pytest.mark.parametrize("elapsed, remaining", [(2.5, 267.5), (271.0, 0.0)])
+def test_supervisor_finalizers_share_first_stop_deadline(monkeypatch, elapsed, remaining):
+    from types import SimpleNamespace
+
+    from portal.backend.service.market import collector_supervisor
+
+    now = 1000.0
+    seen = []
+    original_wait = asyncio.wait
+
+    async def observe(tasks, *, timeout):
+        seen.append(timeout)
+        return await original_wait(tasks, timeout=timeout)
+
+    class Finishes(_Adapter):
+        async def run(self, **kwargs):
+            nonlocal now
+            supervisor._request_stop(270)
+            now += elapsed
+            supervisor._request_stop(270)
+            if not remaining:
+                await asyncio.Event().wait()
+            return {"status": "stopped"}
+
+    monkeypatch.setattr(collector_supervisor, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(asyncio, "wait", observe)
+    supervisor = ContinuousCollectorSupervisor(
+        owner_id="shared-deadline", repository=_Repository(),
+        operations_repository=_OperationsRepository(),
+        registry=CollectorAdapterRegistry((Finishes(),)), poll_seconds=0.25,
+    )
+    asyncio.run(supervisor._run())
+    assert seen == [remaining]
+    if remaining:
+        assert supervisor.snapshot()["state"] == "stopped"
+    else:
+        assert supervisor.snapshot()["state"] == "failed"
+        assert "drain_timeout" in supervisor.snapshot()["errors"]["supported"]
+
+
 def test_supervisor_cancelled_drain_timeout_is_not_a_clean_stop(monkeypatch):
     entered = threading.Event()
     original_wait = asyncio.wait
     async def bounded_wait(tasks, *, timeout):
-        assert timeout == 30.0
+        assert 0 < timeout <= 3.0
         return await original_wait(tasks, timeout=0.01)
     monkeypatch.setattr(asyncio, "wait", bounded_wait)
 
@@ -376,7 +433,7 @@ def test_supervisor_samples_current_writer_then_latches_and_drains(
                 def recover():
                     reconciles.append(threading.get_ident())
                     if mode == "shutdown":
-                        supervisor._stop.set()
+                        supervisor._request_stop(3)
                     return reconcile()
 
                 monkeypatch.setattr(tracker, "reconcile", recover)
@@ -407,7 +464,7 @@ def test_supervisor_samples_current_writer_then_latches_and_drains(
                     break
                 await asyncio.sleep(0.01)
         finally:
-            supervisor._stop.set()
+            supervisor._request_stop(3)
             await task
 
     asyncio.run(asyncio.wait_for(supervise(), timeout=3))
@@ -449,7 +506,7 @@ def test_missing_spool_defers_admission_without_persistent_pause(tmp_path, monke
     class _Start(_Adapter):
         async def run(self, **kwargs):
             self.started_on_pass = len(passes)
-            supervisor._stop.set()
+            supervisor._request_stop(3)
             return await super().run(**kwargs)
 
     writer = _Start()
@@ -478,7 +535,7 @@ def test_shutdown_during_off_loop_safety_read_prevents_actions_and_new_tasks(tmp
 
     def stop_on_second(_root, *, definition_id):
         if definition_id == "unsupported":
-            supervisor._stop.set()
+            supervisor._request_stop(3)
             return 1024
         return 0
 
@@ -502,7 +559,7 @@ def _one_poll(repository, operations, definition, owner="owner"):
     def definitions():
         nonlocal supplied
         if supplied:
-            supervisor._stop.set()
+            supervisor._request_stop(3)
             return []
         supplied = True
         return [definition]
@@ -636,7 +693,7 @@ def test_pending_recovery_keeps_archive_guards_without_a_competing_walk(tmp_path
         async def run(self, **kwargs):
             starts.append(True)
             result = await super().run(**kwargs)
-            supervisor._stop.set()
+            supervisor._request_stop(3)
             return result
 
     repo.stream_storage_growth = growth

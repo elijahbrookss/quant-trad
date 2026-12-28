@@ -279,9 +279,12 @@ all archive/database finalizers, records terminal evidence, and only then
 releases the fencing lease.
 
 The worker's generic supervisor drain budget defaults to 270 seconds through
-`workers.collectors.shutdown_drain_timeout_seconds`, leaving a 30-second margin
-inside the single-node container's five-minute stop grace period. While terminal
-segments are still finalizing, the runtime continues renewing the stream lease;
+`workers.collectors.shutdown_drain_timeout_seconds`, leaving a nominal 30-second
+margin inside the single-node container's five-minute stop grace period.
+Scheduler wakeup and later heartbeat cleanup use that margin. The first
+supervisor stop request sets one deadline. Polling and task shutdown share
+that time. A repeated stop cannot extend the drain. While terminal segments
+are still finalizing, the runtime continues renewing the stream lease;
 a replacement owner cannot overlap unfinished canonicalization. Lease release
 failure is a task failure with correlated context, not a suppressed best-effort
 cleanup. Any supervisor, lifecycle, or worker-heartbeat shutdown failure also
