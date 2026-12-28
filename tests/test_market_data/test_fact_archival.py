@@ -131,6 +131,49 @@ def test_sparse_checkpoint_cache_refuses_changed_full_page_read_limit(tmp_path):
     assert cache.row_count == cache.retained_bytes == 0
 
 
+@pytest.mark.parametrize("mode", ["valid", "conflict", "replaced"])
+def test_page_dependency_claims_finish_with_one_current_file_check(tmp_path, monkeypatch, mode):
+    data = b"verified raw archive"
+    path = tmp_path / "raw.parquet"
+    path.write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
+    paths = []
+
+    def local_path(key):
+        paths.append(key)
+        return path
+
+    def flow(session, rows, objects, **kwargs):
+        # Emulate prefix verification before the terminal claims are collected.
+        objects.verify(path.name, digest, expected_bytes=len(data))
+        return {
+            "raw-1": {"object_key": path.name, "object_sha256": digest},
+            "raw-2": {"object_key": path.name, "object_sha256": "0" * 64 if mode == "conflict" else digest},
+        }
+
+    def observe(**event):
+        if mode == "replaced" and event["phase"] == "dependency_current_object_hash":
+            other = tmp_path / "replacement"
+            other.write_bytes(data)
+            other.replace(path)
+
+    archive = PostgresCanonicalFactArchiveRepository(
+        database=None, object_store=SimpleNamespace(local_path=local_path),
+        temporary_directory=tmp_path / "staging",
+    )
+    monkeypatch.setattr(archive, "_flow_references", flow)
+    session = SimpleNamespace(execute=lambda *_: SimpleNamespace(scalar_one_or_none=lambda: None))
+    row = {**_row(), "fact_type": "market.market_response"}
+    if mode == "valid":
+        dependencies, _ = archive._dependencies(session, [row], measurement_observer=observe)
+        assert [item["target_id"] for item in dependencies] == ["raw-1", "raw-2"]
+        assert paths == [path.name, path.name]  # Original read and successful-exit check.
+    else:
+        reason = "object_conflict" if mode == "conflict" else "object_changed"
+        with pytest.raises(RuntimeError, match=reason):
+            archive._dependencies(session, [row], measurement_observer=observe)
+
+
 @pytest.mark.parametrize("mode", ["valid", "expired_tail", "stop", "deadline"])
 def test_publication_batches_expiry_checks_and_stops_before_reading_bytes(tmp_path, monkeypatch, mode):
     from portal.backend.service.market.canonical_retention import (
