@@ -48,7 +48,8 @@ def book_input_range(start, end, response):
     return utc(start), utc(end)
 
 
-def check_response_inputs(states, trades, flows, *, contract, require_complete):
+def check_response_inputs(states, trades, flows, *, contract, require_complete,
+                          max_response_rows: int | None = None):
     """Live decisions may lack a published bucket. Every selected bucket must still reconcile."""
     if require_complete and (not trades or not flows or not states):
         raise ValueError("book_response_unavailable: book, trades and one-second flow are required")
@@ -64,8 +65,14 @@ def check_response_inputs(states, trades, flows, *, contract, require_complete):
         if (flow.interval_seconds != 1 or len(bucket) != flow.trade_count
                 or trade_flow_input_fingerprint(flow.aggregate_material_hash, bucket) != flow.input_fingerprint):
             raise ValueError("book_response_invalid: flow and exact directed trades disagree")
+        if max_response_rows is not None:
+            # One response at most per quoted aggressor direction per bucket.
+            max_response_rows -= len({t.aggressor_side for t in bucket
+                                      if t.aggressor_side is not None and t.quote_notional is not None})
     if require_complete and by_time:
         raise ValueError("book_response_unavailable: missing flow for recorded trades")
+    if max_response_rows is not None and max_response_rows < 0:
+        raise ValueError("book_response_limit: too many fresh quote and response rows")
 
 
 def _market_response(request, store, states, *, start, end, cutoff, contract):
