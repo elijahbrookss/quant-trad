@@ -283,7 +283,9 @@ def test_restart_recovery_repairs_archives_and_closes_prior_coverage(
         "spool_segment_recovered",
         "collector_restart_recovery_completed",
     ]
-    assert repository.events[1]["evidence"]["truncated_tail_bytes"] > 0
+    truncated = repository.events[1]["evidence"]["truncated_tail_bytes"]
+    assert truncated > 0
+    assert repository.events[0]["evidence"]["incomplete_tail_bytes"] == {segment.spool_segment_id: truncated}
     assert not segment.open_path.exists()
     assert not segment.sealed_path.exists()
 
@@ -307,8 +309,8 @@ def test_concurrent_restart_recovery_opens_only_own_definition_spools(
     observed_lock = threading.Lock()
     original_from_path = DurableRawSpoolSegment.from_path
 
-    def _observed_from_path(path: Path) -> DurableRawSpoolSegment:
-        probe = original_from_path(path)
+    def _observed_from_path(path: Path, **kwargs) -> DurableRawSpoolSegment:
+        probe = original_from_path(path, **kwargs)
         with observed_lock:
             observed_scopes.append(
                 (str(thread_scope.definition_id), probe.definition_id)
@@ -366,7 +368,7 @@ def test_restart_recovery_fails_when_scoped_spool_disappears_before_open(
     )
     segment.close()
 
-    def _disappear(path: Path) -> DurableRawSpoolSegment:
+    def _disappear(path: Path, **_kwargs) -> DurableRawSpoolSegment:
         Path(path).unlink()
         raise FileNotFoundError(path)
 
@@ -871,6 +873,13 @@ class _Level2Repository:
         self.events.append(dict(kwargs))
         return f"event-{kwargs['event_ordinal']}"
 
+    def book_segment_publication(self, *, connection_epoch, spool_segment_id, **_kwargs):
+        return next((
+            e for e in self.events if e["event_type"] == "book_segment_canonicalized"
+            and e["connection_epoch"] == connection_epoch
+            and e["evidence"]["spool_segment_id"] == spool_segment_id
+        ), None)
+
     def get_book_reconstruction_state(self, **kwargs):
         if self.reconstruction is None:
             return None
@@ -1069,6 +1078,90 @@ def test_level2_mass_delete_requires_fresh_snapshot_with_continued_raw_capture(
         assert snapshot.event.position.connection_epoch == 1
     else:
         assert repository.reconstruction["lifecycle"] == "invalid"
+
+
+@pytest.mark.parametrize("during_close", [False, True])
+def test_stop_during_failed_rollover_append_preserves_unconfirmed_frame(
+    tmp_path, monkeypatch, during_close,
+):
+    import os
+
+    claim = replace(_l2_claim(session_id="l2-fsync"), max_segment_bytes=1024)
+    frames = _captured_l2_frames()
+    stop = threading.Event()
+
+    class Repository(_Level2Repository):
+        def list_stream_definitions(self, **_kwargs):
+            return [{"id": claim.definition_id, **vars(claim)}]
+
+        def claim_stream(self, **_kwargs):
+            return claim
+
+        def heartbeat(self, *_args, **_kwargs):
+            return datetime.now(UTC)
+
+        def release(self, _claim):
+            self.released = True
+
+    class Stream:
+        async def connect(self):
+            return 0
+
+        async def subscribe(self, _subscriptions):
+            pass
+
+        async def close(self):
+            # Let an in-flight ledger scan finish after the failed write.
+            # It can account for bytes without proving which records they hold.
+            tracker = live_spool_tracker(asyncio.current_task())
+            if during_close and stop.is_set() and tracker is not None:
+                tracker.reconcile()
+
+        async def raw_messages(self):
+            for i, frame in enumerate(frames, start=1):
+                yield ProviderRawMessage.build(
+                    provider=claim.provider, venue=claim.venue, stream_session_id=claim.session_id,
+                    connection_epoch=0, receive_ordinal=i, received_at=datetime.now(UTC), raw_frame=frame,
+                )
+
+    append = DurableRawSpoolSegment.append
+    fsync = os.fsync
+
+    def append_with_failed_flush(segment, record):
+        if record.receive_ordinal != 2:
+            return append(segment, record)
+
+        def fail_flush(fd):
+            if fd == segment._descriptor:
+                stop.set()
+                raise OSError("injected_spool_flush_failure")
+            fsync(fd)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", fail_flush)
+            append(segment, record)
+
+    monkeypatch.setattr(DurableRawSpoolSegment, "append", append_with_failed_flush)
+    repository = Repository()
+    with pytest.raises(OSError, match="injected_spool_flush_failure"):
+        asyncio.run(asyncio.wait_for(
+            ContinuousStreamRuntime(repository=repository).run(
+                definition_id=claim.definition_id, owner_id=claim.owner_id,
+                stop_requested=stop.is_set, bounded_validation=False, storage_root=tmp_path,
+                projection=CoinbaseLevel2BookProjectionAdapter(),
+                transport=CoinbaseContinuousTransportAdapter(stream_factory=lambda **_: Stream()),
+            ),
+            timeout=10,
+        ))
+    assert repository.released and repository.archive_count == 1
+    events = {e["event_type"] for e in repository.events}
+    assert "failed" in events
+    assert not events.intersection({"continuous_capture_stopped", "provider_disconnected"})
+    assert not list(tmp_path.rglob("*.sealed"))
+    assert sum(e["event_type"] == "book_segment_canonicalized" for e in repository.events) == 1
+    path, = tmp_path.rglob("*.open")
+    saved, = DurableRawSpoolSegment.from_path(path).records()
+    assert saved.receive_ordinal == 2 and saved.raw_frame == frames[1]
 
 
 def test_continuous_level2_empty_snapshot_advances_spool_without_book_facts(
@@ -1518,8 +1611,9 @@ def test_continuous_level2_restart_restores_checkpoint_plus_raw_delta(
     assert restored.book_checkpoint_id == repository.checkpoint_ids[-1]
 
 
+@pytest.mark.parametrize("failure", ["before_receipt", "before_ack", "before_discard"])
 def test_continuous_level2_recovery_rewinds_partially_committed_spool(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch, failure,
 ) -> None:
     """A retained spool can already be present in the disposable DB watermark."""
 
@@ -1579,24 +1673,40 @@ def test_continuous_level2_recovery_rewinds_partially_committed_spool(
                 raw_ref={"raw_record_id": record.raw_record_id},
             ),
         )
+        def finalize():
+            collector._finalize_level2_segment(
+                claim=claim,
+                checkpoint=_SegmentCheckpoint(
+                    segment=segment,
+                    analysis=analyzer.finalize(),
+                    terminal=False,
+                    terminal_reason=None,
+                    closing_session_event_id=None,
+                ),
+                object_store=object_store,
+                temporary_root=tmp_path / "tmp",
+                event_writer=event_writer,
+                states=states,
+                counters=counters,
+            )
+
         if ordinal == 2:
             retained = segment
-            segment.discard_acknowledged_spool = lambda: None  # type: ignore[method-assign]
-        collector._finalize_level2_segment(
-            claim=claim,
-            checkpoint=_SegmentCheckpoint(
-                segment=segment,
-                analysis=analyzer.finalize(),
-                terminal=False,
-                terminal_reason=None,
-                closing_session_event_id=None,
-            ),
-            object_store=object_store,
-            temporary_root=tmp_path / "tmp",
-            event_writer=event_writer,
-            states=states,
-            counters=counters,
-        )
+
+            def interrupted(*_args, **_kwargs):
+                raise OSError("injected interruption")
+
+            with monkeypatch.context() as patch:
+                target, method = {
+                    "before_receipt": (event_writer, "append"),
+                    "before_ack": (segment, "mark_database_acknowledged"),
+                    "before_discard": (segment, "discard_acknowledged_spool"),
+                }[failure]
+                patch.setattr(target, method, interrupted)
+                with pytest.raises(OSError, match="injected interruption"):
+                    finalize()
+        else:
+            finalize()
         analyzer.quality.clear()
         if ordinal == 1:
             state_before_retained = states[0].book_reducer.current_state_hash
@@ -1610,6 +1720,14 @@ def test_continuous_level2_recovery_rewinds_partially_committed_spool(
     ].event.accepted_at
 
     entries = [(retained.sealed_path, DurableRawSpoolSegment.from_path(retained.sealed_path))]
+    if failure != "before_receipt":
+        before = retained.sealed_path.read_bytes()
+        assert retained.ack_path.exists() == (failure == "before_discard")
+        with pytest.raises(RuntimeError, match="continuous_l2_recovery_receipt_overlap"):
+            projection.begin_recovery(collector, claim=claim, entries=entries, object_store=object_store)
+        assert retained.sealed_path.read_bytes() == before
+        assert len(repository.events) == 2
+        return
     context = projection.begin_recovery(
         collector,
         claim=claim,
@@ -1649,6 +1767,7 @@ def test_continuous_level2_recovery_rewinds_partially_committed_spool(
         == original_batch_accepted_at
     )
     assert not retained.sealed_path.exists()
+    assert len(repository.events) == 2
 
 
 @pytest.mark.parametrize("bounded_validation", [False, True])

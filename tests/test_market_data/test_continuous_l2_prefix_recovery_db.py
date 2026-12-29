@@ -141,6 +141,56 @@ def test_inactive_receiver_accepts_only_exact_verified_sealed_archive_overlap(st
     assert earlier.sealed_path.is_file() and later.sealed_path.is_file()
 
 
+def test_restart_never_republishes_a_receipted_book_spool(storage, tmp_path, monkeypatch):
+    fixture = _raw_book_fixture(storage, tmp_path / "enrollment", monkeypatch, replay_features=True)
+    repo, claim = fixture.structures, fixture.claim
+    root = tmp_path / "worker-spool"
+    segment, _, _ = _segment(fixture, claim=claim, root=root, segment_ordinal=7, entries=[
+        (1, "heartbeats", 0, None, []),
+    ])
+    original = segment.sealed_path.read_bytes()
+    successor = DurableRawSpoolSegment(
+        root=root, definition_id=claim.definition_id, session_id=claim.session_id,
+        connection_epoch=1, segment_ordinal=8,
+    )
+    successor.close()
+    partial = successor.open_path.read_bytes() + b'{"record_kind":'
+    successor.open_path.write_bytes(partial)
+    encoded, ack, records = publish_spool_archive(
+        segment, object_store=fixture.store, temporary_directory=tmp_path / "staging",
+    )
+    commit = repo.commit_archive(claim, encoded=encoded, acknowledgement=ack, records=records)
+    key = dict(definition_id=claim.definition_id, session_id=claim.session_id,
+               connection_epoch=1, spool_segment_id=segment.spool_segment_id)
+    assert repo.book_segment_publication(**key) is None
+    ordinal = repo.next_session_event_ordinal(claim)
+    for i, reason in enumerate(("continuous_l2_recovery_receipt_overlap", "ambiguous publication receipt")):
+        receipt = repo.append_session_event(
+            claim, event_ordinal=ordinal + i, connection_epoch=1, event_type="book_segment_canonicalized",
+            occurred_at=datetime.now(UTC), evidence={
+                "manifest_id": commit.manifest_id, "spool_segment_id": segment.spool_segment_id,
+                "record_count": 1, "terminal": bool(i),
+            },
+        )
+        if not i:
+            assert repo.book_segment_publication(**key)["id"] == receipt
+        repo.release(claim)
+        with pytest.raises(RuntimeError, match=reason):
+            collector_module.ContinuousStreamRuntime(repository=repo)._recover_orphaned_spools_sync(
+                definition={"id": claim.definition_id}, owner_id="restart-worker", lease_seconds=600,
+                spool_root=root, object_store=fixture.store, temporary_root=tmp_path / "staging",
+                projection=collector_module.CoinbaseLevel2BookProjectionAdapter(),
+            )
+        assert segment.sealed_path.read_bytes() == original and not segment.ack_path.exists()
+        assert successor.open_path.read_bytes() == partial
+        claim = repo.claim_stream(
+            definition_id=claim.definition_id, owner_id="fixture", lease_seconds=600,
+            bounded=True, resume_session_id=claim.session_id,
+        )
+        assert repo.next_session_event_ordinal(claim) == ordinal + i + 1
+    repo.release(claim)
+
+
 def test_long_invalid_epoch_resumes_exact_prefix_before_acknowledging_spool(storage, tmp_path, monkeypatch):
     fixture = _raw_book_fixture(storage, tmp_path / "enrollment", monkeypatch, replay_features=True)
     fixture.structures.release(fixture.claim)
