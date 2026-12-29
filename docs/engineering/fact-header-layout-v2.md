@@ -31,6 +31,14 @@ tablespace allocator or mover: newly created tables still use the database's
 default tablespace. Successful clean-schema tests therefore prove integrity,
 not HDD placement or performance.
 
+Exact observation-key reads in collector operations, market structure,
+normalization and book archive admission use the series and key to locate
+each candidate day through the identity registry. Match the header by ID
+and day and verify its series, key and revision before applying the caller's
+visibility and ranking rules. A retained identity alone cannot select a hot
+revision or suppress a cold lookup. The header's partitioned uniqueness
+constraint remains installed.
+
 Identity registration validates the complete immutable projection after an
 explicit equality lookup by Fact ID. The null-safe row comparison alone plans
 a sequential scan in PostgreSQL 15, so it must not be the lookup predicate.

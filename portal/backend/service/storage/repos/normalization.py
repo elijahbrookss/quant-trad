@@ -30,7 +30,7 @@ from market_data.normalization import (
 from ._shared import db
 from .fact_dependencies import _cold_enabled
 from .market_data import market_data_repo
-from .fact_storage import canonical_fact_storage_repository
+from .fact_storage import HOT_OBSERVATION_HEADERS, canonical_fact_storage_repository
 from .market_lifecycle import market_storage_lifecycle_repository
 
 
@@ -406,9 +406,9 @@ class PostgresNormalizationRepository:
                 )
                 existing = session.execute(
                     text(
-                        """
+                        f"""
                         SELECT id
-                        FROM market.fact_versions
+                        FROM {HOT_OBSERVATION_HEADERS} AS exact_headers
                         WHERE series_id = :series_id
                           AND observation_key = :observation_key
                         ORDER BY revision DESC

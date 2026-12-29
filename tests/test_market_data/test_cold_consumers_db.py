@@ -122,29 +122,78 @@ def test_collector_recent_facts_rank_latest_active_revisions_across_series(stora
     assert operations.recent_facts(series_ids=[]) == []
 
 
+def test_observation_lookup_keeps_dated_revisions_and_ignores_retired_identities(storage, monkeypatch):
+    from portal.backend.service.storage.repos.fact_storage import HOT_OBSERVATION_HEADERS
+
+    monkeypatch.setattr(market_structure, "db", storage.database)
+    _placement(monkeypatch, storage.today - timedelta(days=2))
+    _ingest(storage)
+    _placement(monkeypatch, storage.today)
+    corrected = replace(storage.fact, payload={**storage.fact.payload, "rate": "0.2", "raw_rate": "0.2"},
+                        accepted_at=BASE + timedelta(seconds=1), known_at=BASE + timedelta(seconds=1))
+    assert _ingest(storage, corrected).corrected_count == 1
+    params = {"series": storage.series_id, "key": corrected.observation_key}
+    sql = """
+        SELECT id, revision, material_hash, row_hash, market_commit_seq
+        FROM {} AS h WHERE series_id=:series AND observation_key=:key ORDER BY revision DESC
+    """
+    with storage.database.session() as session:
+        expected = session.execute(text(sql.format("market.fact_versions")), params).all()
+        assert [row.revision for row in expected] == [2, 1]
+        assert session.execute(text(sql.format(HOT_OBSERVATION_HEADERS)), params).all() == expected
+        # Model identity cleanup lag without changing any real header or guard.
+        session.execute(text("""
+            CREATE TEMP TABLE pending_ids ON COMMIT DROP AS
+            SELECT * FROM market.fact_identities
+        """))
+        session.execute(text("""
+            INSERT INTO pending_ids (id, storage_day, series_id, observation_key, revision)
+            VALUES ('no-header', CURRENT_DATE, :series, :key, 3)
+        """), params)
+        pending = HOT_OBSERVATION_HEADERS.replace("market.fact_identities", "pending_ids")
+        assert session.execute(text(sql.format(pending)), params).all() == expected
+        session.execute(text("UPDATE pending_ids SET storage_day=storage_day+1 WHERE revision=2"))
+        assert session.execute(text(sql.format(pending)), params).all() == expected[1:]
+        session.execute(text("UPDATE pending_ids SET storage_day=storage_day-1, revision=4 WHERE revision=2"))
+        assert session.execute(text(sql.format(pending)), params).all() == expected[1:]
+    heads = market_structure.PostgresMarketStructureRepository._canonical_heads(
+        series_id=storage.series_id, observation_keys=[corrected.observation_key, "absent"],
+    )
+    assert list(heads) == [corrected.observation_key]
+    assert heads[corrected.observation_key]["row_hash"] == expected[0].row_hash
+
+
 def test_collector_recent_fact_plan_seeks_short_suffix(storage):
     # The exact production header query runs against a disposable large relation.
     # Hydration is separately covered by the hot/cold reclamation regression.
     _ingest(storage)
     query = collector_operations.RECENT_FACTS_SQL.replace(
         "market.fact_versions", "recent_facts_fixture"
-    )
+    ).replace("market.fact_identities", "recent_ids_fixture")
     with storage.database.session() as session:
         session.execute(text("""
             CREATE TEMP TABLE recent_facts_fixture ON COMMIT DROP AS
             SELECT versions.* FROM market.fact_versions versions CROSS JOIN generate_series(1, 100000)
         """))
         session.execute(text("""
-            UPDATE recent_facts_fixture SET observation_key=ctid::text
+            UPDATE recent_facts_fixture SET id=ctid::text, observation_key=ctid::text
         """))
         session.execute(text("""
             CREATE INDEX recent_facts_fixture_accepted
             ON recent_facts_fixture(series_id, accepted_at, market_commit_seq)
         """))
         session.execute(text("""
-            CREATE INDEX recent_facts_fixture_revision
-            ON recent_facts_fixture(series_id, observation_key, revision)
+            CREATE UNIQUE INDEX recent_facts_fixture_pk ON recent_facts_fixture(id, storage_day)
         """))
+        session.execute(text("""
+            CREATE TEMP TABLE recent_ids_fixture ON COMMIT DROP AS
+            SELECT series_id, observation_key, revision, id, storage_day FROM recent_facts_fixture
+        """))
+        session.execute(text("""
+            CREATE UNIQUE INDEX recent_ids_revision
+            ON recent_ids_fixture(series_id, observation_key, revision)
+        """))
+        session.execute(text("ANALYZE recent_ids_fixture"))
         session.execute(text("ANALYZE recent_facts_fixture"))
         params = {"series_ids": [storage.series_id], "limit": 10}
         assert len(session.execute(text(query), params).all()) == 10
@@ -158,8 +207,9 @@ def test_collector_recent_fact_plan_seeks_short_suffix(storage):
                 yield from nodes(child)
 
         scans = [node for node in nodes(plan[0]["Plan"])
-                 if node.get("Relation Name") == "recent_facts_fixture"]
-        assert scans and all("Index" in node["Node Type"] for node in scans)
+                 if node.get("Relation Name") in {"recent_facts_fixture", "recent_ids_fixture"}]
+        assert {node["Relation Name"] for node in scans} == {"recent_facts_fixture", "recent_ids_fixture"}
+        assert all("Index" in node["Node Type"] for node in scans)
         assert sum(node["Actual Rows"] * node["Actual Loops"] for node in scans) < 100
 
 def test_collector_telemetry_preserves_active_revision_semantics(storage, monkeypatch):

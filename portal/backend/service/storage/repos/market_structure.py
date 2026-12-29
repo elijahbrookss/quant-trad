@@ -92,7 +92,7 @@ from .cold_history import cold_page_is_visible
 from .fact_dependencies import _cold_enabled
 from .market_data import market_data_repo
 from .market_lifecycle import market_storage_lifecycle_repository
-from .fact_storage import canonical_fact_storage_repository
+from .fact_storage import HOT_OBSERVATION_HEADERS, canonical_fact_storage_repository
 
 
 class MarketStructureOwnershipError(RuntimeError):
@@ -409,8 +409,8 @@ def _require_book_state_source(
                 and row["payload"].get("validity_interval_id") == str(validity_interval_id)
                 and row["payload"].get("after_state_hash") == str(state_hash))
 
-    with canonical_fact_storage_repository.stream_rows_by_ids(session, text("""
-        SELECT id FROM market.fact_versions
+    with canonical_fact_storage_repository.stream_rows_by_ids(session, text(f"""
+        SELECT id FROM {HOT_OBSERVATION_HEADERS} AS exact_headers
         WHERE series_id=:series_id AND observation_key=:observation_key AND payload_schema_id='market.l2_book.v1'
         ORDER BY revision DESC,id
     """), {"series_id": int(series_id), "observation_key": observation_key}) as rows:
@@ -486,8 +486,8 @@ def _matched_provider_trade_ids(session, scope, trade_ids):
     found = set()
     for offset in range(0, len(trade_ids), 256):
         requested = {f"{product}:{trade_id}": trade_id for trade_id in trade_ids[offset:offset+256]}
-        hot = session.execute(text("""
-            SELECT DISTINCT external_event_key FROM market.fact_versions
+        hot = session.execute(text(f"""
+            SELECT DISTINCT external_event_key FROM {HOT_OBSERVATION_HEADERS} AS exact_headers
             WHERE series_id=:series AND source_id=:source AND fact_type='market.trade'
               AND external_event_group_key=:product AND observation_key=ANY(:keys)
               AND external_event_key=ANY(:trade_ids)
@@ -2404,11 +2404,11 @@ class PostgresMarketStructureRepository:
         with db.session() as session:
             rows = session.execute(
                 text(
-                    """
+                    f"""
                     SELECT DISTINCT ON (observation_key)
                            observation_key, material_hash, row_hash,
                            market_commit_seq
-                    FROM market.fact_versions
+                    FROM {HOT_OBSERVATION_HEADERS} AS exact_headers
                     WHERE series_id = :series_id
                       AND observation_key = ANY(:observation_keys)
                     ORDER BY observation_key, revision DESC
@@ -4320,9 +4320,9 @@ class PostgresMarketStructureRepository:
             observation_key = _book_observation_key(position)
             value = session.execute(
                 text(
-                    """
+                    f"""
                     SELECT accepted_at
-                    FROM market.fact_versions
+                    FROM {HOT_OBSERVATION_HEADERS} AS exact_headers
                     WHERE series_id = :series_id
                       AND observation_key = :observation_key
                       AND payload_schema_id = 'market.l2_book.v1'

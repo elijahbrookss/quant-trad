@@ -29,6 +29,28 @@ from market_data.fact_registry import (
 )
 
 
+# For exact (series, observation key) predicates only. Match the dated PK
+# before comparing the immutable projection. A retired identity can outlive
+# its header, so filter through the join before ranking or limiting revisions.
+HOT_OBSERVATION_HEADERS = """
+(
+    SELECT binding.series_id, binding.observation_key, binding.revision,
+           header.id, header.market_commit_seq, header.known_at, header.accepted_at,
+           header.material_hash, header.row_hash, header.payload_schema_id,
+           header.source_id, header.fact_type, header.external_event_group_key,
+           header.external_event_key
+    FROM market.fact_identities AS binding
+    CROSS JOIN LATERAL (
+        SELECT v.* FROM market.fact_versions AS v
+        WHERE v.id = binding.id AND v.storage_day = binding.storage_day
+        LIMIT 1
+    ) AS header
+    WHERE header.series_id = binding.series_id
+      AND header.observation_key = binding.observation_key
+      AND header.revision = binding.revision
+)
+"""
+
 CANONICAL_ENVELOPE_COLUMNS = """
     versions.*,
     sources.identity_key AS source_identity_key,
