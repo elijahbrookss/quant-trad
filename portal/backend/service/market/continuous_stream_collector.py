@@ -2090,7 +2090,9 @@ class ContinuousStreamRuntime:
         reducer = state.book_reducer
         from .book_projection import managed_delivery_lookup, reconcile_accepted_rows, reduce_frames
         existing = None
-        if claim.segmented_book:
+        # The segment references its raw manifest. Only a repeated manifest
+        # can recover a prior admission here. Fenced admission still checks retries.
+        if claim.segmented_book and not commit.inserted_manifest:
             existing = self.repository.committed_book_segment(manifest_id=commit.manifest_id)
         project = reduce_frames(
             reducer, records,
