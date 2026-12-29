@@ -37,6 +37,25 @@ def _new_session(conn, definition, previous, *, started_at, now):
         raise CollectorRestartPending(f"canonical_cold_collector_restart_connection_pending: {definition['id']}")
     if row["session_id"] == previous["session_id"]:
         raise RuntimeError(f"canonical_cold_collector_restart_reused_session: {definition['id']}")
+    if "pause_pair" in previous:
+        pair = previous["pause_pair"]
+        resumed = datetime.fromisoformat(pair["resume_requested_at"])
+        if (definition["control_request_id"] != pair["resume_request_id"]
+                or not resumed < started_at <= definition["claimed_at"] or conn.scalar(text("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM market.stream_session_events
+                        WHERE definition_id=:id AND occurred_at>=:resumed
+                          AND (session_id<>:session OR connection_epoch<>:epoch
+                               OR owner_id IS DISTINCT FROM :owner OR lease_generation IS DISTINCT FROM :generation)
+                    ) OR EXISTS (
+                        SELECT 1 FROM market.collector_operation_events
+                        WHERE collector_kind='continuous_stream' AND collector_id=:id
+                          AND recorded_at>=:resumed AND id<>:resume_id
+                    )
+                """), {"id": definition["id"], "resumed": resumed, "session": row["session_id"],
+                       "epoch": row["connection_epoch"], "owner": definition["owner_id"],
+                       "generation": definition["lease_generation"], "resume_id": pair["resume_id"]})):
+            raise RuntimeError(f"canonical_cold_collector_restart_intervening_owner_or_control: {definition['id']}")
     return row
 
 

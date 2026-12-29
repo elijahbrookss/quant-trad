@@ -15,6 +15,7 @@ from market_data.archive import RawArchiveReadLimits
 from market_data.archive_verification import ArchiveVerificationBatch, ArchiveVerificationLimits
 from market_data.fact_archive import archive_evidence_hash
 from market_data.order_book import BookSourcePosition, BookValidityStatus, book_closing_version_id
+from portal.backend.service.storage.repos.collector_operations import _prior_state as _control_state
 from portal.backend.service.storage.repos.market_data import PostgresMarketDataRepository
 from portal.backend.service.storage.repos.market_structure import verify_session_event_identity
 from scripts.db.canonical_cold_custody_audit import _raw_mappings
@@ -90,6 +91,7 @@ def _roster(connection, *, stream_ids, poll_ids, check):
     check()
     streams = connection.execute(text("""
         SELECT d.id,d.provider,d.venue,d.provider_product_id,d.series_id,d.channels,d.generation,d.control_generation,
+               d.enabled,d.desired_state,d.control_requested_at,d.control_requested_by,d.control_request_id,
                l.owner_id,l.lease_generation,l.claimed_at,l.expires_at
         FROM market.stream_definitions AS d LEFT JOIN market.stream_lease_state AS l ON l.definition_id=d.id
         WHERE d.enabled AND d.desired_state='running' ORDER BY d.id COLLATE "C" LIMIT :limit
@@ -135,6 +137,54 @@ def _manifest(connection, event, *, definition_id, event_kind):
             or row["record_count"] != row["last_receive_ordinal"] - row["first_receive_ordinal"] + 1):
         raise RuntimeError(f"canonical_cold_collector_drain_segment_receipt_changed: {event['id']}")
     return row
+
+
+def drain_control_request_id(before, definition_id, action):
+    """Bind an idempotent lifecycle request to one pre-stop observation and stream."""
+    if action not in ("pause", "resume"):
+        raise ValueError("canonical_cold_collector_drain_invalid_action")
+    digest = archive_evidence_hash({"tail": before["sha256"], "id": definition_id, "action": action})
+    return f"drain-{action}-{digest}"
+
+
+def _pause_round_trip(connection, *, before, actor, prior, stream, captured, stopped, now):
+    """Permit only the two audited transitions around an otherwise identical owner drain."""
+    rows = connection.execute(text("""
+        SELECT id, request_id, actor_id, action, status, requested_at, recorded_at,
+               prior_state, resulting_state, evidence, error
+        FROM market.collector_operation_events
+        WHERE collector_id=:id AND collector_kind='continuous_stream' AND recorded_at>=:captured
+        ORDER BY recorded_at LIMIT 3
+    """), {"id": stream["id"], "captured": captured}).mappings().all()
+    failed = RuntimeError(f"canonical_cold_collector_drain_control_mismatch: {stream['id']}")
+    if len(rows) != 2:
+        raise failed
+    pause, resume = rows
+    if not (captured < pause["requested_at"] <= pause["recorded_at"] <= stopped
+            < resume["requested_at"] <= resume["recorded_at"] <= now):
+        raise failed
+    state = prior["control"]
+    for row, action, target in ((pause, "pause", "paused"), (resume, "resume", "running")):
+        request_id = drain_control_request_id(before, stream["id"], action)
+        if (row["actor_id"] != actor or row["action"] != action or row["request_id"] != request_id
+                or row["status"] != "succeeded" or row["error"] is not None
+                or row["prior_state"] != state or row["evidence"].get("transition_applied") is not True
+                or row["evidence"].get("generation_changed") is not True):
+            raise failed
+        state = {**state, "desired_state": target, "control_generation": state["control_generation"] + 1,
+                 "control_request_id": request_id, "control_requested_by": actor,
+                 "control_requested_at": row["requested_at"].astimezone(UTC).isoformat()}
+        if row["resulting_state"] != state:
+            raise failed
+    if state != _control_state(stream):
+        raise failed
+    return {"pause_id": pause["id"], "resume_id": resume["id"], "actor": actor,
+            "resume_requested_at": resume["requested_at"], "resume_request_id": resume["request_id"]}
+
+
+def _check_resume_order(positions, latest_terminal):
+    if any(item["pause_pair"]["resume_requested_at"] <= latest_terminal for item in positions):
+        raise RuntimeError("canonical_cold_collector_drain_early_resume")
 
 
 def _check_book_frame(record, *, stream, manifest):
@@ -295,6 +345,7 @@ def capture_collector_tail(connection, *, stream_ids, poll_ids, check, inactive_
                "kind": kind}).mappings().one_or_none()
         manifest = None if previous is None else _manifest(connection, previous, definition_id=row["id"], event_kind=kind)
         tails.append({"definition": _stream_identity(row), "position": dict(position), "channel": primary[0],
+                      "control": _control_state(row),
                       "owner_id": row["owner_id"], "lease_generation": row["lease_generation"],
                       "last_receive_ordinal": 0 if manifest is None else manifest["last_receive_ordinal"],
                       "last_manifest_id": None if manifest is None else manifest["id"],
@@ -329,7 +380,7 @@ def _assert_spool_drained(spool_root, *, max_entries, check):
 
 
 def verify_collector_drain(connection, *, before, source_commit_seq, spool_root, store, limits, check,
-                           inactive_level2=None, database_identity=None):
+                           inactive_level2=None, database_identity=None, pause_actor=None):
     """Use native terminal events and exact archived positions at the writer fence."""
     if (not isinstance(limits, CollectorDrainLimits) or type(source_commit_seq) is not int
             or before.get("schema") != VERSION or before.get("phase") != "pre_stop"
@@ -347,6 +398,11 @@ def verify_collector_drain(connection, *, before, source_commit_seq, spool_root,
     inactive = [item["inactive"] for item in before["streams"] if "inactive" in item]
     if inactive != ([] if inactive_level2 is None else [asdict(inactive_level2)]):
         raise RuntimeError("canonical_cold_collector_drain_inactive_plan_changed")
+    if pause_actor is not None and (inactive or not streams or not isinstance(pause_actor, str)
+            or not pause_actor.strip() or not all("control" in stream for stream in before["streams"])
+            or connection.scalar(text("SHOW transaction_read_only")) != "on"
+            or connection.scalar(text("SHOW transaction_isolation")) != "repeatable read"):
+        raise ValueError("canonical_cold_collector_drain_invalid_pause_scope")
     spool_entries = None
     pending_spool = None
     if inactive_level2 is None:
@@ -359,11 +415,15 @@ def verify_collector_drain(connection, *, before, source_commit_seq, spool_root,
         )
     files = ArchiveVerificationBatch(store, limits=limits.archive, check_budget=check)
     positions = []
+    latest_terminal = captured
     remaining_events = limits.max_events
     remaining_rows = limits.max_raw_rows
     for stream, prior in zip(streams, before["streams"], strict=True):
         check()
-        if _stream_identity(stream) != prior["definition"]:
+        expected = prior["definition"]
+        if pause_actor is not None:
+            expected = {**expected, "control_generation": expected["control_generation"] + 2}
+        if _stream_identity(stream) != expected:
             raise RuntimeError(f"canonical_cold_collector_drain_stream_definition_changed: {stream['id']}")
         if "inactive" in prior:
             failure, published, manifest, projection = _inactive_tail(
@@ -469,7 +529,15 @@ def verify_collector_drain(connection, *, before, source_commit_seq, spool_root,
             segments[-1]["book_close"] = _closed_book(
                 connection, stream=stream, stop=stop, receipt=last_segment, manifest=manifest, now=now,
             )
-        positions.append({"definition_id": stream["id"], "definition": _stream_identity(stream),
+        control = {}
+        if pause_actor is not None:
+            check()
+            latest_terminal = max(latest_terminal, stop["occurred_at"], last_segment["occurred_at"])
+            control["pause_pair"] = _pause_round_trip(
+                connection, before=before, actor=pause_actor, prior=prior, stream=stream,
+                captured=captured, stopped=stop["occurred_at"], now=now,
+            )
+        positions.append({**control, "definition_id": stream["id"], "definition": _stream_identity(stream),
                           "session_id": position["session_id"], "epoch": position["connection_epoch"],
                           "channel": prior["channel"], "stop_id": stop["id"], "stop_hash": stop["evidence_hash"],
                           "stopped_at": stop["occurred_at"], "last_receive_ordinal": last, "segments": segments,
@@ -477,6 +545,8 @@ def verify_collector_drain(connection, *, before, source_commit_seq, spool_root,
                           "invalid_stream_state": stop["evidence"].get("invalid_stream_state"),
                           "interruption": {"classification": "unproven_provider_interval",
                                            "after": segments[-1]["last_received_at"], "before": None, "missing_events": None}})
+    if pause_actor is not None:
+        _check_resume_order(positions, latest_terminal)
     poll_boundaries = []
     for poll, prior in zip(polls, before["polls"], strict=True):
         if _poll_identity(poll) != _poll_identity(prior):
