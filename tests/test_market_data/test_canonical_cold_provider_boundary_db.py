@@ -19,7 +19,7 @@ from portal.backend.service.market.continuous_stream_collector import (
     CoinbaseContinuousTransportAdapter, CoinbaseLevel2BookProjectionAdapter,
     CoinbaseMarketTradeProjectionAdapter, ContinuousStreamRuntime,
 )
-from portal.backend.service.storage.repos import market_structure
+from portal.backend.service.storage.repos import collector_operations, market_structure
 from scripts.db import canonical_cold_provider_boundary as boundary
 from scripts.db import canonical_cold_collector_drain as drain
 from scripts.db import canonical_cold_collector_restart as restart
@@ -164,12 +164,14 @@ def test_previously_published_open_book_does_not_prove_a_clean_stop(storage, tmp
             )
 
 
-@pytest.mark.parametrize(("channel", "heartbeat"), [
-    pytest.param("market_trades", False, id="market_trades"),
-    pytest.param("level2", False, id="level2"),
-    pytest.param("level2", True, id="level2-heartbeat"),
+@pytest.mark.parametrize(("channel", "heartbeat", "paused"), [
+    pytest.param("market_trades", False, False, id="market_trades"),
+    pytest.param("level2", False, False, id="level2"),
+    pytest.param("level2", True, False, id="level2-heartbeat"),
+    pytest.param("level2", True, True, id="level2-paused"),
+    pytest.param("market_trades", False, True, id="trades-paused"),
 ])
-def test_native_provider_boundary_drain_and_restart(storage, tmp_path, monkeypatch, channel, heartbeat):
+def test_native_provider_boundary_drain_and_restart(storage, tmp_path, monkeypatch, channel, heartbeat, paused):
     tail_count = 5 if heartbeat else 4
     monkeypatch.setattr(market_structure, "db", storage.database)
     monkeypatch.setenv("MARKET_STRUCTURE_STORAGE_ROOT", str(tmp_path))
@@ -209,7 +211,7 @@ def test_native_provider_boundary_drain_and_restart(storage, tmp_path, monkeypat
         transport = ScriptedCoinbaseTransport(channel, inject_gap=False, resumed=False, received=received, stopped=stopped,
                                               trailing_heartbeat=heartbeat)
         task = asyncio.create_task(runtime.run(definition_id=definition_id, owner_id="fixture-old", stop_requested=stopped.is_set,
-            bounded_validation=True, storage_root=tmp_path, projection=projection, transport=transport))
+            bounded_validation=not paused, storage_root=tmp_path, projection=projection, transport=transport))
         await asyncio.wait_for(received.wait(), timeout=10)
         pre_stop = snapshot("pre_stop")
         with storage.database._engine.connect().execution_options(isolation_level="REPEATABLE READ") as conn, conn.begin():
@@ -219,13 +221,43 @@ def test_native_provider_boundary_drain_and_restart(storage, tmp_path, monkeypat
             collector_tail = drain.capture_collector_tail(
                 conn, stream_ids=(definition_id,), poll_ids=("fixture-scheduled-poll",), check=lambda: None,
             )
+
+        actor = "fixture:drain"
+        def control(action):
+            operation = collector_operations.PostgresCollectorOperationsRepository().apply_lifecycle_action(
+                request_id=drain.drain_control_request_id(collector_tail, definition_id, action),
+                collector_kind="continuous_stream", collector_id=definition_id, action=action,
+                actor_id=actor, requested_at=datetime.now(UTC),
+            )
+            assert operation["status"] == "succeeded"
+            return operation
+
+        if paused:
+            monkeypatch.setattr(collector_operations, "db", storage.database)
+            pause = control("pause")
+            assert control("pause")["idempotent_replay"]
         stopped.set()
         first = await asyncio.wait_for(task, timeout=15)
+        if paused:
+            with storage.database._engine.connect().execution_options(isolation_level="REPEATABLE READ") as conn, conn.begin():
+                conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+                with pytest.raises(RuntimeError, match="approved_roster_changed"):
+                    drain.verify_collector_drain(
+                        conn, before=collector_tail, source_commit_seq=snapshot("drained")["watermark"],
+                        spool_root=tmp_path / "spool", store=store, limits=limits, check=lambda: None, pause_actor=actor,
+                    )
+            resume = control("resume")
         drained = snapshot("drained")
         with storage.database._engine.connect().execution_options(isolation_level="REPEATABLE READ") as conn, conn.begin():
             conn.exec_driver_sql("SET TRANSACTION READ ONLY")
             parameters = dict(before=collector_tail, source_commit_seq=drained["watermark"], spool_root=tmp_path / "spool",
                               store=store, limits=limits, check=lambda: None)
+            if paused:
+                with pytest.raises(RuntimeError, match="stream_definition_changed"):
+                    drain.verify_collector_drain(conn, **parameters)
+                with pytest.raises(RuntimeError, match="control_mismatch"):
+                    drain.verify_collector_drain(conn, **parameters, pause_actor="another")
+                parameters["pause_actor"] = actor
             assert collector_tail["source_commit_seq"] == pre_stop["watermark"]
             with pytest.raises(RuntimeError, match="commit_boundary_changed"):
                 drain.verify_collector_drain(conn, **{**parameters, "source_commit_seq": drained["watermark"] + 1})
@@ -250,6 +282,12 @@ def test_native_provider_boundary_drain_and_restart(storage, tmp_path, monkeypat
             assert verified_drain["streams"][0]["segments"][0]["mappings"]["count"] == tail_count
             assert verified_drain["streams"][0]["interruption"]["missing_events"] is None
             assert verified_drain["polls"][0]["first_due_at_risk"]
+            if paused:
+                pair = verified_drain["streams"][0]["pause_pair"]
+                assert (pair["pause_id"], pair["resume_id"]) == (pause["id"], resume["id"])
+                assert verified_drain["streams"][0]["definition"]["control_generation"] == (
+                    collector_tail["streams"][0]["definition"]["control_generation"] + 2
+                )
         tail = verified_drain["streams"][0]["segments"][-1]
         if channel == "level2":
             close, = (row for row in drained["coverage"] if row["status"] == "closed_valid")
@@ -258,6 +296,9 @@ def test_native_provider_boundary_drain_and_restart(storage, tmp_path, monkeypat
             assert tail["book_close"]["last_receive_ordinal"] == close["last_receive_ordinal"] == 4
             if heartbeat:
                 assert tail["book_close"]["closing_event_ordinal"] == 0
+        else:
+            assert "book_close" not in tail
+        if channel == "level2" and not paused:
             # The valid receipt alone cannot certify a stale projection. Roll
             # back this disposable mutation before testing normal intake.
             with storage.database._engine.connect() as conn:
@@ -281,24 +322,23 @@ def test_native_provider_boundary_drain_and_restart(storage, tmp_path, monkeypat
                 """), {"id": close["id"]}).rowcount == 1
                 with pytest.raises(RuntimeError, match="collector_drain_book_closure_identity_changed"):
                     drain.verify_collector_drain(conn, **parameters)
-        else:
-            assert "book_close" not in tail
-        received, stopped = asyncio.Event(), asyncio.Event()
-        transport = ScriptedCoinbaseTransport(channel, inject_gap=channel == "level2", resumed=True, received=received, stopped=stopped)
-        task = asyncio.create_task(runtime.run(definition_id=definition_id, owner_id="fixture-new", stop_requested=stopped.is_set,
-            bounded_validation=True, storage_root=tmp_path, projection=projection, transport=transport))
-        if channel == "market_trades":
-            await asyncio.wait_for(received.wait(), timeout=10)
-            stopped.set()
-        second = await asyncio.wait_for(task, timeout=15)
-        resumed = snapshot("resumed")
+        if not paused:
+            received, stopped = asyncio.Event(), asyncio.Event()
+            transport = ScriptedCoinbaseTransport(channel, inject_gap=channel == "level2", resumed=True, received=received, stopped=stopped)
+            task = asyncio.create_task(runtime.run(definition_id=definition_id, owner_id="fixture-new", stop_requested=stopped.is_set,
+                bounded_validation=not paused, storage_root=tmp_path, projection=projection, transport=transport))
+            if channel == "market_trades":
+                await asyncio.wait_for(received.wait(), timeout=10)
+                stopped.set()
+            second = await asyncio.wait_for(task, timeout=15)
+            resumed = snapshot("resumed")
 
         started_at = datetime.now(UTC)
         received, stopped = asyncio.Event(), asyncio.Event()
         transport = ScriptedCoinbaseTransport(channel, inject_gap=False, resumed=2, received=received, stopped=stopped,
                                               roll_live_segment=True)
         task = asyncio.create_task(runtime.run(definition_id=definition_id, owner_id="fixture-live", stop_requested=stopped.is_set,
-            bounded_validation=True, storage_root=tmp_path, projection=projection, transport=transport))
+            bounded_validation=not paused, storage_root=tmp_path, projection=projection, transport=transport))
         await asyncio.wait_for(received.wait(), timeout=10)
 
         def verify_live():
@@ -340,9 +380,21 @@ def test_native_provider_boundary_drain_and_restart(storage, tmp_path, monkeypat
             assert restored["interruption"]["missing_events"] is None
             assert bool(restored["checkpoint"]) == (channel == "level2")
             assert operational["polls"][0]["occurrences"][0]["status"] == "missed"
+            if paused:
+                # A second, same-state resume rewrites the control request but
+                # does not increment the generation. Refuse the later scope.
+                other = collector_operations.PostgresCollectorOperationsRepository().apply_lifecycle_action(
+                    request_id="fixture-extra", collector_kind="continuous_stream", collector_id=definition_id,
+                    action="resume", requested_at=datetime.now(UTC), actor_id=actor,
+                )
+                assert other["status"] == "succeeded" and not other["evidence"]["generation_changed"]
+                with pytest.raises(RuntimeError, match="restart_intervening_owner_or_control"):
+                    verify_live()
         finally:
             stopped.set()
-            await asyncio.wait_for(task, timeout=15)
+            final = await asyncio.wait_for(task, timeout=15)
+        if paused:
+            second, resumed = final, snapshot("resumed")
         return pre_stop, drained, resumed, first, second
 
     pre_stop, drained, resumed, first, second = asyncio.run(run())
@@ -353,7 +405,10 @@ def test_native_provider_boundary_drain_and_restart(storage, tmp_path, monkeypat
     assert output["interruption"]["missing_events"] is None
     if channel == "level2":
         assert len(output["pre_existing_bip_prefix_evidence"]) == 1
-        assert any(row["classification"] == "sequence_gap" for row in output["post_start_events"])
+        if paused:
+            assert output["new_interval"]["status"] == "closed_valid"
+        else:
+            assert any(row["classification"] == "sequence_gap" for row in output["post_start_events"])
     else:
         assert output["new_interval"]["status"] == "closed_valid"
         assert not output["pre_existing_events"] and not output["post_start_events"]
@@ -362,7 +417,7 @@ def test_native_provider_boundary_drain_and_restart(storage, tmp_path, monkeypat
     bad["sha256"] = archive_evidence_hash({key: value for key, value in bad.items() if key != "sha256"})
     with pytest.raises(RuntimeError, match="lost or changed a durable pre-stop raw receipt"):
         boundary.validate(pre_stop, bad, resumed)
-    if not heartbeat and (directory := os.getenv("QT_PROVIDER_BOUNDARY_FIXTURE_OUTPUT")):
+    if not paused and not heartbeat and (directory := os.getenv("QT_PROVIDER_BOUNDARY_FIXTURE_OUTPUT")):
         destination = Path(directory)
         for evidence in (pre_stop, drained, resumed):
             (destination / f"{channel}-{evidence['phase']}.json").write_text(json.dumps(evidence, indent=2) + "\n")

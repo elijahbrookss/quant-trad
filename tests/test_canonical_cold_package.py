@@ -63,6 +63,19 @@ def test_named_restore_checks_qualified_reader_before_data_writes(tmp_path, monk
     assert not (workspace / "pgbackrest.conf").exists()
 
 
+def test_resume_waits_for_the_last_stream_publication():
+    from datetime import UTC, datetime, timedelta
+    from scripts.db.canonical_cold_collector_drain import _check_resume_order
+
+    last = datetime.now(UTC)
+    positions = [{"pause_pair": {"resume_requested_at": last + timedelta(seconds=offset)}} for offset in (1, 2)]
+    _check_resume_order(positions, last)
+    for offset in (0, -1):
+        positions[0]["pause_pair"]["resume_requested_at"] = last + timedelta(seconds=offset)
+        with pytest.raises(RuntimeError, match="early_resume"):
+            _check_resume_order(positions, last)
+
+
 def test_approved_collector_plan_persists_both_boundary_receipts(tmp_path, monkeypatch):
     spool = tmp_path / "spool"
     receipts = tmp_path / "private-receipts"
