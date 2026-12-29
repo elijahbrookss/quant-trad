@@ -174,6 +174,22 @@ def _stable_hash(payload: Mapping[str, Any]) -> str:
     ).hexdigest()
 
 
+def build_trade_coverage_interval_id(
+    *, definition_id: str, session_id: str, connection_epoch: int, provider_product_id: str
+) -> str:
+    """Identify one trade channel within one captured connection."""
+    return _stable_hash(
+        {
+            "schema_version": "market.trade_coverage_interval_id.v1",
+            "definition_id": definition_id,
+            "session_id": session_id,
+            "connection_epoch": connection_epoch,
+            "product_id": provider_product_id,
+            "channel": "market_trades",
+        }
+    )
+
+
 def build_spool_segment_id(
     *, definition_id: str, session_id: str, connection_epoch: int, segment_ordinal: int
 ) -> str:
@@ -1398,5 +1414,6 @@ __all__ = [
     "bucket_start_for",
     "build_raw_record_id",
     "build_spool_segment_id",
+    "build_trade_coverage_interval_id",
     "translate_coinbase_market_trade",
 ]

@@ -105,6 +105,7 @@ from market_data.structure import (
     UnsupportedMarketTradeSideError,
     aggregate_trade_bucket,
     bucket_start_for,
+    build_trade_coverage_interval_id,
     translate_coinbase_market_trade,
 )
 from market_data.stream_enrollment import (
@@ -1594,15 +1595,11 @@ class MarketStructureService:
                     segment_count=len(segments),
                     spool_backlog_bytes=backlog_tracker.current_bytes,
                 )
-            coverage_interval_id = _stable_hash(
-                {
-                    "schema_version": "market.trade_coverage_interval_id.v1",
-                    "definition_id": claim.definition_id,
-                    "session_id": claim.session_id,
-                    "connection_epoch": 0,
-                    "product_id": claim.provider_product_id,
-                    "channel": "market_trades",
-                }
+            coverage_interval_id = build_trade_coverage_interval_id(
+                definition_id=claim.definition_id,
+                session_id=claim.session_id,
+                connection_epoch=0,
+                provider_product_id=claim.provider_product_id,
             )
             quality_event_ids: list[str] = []
             invalidating_quality_ids: list[str] = []

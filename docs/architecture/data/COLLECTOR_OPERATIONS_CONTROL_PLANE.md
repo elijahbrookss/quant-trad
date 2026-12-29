@@ -149,6 +149,15 @@ new canonical Fact. The freshness threshold accounts for the reviewed segment
 rotation policy so asynchronous archive finalization does not create a false
 delay.
 
+For a trade stream, the latest revision for the archived frame's exact
+definition, session, connection epoch, product and channel supplies the coverage
+status and its knowledge time. Invalid coverage makes an otherwise healthy feed
+`RUNNING` / `DEGRADED` / `DELAYED` with reason `trade_coverage_invalid`.
+Provider freshness and individual accepted trades remain independent. Missing
+or mismatched evidence leaves coverage unknown. Open or closed coverage alone
+cannot establish readiness for a particular flow bucket. Inspect the gap and
+quality evidence without triggering an automatic reconnect.
+
 Scheduled health uses the same separation. A successful provider attempt is
 fresh provider activity even when canonical persistence reports a content-hash
 no-op for an unchanged observation. `last_provider_success_at` therefore drives

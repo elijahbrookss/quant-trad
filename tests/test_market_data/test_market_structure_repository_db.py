@@ -60,10 +60,12 @@ from market_data.structure import (
     TradeCoverageIntervalVersion,
     aggregate_trade_bucket,
     bucket_start_for,
+    build_trade_coverage_interval_id,
     translate_coinbase_market_trade,
 )
 from portal.backend.db import InstrumentRecord, db
 from portal.backend.service.market.normalization_service import market_normalization_service
+from portal.backend.service.storage.repos.collector_operations import collector_operations_repository
 from portal.backend.service.storage.repos.market_data import market_data_repo
 from portal.backend.service.storage.repos.normalization import (
     normalization_repository,
@@ -722,7 +724,16 @@ def test_trade_archive_coverage_and_aggregate_are_fenced_and_idempotent(
         received_at=received_at.isoformat(),
     )
     event = next(value for value in parsed if value.event_kind == "market_trade")
-    coverage_id = f"coverage-{token}"
+    telemetry = collector_operations_repository.continuous_stream_telemetry
+    activity = telemetry(definition_ids=[definition_id])[definition_id]
+    assert activity["last_provider_activity_at"] is not None
+    assert activity["projection_lifecycle"] is None
+    coverage_id = build_trade_coverage_interval_id(
+        definition_id=definition_id,
+        session_id=claim.session_id,
+        connection_epoch=0,
+        provider_product_id=claim.provider_product_id,
+    )
     fact = translate_coinbase_market_trade(
         event,
         contract=contract,
@@ -788,6 +799,11 @@ def test_trade_archive_coverage_and_aggregate_are_fenced_and_idempotent(
         interval_id=coverage.interval_id,
         revision=coverage.revision,
     )
+    assert telemetry(definition_ids=[definition_id])[definition_id] == {
+        **activity,
+        "projection_lifecycle": "closed_valid",
+        "projection_updated_at": coverage.known_at.isoformat(),
+    }
     assert frozen_coverage == coverage
     assert frozen_coverage.material_hash == coverage.material_hash
     with pytest.raises(ValueError, match="market_stream_coverage_unknown"):
