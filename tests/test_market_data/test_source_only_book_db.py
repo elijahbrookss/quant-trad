@@ -1,6 +1,7 @@
 """Managed L2 acquisition commits exact source history without optional projections."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import text
@@ -178,6 +179,8 @@ def test_segment_admission_and_source_replay(storage, managed, tmp_path):
 
 def test_managed_receipt_atomic_and_committed_retry(storage, managed, tmp_path, monkeypatch):
     f = managed
+    lookup = Mock(wraps=f.repo.committed_book_segment)
+    monkeypatch.setattr(f.repo, "committed_book_segment", lookup)
     segment, analysis, _ = _segment(f, claim=f.claim, root=tmp_path / "spool", segment_ordinal=0,
                                     entries=[SNAPSHOT, UPDATE])
     checkpoint = collector._SegmentCheckpoint(
@@ -190,9 +193,10 @@ def test_managed_receipt_atomic_and_committed_retry(storage, managed, tmp_path, 
         patch.setattr(f.repo, "append_session_event", interrupt)
         with pytest.raises(RuntimeError, match="injected_interrupt"):
             _finish(f, tmp_path, checkpoint)
+    lookup.assert_not_called()
     assert segment.sealed_path.exists()
     with storage.database.session() as session:
-        assert session.scalar(text("SELECT count(*) FROM market.raw_archive_manifests")) == 1
+        manifest_id = session.execute(text("SELECT id FROM market.raw_archive_manifests")).scalar_one()
         assert session.scalar(text("SELECT count(*) FROM market.book_segments")) == 0
         assert session.scalar(text("SELECT count(*) FROM market.book_checkpoint_manifests")) == 0
         assert session.scalar(text("SELECT count(*) FROM market.book_validity_interval_versions")) == 0
@@ -202,11 +206,14 @@ def test_managed_receipt_atomic_and_committed_retry(storage, managed, tmp_path, 
         patch.setattr(type(segment), "mark_database_acknowledged", interrupt)
         with pytest.raises(RuntimeError, match="injected_interrupt"):
             _finish(f, tmp_path, checkpoint)
+    lookup.assert_called_once_with(manifest_id=manifest_id)
+    lookup.reset_mock()
     assert segment.sealed_path.exists()
     with storage.database.session() as session:
         first = session.execute(text("SELECT digest,max_commit_seq FROM market.book_segments")).one()
     f.states.clear()
     _finish(f, tmp_path, checkpoint)
+    lookup.assert_called_once_with(manifest_id=manifest_id)
     assert not segment.sealed_path.exists()
     with storage.database.session() as session:
         assert first == session.execute(text("SELECT digest,max_commit_seq FROM market.book_segments")).one()
