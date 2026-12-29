@@ -269,6 +269,28 @@ def test_cold_daily_retirement_publishes_and_prunes_exactly(storage, tmp_path, m
                 reason = "scope_changed" if after else "missing_locator"
                 with pytest.raises(RuntimeError, match=f"cold_fact_identity_prune_{reason}"):
                     prune_oldest_retired_identities(storage.database, deadline=lambda: None)
+    from portal.backend.service.storage.repos.fact_storage import HOT_OBSERVATION_HEADERS
+    from portal.backend.service.storage.repos.market_lifecycle import (
+        MarketStorageLifecycleBusyError, market_storage_lifecycle_repository,
+    )
+
+    # A retired binding is still present. Even a hot miss holds a registry
+    # read lock until commit. Cleanup must yield without losing the binding.
+    lookup = text(f"""
+        SELECT id FROM {HOT_OBSERVATION_HEADERS} AS h
+        WHERE series_id=:series AND observation_key='reclaim-1'
+    """)
+    with storage.database.session() as reader:
+        assert reader.execute(lookup, {"series": storage.series_id}).first() is None
+        with pytest.raises(DBAPIError) as unavailable_lock:
+            prune_oldest_retired_identities(storage.database, deadline=lambda: None, max_rows=1)
+        assert unavailable_lock.value.orig.pgcode == "55P03"
+        assert "LOCK TABLE market.fact_identities " in unavailable_lock.value.statement
+        assert checkpoint_sources(reader, archive.object_store) == expected
+    with market_storage_lifecycle_repository.dataset_snapshot_session(database=storage.database) as reader:
+        assert reader.execute(lookup, {"series": storage.series_id}).first() is None
+        with pytest.raises(MarketStorageLifecycleBusyError, match="cold_fact_identity_prune_lifecycle_busy"):
+            prune_oldest_retired_identities(storage.database, deadline=lambda: None, max_rows=1)
     with storage.database.session() as session:
         assert session.scalar(text("SELECT count(*) FROM market.fact_identities WHERE storage_day=:day"),
                               {"day": day}) == len(identities)

@@ -157,7 +157,7 @@ def test_observation_lookup_keeps_dated_revisions_and_ignores_retired_identities
         session.execute(text("UPDATE pending_ids SET storage_day=storage_day-1, revision=4 WHERE revision=2"))
         assert session.execute(text(sql.format(pending)), params).all() == expected[1:]
     heads = market_structure.PostgresMarketStructureRepository._canonical_heads(
-        series_id=storage.series_id, observation_keys=[corrected.observation_key, "absent"],
+        series_id=storage.series_id, observation_keys=[corrected.observation_key] + [f"absent-{i}" for i in range(511)],
     )
     assert list(heads) == [corrected.observation_key]
     assert heads[corrected.observation_key]["row_hash"] == expected[0].row_hash
@@ -507,6 +507,23 @@ def test_book_sources_replay_and_trade_flow_status_survive_cooling(storage, tmp_
             rows, status = market_structure._trade_flow_archive_status(session, [flow_series])
             assert status == {"state": "complete"}
             return rows
+
+    # A full archive request shares one observation across roots with
+    # different commit and knowledge cuts. Neither cut may leak across roots.
+    from portal.backend.service.storage.repos.fact_book_admission import _hot_book_position_ids
+
+    with storage.database.session() as session:
+        identity, seq, known = session.execute(text("""
+            SELECT id, market_commit_seq, known_at FROM market.fact_versions WHERE series_id=:series
+        """), {"series": book_series}).one()
+        roots = {str(i): dict(root_id=str(i), series_id=book_series, observation_key=book.observation_key,
+                              commit_seq=seq - 1 if i % 3 == 1 else seq,
+                              known_at=known - timedelta(microseconds=1) if i % 3 == 2 else known) for i in range(128)}
+        matches, count = _hot_book_position_ids(
+            session, roots, max_rows=128, check_budget=None, budget_error="unexpected_overflow",
+        )
+        assert dict(matches) == {str(i): [identity] for i in range(0, 128, 3)}
+        assert count == len(matches)
 
     before = check_sources()
     assert before[0]["bucket_count"] == 1
