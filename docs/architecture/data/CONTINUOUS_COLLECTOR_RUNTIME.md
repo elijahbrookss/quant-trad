@@ -182,12 +182,17 @@ that an earlier segment closed its book interval.
 
 Inspect complete records without repairing partial tails during discovery.
 Under the resumed lease, record any incomplete byte counts at recovery start
-before repairing the files. For continuous L2, first check each retained spool.
-A committed book update without a processing receipt can still rewind. A
-surviving acknowledgement or publication receipt requires reconciliation
-before this definition may resume. Keep the files and the original receipt.
-Replaying under a new event ordinal could certify a different terminal state.
-A missing, ambiguous or conflicting publication cannot justify skipping rows.
+before repairing the files. For legacy L2, a committed book update without
+a processing receipt can still rewind. A surviving acknowledgement or
+publication receipt requires reconciliation before this definition may
+resume. Keep the files and the original receipt. Replaying under a new event
+ordinal could certify a different terminal state.
+
+For a managed L2 session the admission already binds the raw content, original
+clocks and terminal decision. Reproduce the committed decisions and match
+the accepted rows before discarding a surviving spool. The last file on disk
+does not determine whether the committed segment closed the book. Neither
+format may skip rows on missing, ambiguous or conflicting evidence.
 
 Supervisor shutdown must propagate an incomplete collector drain. Task exceptions,
 cancellations, drain timeouts and unresolved failures during restart backoff are

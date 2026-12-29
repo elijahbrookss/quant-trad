@@ -224,6 +224,60 @@ def test_managed_receipt_atomic_and_committed_retry(storage, managed, tmp_path, 
     assert new.session_id != f.claim.session_id and new.segmented_book
 
 
+@pytest.mark.parametrize("terminal", [False, True], ids=["open", "closed"])
+def test_managed_orphan_recovers_original_publication_after_ack(storage, managed, tmp_path, monkeypatch, terminal):
+    f = managed
+    root = tmp_path / "spool"
+    segment, analysis, _ = _segment(f, claim=f.claim, root=root, segment_ordinal=0,
+                                    entries=[SNAPSHOT, UPDATE])
+    checkpoint = collector._SegmentCheckpoint(
+        segment, analysis, terminal=terminal, terminal_reason=None, closing_session_event_id=None)
+
+    def interrupt(self):
+        assert self.sealed_path.exists() and self.ack_path.exists()
+        raise RuntimeError("interrupt_after_ack")
+
+    def publication():
+        with storage.database.session() as session:
+            admitted = session.execute(text("SELECT manifest_id,digest,max_commit_seq FROM market.book_segments")).one()
+            receipt = session.execute(text("""
+                SELECT id,evidence_hash,evidence FROM market.stream_session_events
+                WHERE event_type='book_segment_canonicalized'
+            """)).one()
+            assert receipt.evidence["manifest_id"] == admitted.manifest_id
+            assert receipt.evidence["terminal"] is terminal
+            return admitted, receipt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(segment), "discard_acknowledged_spool", interrupt)
+        with pytest.raises(RuntimeError, match="interrupt_after_ack"):
+            _finish(f, tmp_path, checkpoint)
+    original = publication()
+    f.repo.release(f.claim)
+
+    from portal.backend.service.market import book_projection
+
+    checked = []
+    reconcile = book_projection.reconcile_accepted_rows
+
+    def observe(saved, project):
+        assert segment.sealed_path.exists() and segment.ack_path.exists()
+        assert project.evidence["terminal"] is terminal
+        reconcile(saved, project)
+        checked.append(saved.manifest_id)
+
+    monkeypatch.setattr(book_projection, "reconcile_accepted_rows", observe)
+    # Startup discovers the final file as a tail even if the owner committed
+    # it mid-session. Only the stored decision can determine how it ended.
+    collector.ContinuousStreamRuntime(repository=f.repo)._recover_orphaned_spools_sync(
+        definition={"id": f.claim.definition_id}, owner_id="restart-worker", lease_seconds=600,
+        spool_root=root, object_store=f.store, temporary_root=tmp_path / "stage", projection=f.projection,
+    )
+    assert not segment.sealed_path.exists() and not segment.ack_path.exists()
+    assert checked == [original[0].manifest_id]
+    assert publication() == original
+
+
 def test_managed_pre_checkpoint_redelivery_invalidates_without_extra_identity(storage, managed, tmp_path):
     from portal.backend.service.market.book_projection import certify_next_book_segment
     f = managed
