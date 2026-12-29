@@ -228,10 +228,11 @@ six-disconnect storm threshold over fifteen minutes. Capture and lease
 renewal continue during that guard. Transport failures still follow their
 own reconnect policy.
 
-Operator telemetry joins each Level 2 definition to its disposable current
-reconstruction lifecycle. Fresh provider heartbeats therefore cannot make an
-invalid book projection appear healthy: the individual feed remains delayed
-until a complete snapshot restores `valid`. Container liveness remains a
+Operator telemetry uses the Level 2 reconstruction for the same series,
+definition, session and connection epoch as the latest archived provider
+activity. A fresh heartbeat on a new connection cannot carry forward a valid
+book from its predecessor. The feed remains delayed until the matching
+reconstruction is `valid`. Container liveness remains a
 separate process/supervisor signal so one delayed feed does not restart healthy
 sibling collectors.
 

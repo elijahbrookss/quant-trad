@@ -374,6 +374,7 @@ def test_continuous_health_uses_provider_activity_when_fact_flow_is_quiet():
 @pytest.mark.parametrize(
     ("lifecycle", "expected_state", "expected_health", "expected_ready"),
     [
+        (None, "DEGRADED", "DELAYED", False),
         ("invalid", "DEGRADED", "DELAYED", False),
         ("valid", "HEALTHY", "HEALTHY", True),
     ],

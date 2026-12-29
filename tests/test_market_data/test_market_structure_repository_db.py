@@ -1618,6 +1618,32 @@ def test_book_archive_validity_checkpoint_and_replay_are_atomic(
     assert first.inserted_validity_count == 2
     assert repeated.noop_snapshot_count == repeated.noop_batch_count == 1
     assert repeated.inserted_validity_count == 0
+
+    # A fresh provider frame can precede reconstruction on a new connection.
+    # Vary only the disposable state and restore its original scope last.
+    telemetry = collector_operations_repository.continuous_stream_telemetry
+    epoch = last_fact.position.connection_epoch
+    for session_id, connection_epoch, matches in (
+        ("other-session", epoch, False),
+        (claim.session_id, epoch + 1, False),
+        (claim.session_id, epoch, True),
+    ):
+        with db.session() as session:
+            session.execute(
+                text(
+                    "UPDATE market.book_reconstruction_state "
+                    "SET session_id = :sid, connection_epoch = :epoch "
+                    "WHERE series_id = :series"
+                ),
+                {"sid": session_id, "epoch": connection_epoch, "series": series_id},
+            )
+        activity = telemetry(definition_ids=[definition_id])[definition_id]
+        assert activity["last_provider_activity_at"] is not None
+        assert activity["projection_lifecycle"] == (
+            BookLifecycle.AWAITING_SNAPSHOT.value if matches else None
+        )
+        assert (activity["projection_updated_at"] is not None) is matches
+
     assert market_structure_repository.get_book_fact_accepted_at(
         series_id=series_id,
         position=last_fact.position.material(),
