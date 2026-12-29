@@ -15,6 +15,8 @@ from market_data.archive_verification import ArchiveVerificationLimits
 from market_data.contracts import SourceIdentity
 from market_data.fact_archive import archive_evidence_hash
 from market_data.market_state import BBO_FACT_TYPE, BBO_FACT_VERSION, DEPTH_FACT_TYPE, DEPTH_FACT_VERSION
+from portal.backend.db.market_data_models import MarketBookValidityIntervalVersionRecord, MarketStreamSessionEventRecord
+from portal.backend.service.market.collector_operations_service import CollectorOperationsService
 from portal.backend.service.market.continuous_stream_collector import (
     CoinbaseContinuousTransportAdapter, CoinbaseLevel2BookProjectionAdapter,
     CoinbaseMarketTradeProjectionAdapter, ContinuousStreamRuntime,
@@ -223,19 +225,33 @@ def test_native_provider_boundary_drain_and_restart(storage, tmp_path, monkeypat
             )
 
         actor = "fixture:drain"
+
         def control(action):
-            operation = collector_operations.PostgresCollectorOperationsRepository().apply_lifecycle_action(
+            result = service.execute_action(
                 request_id=drain.drain_control_request_id(collector_tail, definition_id, action),
                 collector_kind="continuous_stream", collector_id=definition_id, action=action,
-                actor_id=actor, requested_at=datetime.now(UTC),
+                actor_id=actor, requested_at=datetime.now(UTC), context={"reason": "fixture drain"},
+                confirmation=f"continuous_stream:{definition_id}:{action}",
             )
-            assert operation["status"] == "succeeded"
-            return operation
+            assert result["operation"]["status"] == "succeeded"
+            return result
 
         if paused:
+            from unittest.mock import Mock
+
             monkeypatch.setattr(collector_operations, "db", storage.database)
-            pause = control("pause")
-            assert control("pause")["idempotent_replay"]
+            service = CollectorOperationsService()
+            # Fail only the response refresh after a real ledger commit. The
+            # identical request recovers the original receipt without reapplying.
+            view = {"registration_errors": []}
+            monkeypatch.setattr(service, "_find_collector", Mock(side_effect=[
+                view, TimeoutError("refresh lost"), view, view, view,
+            ]))
+            with pytest.raises(TimeoutError, match="refresh lost"):
+                control("pause")
+            replay = control("pause")
+            pause = replay["operation"]
+            assert not replay["mutated"] and pause["idempotent_replay"]
         stopped.set()
         first = await asyncio.wait_for(task, timeout=15)
         if paused:
@@ -246,7 +262,7 @@ def test_native_provider_boundary_drain_and_restart(storage, tmp_path, monkeypat
                         conn, before=collector_tail, source_commit_seq=snapshot("drained")["watermark"],
                         spool_root=tmp_path / "spool", store=store, limits=limits, check=lambda: None, pause_actor=actor,
                     )
-            resume = control("resume")
+            resume = control("resume")["operation"]
         drained = snapshot("drained")
         with storage.database._engine.connect().execution_options(isolation_level="REPEATABLE READ") as conn, conn.begin():
             conn.exec_driver_sql("SET TRANSACTION READ ONLY")
@@ -308,18 +324,19 @@ def test_native_provider_boundary_drain_and_restart(storage, tmp_path, monkeypat
                 """), {"id": definition_id}).rowcount == 1
                 with pytest.raises(RuntimeError, match="collector_drain_book_closure_unconfirmed"):
                     drain.verify_collector_drain(conn, **parameters)
+            # Validity history is append-only. In one rollback-only transaction
+            # supersede the real close, then supply a different candidate without
+            # an opener and finally with an opener but the wrong closing ID.
+            validity = MarketBookValidityIntervalVersionRecord.__table__
             with storage.database._engine.connect() as conn:
-                assert conn.execute(text("""
-                    UPDATE market.book_validity_interval_versions SET interval_id='other'
-                    WHERE id=:id
-                """), {"id": close["id"]}).rowcount == 1
+                opening, closing = conn.execute(
+                    validity.select().where(validity.c.interval_id == close["interval_id"]).order_by(validity.c.revision)
+                ).mappings()
+                conn.execute(validity.insert().values(**{**closing, "id": "newer", "revision": 3}))
+                conn.execute(validity.insert().values(**{**closing, "id": "other-close", "interval_id": "other"}))
                 with pytest.raises(RuntimeError, match="collector_drain_book_closure_unconfirmed"):
                     drain.verify_collector_drain(conn, **parameters)
-            with storage.database._engine.connect() as conn:
-                assert conn.execute(text("""
-                    UPDATE market.book_validity_interval_versions SET id='substituted'
-                    WHERE id=:id
-                """), {"id": close["id"]}).rowcount == 1
+                conn.execute(validity.insert().values(**{**opening, "id": "other-open", "interval_id": "other"}))
                 with pytest.raises(RuntimeError, match="collector_drain_book_closure_identity_changed"):
                     drain.verify_collector_drain(conn, **parameters)
         if not paused:
@@ -381,6 +398,22 @@ def test_native_provider_boundary_drain_and_restart(storage, tmp_path, monkeypat
             assert bool(restored["checkpoint"]) == (channel == "level2")
             assert operational["polls"][0]["occurrences"][0]["status"] == "missed"
             if paused:
+                # The latest lease is still live. An earlier different session
+                # in the same restart window must nevertheless block acceptance.
+                events = MarketStreamSessionEventRecord.__table__
+                with storage.database._engine.connect() as conn:
+                    streams, _ = drain._roster(conn, stream_ids=(definition_id,),
+                                               poll_ids=("fixture-scheduled-poll",), check=lambda: None)
+                    current = conn.execute(
+                        events.select().where(events.c.id == restored["connection"]["id"])
+                    ).mappings().one()
+                    conn.execute(events.insert().values(**{
+                        **current, "id": "other-connect", "session_id": "other-session",
+                        "occurred_at": started_at, "owner_id": "another",
+                    }))
+                    with pytest.raises(RuntimeError, match="restart_intervening_owner_or_control"):
+                        restart._new_session(conn, streams[0], verified_drain["streams"][0],
+                                             started_at=started_at, now=datetime.now(UTC))
                 # A second, same-state resume rewrites the control request but
                 # does not increment the generation. Refuse the later scope.
                 other = collector_operations.PostgresCollectorOperationsRepository().apply_lifecycle_action(
