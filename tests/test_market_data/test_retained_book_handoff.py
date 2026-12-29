@@ -1,5 +1,5 @@
 """Only an explicitly published, current local request can reach the supervisor."""
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import os
 from types import SimpleNamespace
@@ -34,8 +34,11 @@ def _local_input(tmp_path, monkeypatch):
 
 
 def _packet(requests, supervisor, release=RELEASE, trade=5, flow=6):
-    return dict(challenge=requests.challenge, worker_id=supervisor.owner_id, source_revision="c"*40,
-                source_tree_hash="d"*64, trade_series_id=trade, flow_1s_series_id=flow, release=asdict(release))
+    data = dict(challenge=requests.challenge, worker_id=supervisor.owner_id, source_revision="c"*40,
+                source_tree_hash="d"*64, release=asdict(release))
+    if release.delivery == "retained":
+        data.update(trade_series_id=trade, flow_1s_series_id=flow)
+    return data
 
 
 def _publish(requests, packet):
@@ -91,6 +94,31 @@ def test_one_shot_and_no_discovery_on_restart(local):
     assert f.requests.challenge is None
 
 
+def test_source_only_requires_an_explicit_choice_and_exact_committed_declaration(local):
+    review = replace(RELEASE, delivery="source_only")
+    _publish(local.requests, _packet(local.requests, local.supervisor, review))
+    local.poll()
+    assert local.queued == [(review, None)]
+    local.books["first"] = asdict(RELEASE)
+    local.poll()
+    assert local.requests.pending == review
+    # Match the existing stored form, not a second serialization of the request.
+    local.books["first"] = {k: v for k, v in asdict(review).items() if k != "delivery"}
+    local.poll()
+    assert local.requests.pending is None and local.requests.challenge is not None
+
+
+@pytest.mark.parametrize("mode", [None, "retained", "automatic"])
+def test_missing_or_incomplete_choice_cannot_release_outputs(local, mode):
+    packet = _packet(local.requests, local.supervisor, replace(RELEASE, delivery="source_only"))
+    if mode is None:
+        del packet["release"]["delivery"]
+    else:
+        packet["release"]["delivery"] = mode
+    _publish(local.requests, packet)
+    _refused(local)
+
+
 def _refused(f):
     old = f.requests.challenge
     f.poll()
@@ -105,7 +133,7 @@ def _refused(f):
     {"release": dict(asdict(RELEASE), delivery="source_only")},
     {"release": {k: v for k, v in asdict(RELEASE).items() if k != "delivery"}},
 ])
-def test_review_must_be_exact_and_explicitly_retained(local, change):
+def test_review_must_be_exact_and_explicit(local, change):
     _publish(local.requests, local.packet | change)
     _refused(local)
 

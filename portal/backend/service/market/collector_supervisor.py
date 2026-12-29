@@ -319,15 +319,13 @@ class ContinuousCollectorSupervisor:
                 or definition["series_id"] != release.series_id):
             raise RuntimeError("book_handoff_inactive_or_stale")
         release.successor_config(definition["config"])
-        owner = None
         if retained_inputs is not None:
             config = definition["config"]
             if release.delivery != "retained" or retained_inputs != (
                 config.get("trade_series_id"), (config.get("flow_feature_series_ids") or {}).get("1")
             ):
                 raise ValueError("book_handoff_retained_inputs_mismatch")
-            owner = definition["owner_id"]
-        self.repository.check_book_handoff(release, definition["config"], current_owner=owner)
+        self.repository.check_book_handoff(release, definition["config"], current_owner=definition["owner_id"])
         if self._stop.is_set() or (cancelled is not None and cancelled()):
             raise RuntimeError("book_handoff_cancelled")
         adapter._request_release(release)

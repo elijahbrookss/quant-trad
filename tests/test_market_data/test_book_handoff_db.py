@@ -48,6 +48,11 @@ def _enroll(storage, monkeypatch, *, tiny=False):
                 short_requires_borrow=False, has_funding=False, extra_metadata={},
             ))
         rows = (replace(row, max_segment_bytes=1024), sibling)
+        # Run the normal safety checks with limits sized for a disposable RAM filesystem.
+        policy = replace(template.safety_policy, warning_free_bytes=2 * 1024**3,
+                         critical_free_bytes=1024**3, warning_projected_exhaustion_hours=4,
+                         critical_projected_exhaustion_hours=2, policy_hash="")
+        template = replace(template, safety_policy=policy, manifest_hash="")
     manifest = replace(template, manifest_hash="", enrollments=rows)
     symbols = {r.instrument_id: r.product_contract.provider_product_id for r in rows}
     monkeypatch.setattr(market_structure_service, "get_instrument_record", lambda i: {
@@ -83,13 +88,14 @@ def _review(claim, generation):
     )
 
 
-def test_operator_cannot_target_recovery_even_when_the_previous_lease_number_repeats(storage, monkeypatch):
+@pytest.mark.parametrize("delivery", ["source_only", "retained"])
+def test_operator_cannot_target_recovery_even_when_the_previous_lease_number_repeats(storage, monkeypatch, delivery):
     from datetime import UTC, datetime
 
     f = _enroll(storage, monkeypatch)
     options = dict(definition_id=f.definition["id"], owner_id="fixture", lease_seconds=600)
     prior = f.repo.claim_stream(**options, bounded=False)
-    release = replace(_review(prior, f.definition["control_generation"]), delivery="retained")
+    release = replace(_review(prior, f.definition["control_generation"]), delivery=delivery)
     f.repo.append_session_event(prior, event_ordinal=0, connection_epoch=0,
                                 event_type="subscription_sent", occurred_at=datetime.now(UTC))
     with pytest.raises(RuntimeError, match="requires_authoritative_cold"):
@@ -617,36 +623,31 @@ def test_live_supervisor_handoff_resync_and_restart(storage, tmp_path, monkeypat
                             supervisor.request_book_handoff(approval)
                         assert adapter._take_book_release(claims[0]) is None
                     settings.storage = dedicated
-                supervisor.request_book_handoff(replace(approval, session_id="mss_" + "c"*32))
-                assert adapter._take_book_release(claims[0]) is None
+                from tests.test_market_data.test_retained_book_handoff import _local_input, _packet, _publish
+
+                requests = _local_input(tmp_path, monkeypatch)
+
+                def submit(review=approval, *, changed=None):
+                    requests.poll(supervisor, stopping=lambda: False, max_age=30)
+                    assert requests.challenge is not None
+                    config = claims[0].config
+                    packet = _packet(requests, supervisor, review,
+                        config["trade_series_id"], config["flow_feature_series_ids"]["1"])
+                    _publish(requests, packet | (changed or {}))
+                    requests.poll(supervisor, stopping=lambda: False, max_age=30)
+
+                submit(replace(approval, session_id="mss_" + "c"*32))
+                assert requests.pending is None and adapter._pending_release is None
                 assert len(claims) == 1 and not switched.is_set()
-                if delivery == "retained":
-                    from tests.test_market_data.test_retained_book_handoff import _local_input, _packet, _publish
-
-                    requests = _local_input(tmp_path, monkeypatch)
-
-                    def submit(review=approval, *, changed=None):
-                        requests.poll(supervisor, stopping=lambda: False, max_age=30)
-                        assert requests.challenge is not None
-                        config = claims[0].config
-                        packet = _packet(requests, supervisor, review,
-                            config["trade_series_id"], config["flow_feature_series_ids"]["1"])
-                        _publish(requests, packet | (changed or {}))
-                        requests.poll(supervisor, stopping=lambda: False, max_age=30)
-
-                    submit(replace(approval, session_id="mss_" + "c"*32))
+                for key in ("trade_series_id", "flow_1s_series_id"):
+                    submit(changed={key: 999999})
                     assert requests.pending is None and adapter._pending_release is None
-                    for key in ("trade_series_id", "flow_1s_series_id"):
-                        submit(changed={key: 999999})
-                        assert requests.pending is None and adapter._pending_release is None
-                    submit()
-                    assert requests.pending == approval
-                else:
-                    supervisor.request_book_handoff(approval)
+                submit()
+                assert requests.pending == approval
                 released.set()
             await finished.wait()
-            if delivery == "retained" and not restart and not fail_close:
-                while supervisor.active_book_deliveries().get(approval.definition_id) != asdict(approval):
+            if not restart and not fail_close:
+                while supervisor.active_book_deliveries().get(approval.definition_id) != approval.declaration():
                     await asyncio.sleep(0.02)
                 requests.poll(supervisor, stopping=lambda: False, max_age=30)
                 assert requests.pending is None and requests.challenge is not None  # The sibling remains legacy.
