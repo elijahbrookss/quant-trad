@@ -833,10 +833,11 @@ the safety state table covers even a scope with no prior row. An overlapping
 latch write can defer the handoff. An active applicable halt rolls back the
 entire transition. The existing owner can still drain its captured spool.
 
-Before queuing a retained request, check active cold authority, placement
-of the segment directory, certificates and receipts, and all six series
-on one instrument, including trades and one-second flow. These checks
-repeat at terminal handoff. A stale session cannot consume the request.
+Before queuing either request, check the live subscription under the
+current lease, active cold authority and placement of the segment directory
+and certificates. Retained requests also require decision receipts and all
+six series on one instrument, including trades and one-second flow.
+Terminal handoff checks the final predecessor evidence and current ownership. A stale session cannot consume the request.
 At the next spooled frame, only the selected task closes its transport.
 It retains the lease through the old feature writes, terminal acknowledgement
 and queue drain. A pause, changed owner, unconfirmed terminal boundary or
@@ -849,10 +850,16 @@ valid book. Record the coverage gap until a fresh valid snapshot. The
 existing acknowledged resync path treats a fallback heartbeat position
 as transport progress only.
 
-### Submitting one retained release to the running owner
+### Submitting one reviewed release to the running owner
 
-The dedicated-maintenance deployment accepts only explicit retained delivery
-through this local input. The existing collector checks one exact name under
+Use retained delivery for every unresolved consumer. A source-only release
+requires a prior decision covering all three future outputs on this exact
+definition. Keep every earlier delivery, frozen version and historical key.
+Current book validity, raw capture and source certification continue in
+both modes. Only retained sessions create recurring feature obligations.
+A calculated feature cannot stand in for a promised publication.
+
+The dedicated-maintenance deployment uses one local input for both modes. The existing collector checks one exact name under
 `/run` on its scheduled turns while a legacy book task is running. No directory
 scan or extra database poll runs. The continuous tasks and safety supervisor
 keep their own loops. A fresh process ignores all previous names.
@@ -866,12 +873,19 @@ lease number and still cannot accept a handoff. Take `worker_id` and `challenge`
 who can read logs can see it. Access to publish as container root under the
 protected directory is the authorization boundary.
 
-The reviewed JSON object contains exactly `worker_id`, `challenge`, the
-attested `source_revision` and `source_tree_hash`, `trade_series_id`,
-`flow_1s_series_id` and `release`. Use all fields of
-[`BookDeliveryRelease`](../../../src/market_data/stream_enrollment.py), including
-`delivery="retained"`, inside `release`. Bind all six series to the existing
-definition. Serialize as `json.dumps(data, sort_keys=True, separators=(",", ":"))`
+Both requests name `worker_id`, `challenge`, the attested `source_revision`
+and `source_tree_hash`, and `release`. Supply every field of
+[`BookDeliveryRelease`](../../../src/market_data/stream_enrollment.py)
+inside `release`, including an explicit `delivery` and the three output IDs.
+
+* For `retained`, include `trade_series_id` and `flow_1s_series_id` at the
+  top level. All six series must match.
+* For `source_only`, omit those two top-level fields. Extra fields or
+  missing delivery fail closed. The committed session keeps its existing
+  source-only serialization, which omits the delivery field. Compare the
+  entire stored declaration before reporting success.
+
+Serialize as `json.dumps(data, sort_keys=True, separators=(",", ":"))`
 plus one LF. Pin the SHA-256 of these exact bytes as `reviewed_sha256`
 during approval, independently of the file used for submission.
 
@@ -904,15 +918,15 @@ under a new challenge. Match the digest in `book_request_queued` to the
 reviewed file. Only the terminal database transaction transfers authority.
 A confirmed matching declaration observed on the active task produces
 `book_request_committed` and allows another independently reviewed request.
-Follow the dedicated worker procedure above. Confirm its settings before
-submission and restart that worker in its protected window after a verified
-binding to pick up the new scope. Once the final legacy task leaves, file
-checks stop.
+For retained delivery, confirm the dedicated worker settings before
+submission. After a verified binding, restart that worker in its protected
+window to pick up the new retained scope. A source-only binding adds no
+retained scope. Once the final legacy task leaves, file checks stop.
 
 Remove the inert input as container root after the result. If the outcome
 is unclear, keep further requests on hold. Inspect the durable binding,
-predecessor completion, coverage through a fresh valid snapshot and actual
-retained output progress. An unresolved queued transition stays blocked in
+predecessor completion, coverage through a fresh valid snapshot and any promised
+output progress. An unresolved queued transition stays blocked in
 that process. Neither deleting the file nor restarting can undo a binding.
 
 ### Duties after the session boundary

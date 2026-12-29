@@ -155,14 +155,19 @@ class BookDeliveryRelease:
                 and claim.session_id == self.session_id and claim.lease_generation == self.lease_generation
                 and claim.definition_generation == self.definition_generation and claim.series_id == self.series_id)
 
+    def declaration(self):
+        """The exact value stored in a successor and its immutable session contract."""
+        value = asdict(self)
+        if self.delivery == "source_only":
+            value.pop("delivery")
+        return value
+
     def successor_config(self, config, *, installed=False):
         """Describe the exact successor without enabling a producer or changing enrollment."""
         expected = book_output_series(self.series_id, self.bbo_series_id,
                                       self.depth_series_id, self.response_feature_series_id)
         keys = ("bbo_series_id", "depth_series_id", "response_feature_series_id")
-        declaration = asdict(self)
-        if self.delivery == "source_only":
-            declaration.pop("delivery")
+        declaration = self.declaration()
         outputs = expected[:1] if self.delivery == "source_only" else expected
         if (config.get("schema_version") != "market_structure_l2_stream_config.v1"
                 or config.get("manifest_hash") != self.manifest_hash

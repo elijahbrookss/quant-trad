@@ -1769,8 +1769,6 @@ class PostgresMarketStructureRepository:
 
         with db.session() as session:
             self._require_book_safety(session, release.definition_id, config)
-            if release.delivery == "source_only":
-                return
             # A spool recovery can reuse the session, owner and even the
             # generation after a released lease. Only a live claim subscribes.
             if current_owner is not None and not session.scalar(text("""
@@ -1787,7 +1785,8 @@ class PostgresMarketStructureRepository:
             if not cold_layout_active(session):
                 raise RuntimeError("market_book_handoff_requires_authoritative_cold")
             require_directory_placement(session)
-            _require_retained_handoff(session, release, config)
+            if release.delivery == "retained":
+                _require_retained_handoff(session, release, config)
 
     def handoff_closed_book(self, claim, *, completion_id, spool_root, lease_seconds, release):
         """One quiesced, reconciled predecessor. No background or automatic enrollment.

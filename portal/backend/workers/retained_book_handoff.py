@@ -1,6 +1,5 @@
 """One local, reviewed input to the running collector. No startup replay or writer."""
 
-from dataclasses import asdict
 import hashlib
 import json
 import logging
@@ -51,9 +50,8 @@ def _read_once(path, expected):
 
 def _decode(raw, challenge, worker_id):
     data = json.loads(raw)
-    if (not isinstance(data, dict) or set(data) != {
-            "challenge", "worker_id", "source_revision", "source_tree_hash",
-            "trade_series_id", "flow_1s_series_id", "release"}
+    common = {"challenge", "worker_id", "source_revision", "source_tree_hash", "release"}
+    if (not isinstance(data, dict) or not common <= data.keys()
             or data["challenge"] != challenge or data["worker_id"] != worker_id
             or not re.fullmatch("[0-9a-f]{40}", data["source_revision"])
             or not re.fullmatch("[0-9a-f]{64}", data["source_tree_hash"])
@@ -61,11 +59,21 @@ def _decode(raw, challenge, worker_id):
             or raw != json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode() + b"\n"):
         raise ValueError("book_request_binding_invalid")
     _verified_image_source_revision(_IMAGE, data["source_revision"], configured_tree_hash=data["source_tree_hash"])
+    # Historic declarations omit delivery. A new request must never infer it.
+    if not isinstance(data["release"], dict) or "delivery" not in data["release"]:
+        raise ValueError("book_request_delivery_required")
     release = BookDeliveryRelease(**data["release"])
+    if not isinstance(release.definition_id, str):
+        raise ValueError("book_request_binding_invalid")
+    if release.delivery == "source_only":
+        if data.keys() != common:
+            raise ValueError("book_request_binding_invalid")
+        return release, None
+    if data.keys() != common | {"trade_series_id", "flow_1s_series_id"}:
+        raise ValueError("book_request_binding_invalid")
     inputs = (data["trade_series_id"], data["flow_1s_series_id"])
-    if (release.delivery != "retained" or not isinstance(release.definition_id, str)
-            or any(type(value) is not int or value <= 0 for value in inputs)):
-        raise ValueError("book_request_retained_required")
+    if any(type(value) is not int or value <= 0 for value in inputs):
+        raise ValueError("book_request_binding_invalid")
     return release, inputs
 
 
@@ -79,7 +87,7 @@ class RetainedBookRequests:
     def poll(self, supervisor, *, stopping, max_age):
         books = supervisor.active_book_deliveries()
         if self.pending is not None:
-            if books.get(self.pending.definition_id) != asdict(self.pending):
+            if books.get(self.pending.definition_id) != self.pending.declaration():
                 return
             logger.info("book_request_committed | review_id=%s definition_id=%s",
                         self.pending.review_id, self.pending.definition_id)
