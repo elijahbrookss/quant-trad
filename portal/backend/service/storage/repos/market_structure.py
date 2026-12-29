@@ -2344,7 +2344,9 @@ class PostgresMarketStructureRepository:
                 dict(definition_id=definition_id, session_id=session_id,
                      connection_epoch=connection_epoch, spool_segment_id=spool_segment_id),
             ).mappings().all()
-        if len(rows) != 1:
+        if len(rows) > 1:
+            raise RuntimeError("market_book_replay_invalid: ambiguous publication receipt")
+        if not rows:
             return None
         row = rows[0]
         material = _session_event_material(

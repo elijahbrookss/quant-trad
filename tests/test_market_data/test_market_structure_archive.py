@@ -58,6 +58,32 @@ def _segment(root: Path, *, segment_ordinal: int = 0) -> DurableRawSpoolSegment:
     )
 
 
+@pytest.mark.parametrize("complete", [False, True])
+def test_empty_cleanup_never_discards_an_uncounted_append(tmp_path, complete):
+    segment = _segment(tmp_path / "spool")
+    record = _record(segment, 1)
+    segment.close()
+    # Discovery observed only the header. A writer then left more bytes.
+    writer = _segment(tmp_path / "spool")
+    writer.append(record)
+    writer.close()
+    path = segment.open_path
+    if not complete:
+        path.write_bytes(path.read_bytes()[:-5])
+    original = path.read_bytes()
+    with pytest.raises(RuntimeError, match="market_spool_cleanup_forbidden"):
+        segment.discard_empty_open()
+    assert path.read_bytes() == original
+
+
+def test_empty_cleanup_removes_only_the_header(tmp_path):
+    segment = _segment(tmp_path / "spool")
+    segment.discard_empty_open()
+    assert not segment.open_path.exists() and segment.current_bytes == 0
+    with pytest.raises(FileNotFoundError):
+        segment.discard_empty_open()
+
+
 def test_spool_fsync_recovery_truncates_only_incomplete_crash_tail(tmp_path: Path) -> None:
     segment = _segment(tmp_path / "spool")
     first = _record(segment, 1)
@@ -599,6 +625,34 @@ def test_failed_seal_sync_requires_reconciliation_and_preserves_data(tmp_path, m
         tracker.require_capacity(max_backlog_bytes=1024**2, next_frame_bytes=1)
     assert segment.sealed_path.read_bytes() == expected
     assert tracker.reconcile().applied and tracker.confirmed_bytes == len(expected)
+
+
+def test_failed_cleanup_reconciliation_retains_ack_and_spool(tmp_path, monkeypatch):
+    tracker = SpoolBacklogTracker.from_disk(root=tmp_path, definition_id="stream")
+    segment = DurableRawSpoolSegment(
+        root=tmp_path, definition_id="stream", session_id="session", connection_epoch=0,
+        backlog_tracker=tracker,
+    )
+    segment.append(_record(segment, 1))
+    segment.seal()
+    segment.mark_database_acknowledged(
+        manifest_id="manifest-a", object_key="raw/example.parquet", object_sha256="a" * 64,
+    )
+    expected = segment.sealed_path.read_bytes()
+    tracker._begin_mutation()
+    tracker._abandon_mutation()
+
+    def failed_scan(*_args, **_kwargs):
+        raise OSError("injected scan failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(archive_module, "spool_backlog_bytes", failed_scan)
+        with pytest.raises(OSError, match="injected scan failure"):
+            segment.discard_acknowledged_spool()
+    assert segment.ack_path.exists() and segment.sealed_path.read_bytes() == expected
+    assert tracker.confirmed_bytes is None
+    segment.discard_acknowledged_spool()
+    assert tracker.confirmed_bytes == 0
 
 
 def test_missing_positive_spool_does_not_reconcile_as_first_use(tmp_path):

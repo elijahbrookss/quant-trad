@@ -52,6 +52,7 @@ class SpoolRecoveryEvidence:
     recovered_record_count: int
     truncated_tail_bytes: int
     last_receive_ordinal: int
+    first_receive_ordinal: int
 
 
 @dataclass(frozen=True)
@@ -317,14 +318,20 @@ class SpoolBacklogTracker:
                 f"max_backlog_bytes={limit}"
             )
 
-    def _begin_mutation(self) -> None:
+    def _begin_mutation(self, *, acknowledged_cleanup: bool = False) -> None:
         with self._lock:
-            if self._uncertain:
-                raise RuntimeError(
-                    "market_spool_accounting_uncertain: reconciliation is required"
-                )
-            self._mutation_version += 1
-            self._active_mutations += 1
+            if not self._uncertain:
+                self._mutation_version += 1
+                self._active_mutations += 1
+                return
+        if not acknowledged_cleanup:
+            raise RuntimeError(
+                "market_spool_accounting_uncertain: reconciliation is required"
+            )
+        # A later failed write can strand a previously published predecessor.
+        # Only its finalizer may try one clean scan before the normal guard.
+        self.reconcile()
+        self._begin_mutation()
 
     def _finish_mutation(self, byte_delta: int) -> None:
         delta = int(byte_delta)
@@ -468,12 +475,16 @@ class DurableRawSpoolSegment:
             self._open_or_create()
 
     @classmethod
-    def from_path(cls, path: Path) -> "DurableRawSpoolSegment":
+    def from_path(
+        cls, path: Path, *, repair_open_tail: bool = True,
+    ) -> "DurableRawSpoolSegment":
+        """Inspect the validated prefix. Discovery must defer repair until admission."""
         source = Path(path)
-        repair_open_tail = source.suffix == ".open"
         header, rows, truncated = _read_spool_file(
-            source, repair_tail=repair_open_tail
+            source, repair_tail=repair_open_tail and source.suffix == ".open",
         )
+        if truncated and source.suffix != ".open":
+            raise RuntimeError("market_spool_corrupt: sealed segment has an incomplete tail")
         segment = cls(
             root=_infer_spool_root(source, header),
             definition_id=str(header["definition_id"]),
@@ -482,19 +493,21 @@ class DurableRawSpoolSegment:
             segment_ordinal=int(header["segment_ordinal"]),
             create=False,
         )
+        if header.get("spool_segment_id") != segment.spool_segment_id:
+            raise RuntimeError("market_spool_corrupt: unexpected header identity")
         segment._current_bytes = source.stat().st_size
         segment._record_count = len(rows)
         segment._last_receive_ordinal = (
             int(rows[-1]["receive_ordinal"]) if rows else 0
         )
-        if repair_open_tail:
-            segment.recovery_evidence = SpoolRecoveryEvidence(
-                spool_segment_id=segment.spool_segment_id,
-                path=source,
-                recovered_record_count=len(rows),
-                truncated_tail_bytes=truncated,
-                last_receive_ordinal=segment._last_receive_ordinal,
-            )
+        segment.recovery_evidence = SpoolRecoveryEvidence(
+            spool_segment_id=segment.spool_segment_id,
+            path=source,
+            recovered_record_count=len(rows),
+            truncated_tail_bytes=truncated,
+            last_receive_ordinal=segment._last_receive_ordinal,
+            first_receive_ordinal=int(rows[0]["receive_ordinal"]) if rows else 0,
+        )
         return segment
 
     def _open_or_create(self) -> None:
@@ -647,6 +660,7 @@ class DurableRawSpoolSegment:
             recovered_record_count=len(rows),
             truncated_tail_bytes=truncated,
             last_receive_ordinal=(int(rows[-1]["receive_ordinal"]) if rows else 0),
+            first_receive_ordinal=int(rows[0]["receive_ordinal"]) if rows else 0,
         )
 
     def mark_database_acknowledged(
@@ -692,7 +706,7 @@ class DurableRawSpoolSegment:
         if self.sealed_path.exists():
             discarded_bytes = self.sealed_path.stat().st_size
             if self.backlog_tracker is not None:
-                self.backlog_tracker._begin_mutation()
+                self.backlog_tracker._begin_mutation(acknowledged_cleanup=True)
             try:
                 self.sealed_path.unlink()
                 _fsync_directory(self.sealed_path.parent)
@@ -719,10 +733,14 @@ class DurableRawSpoolSegment:
                 "market_spool_cleanup_forbidden: non-empty open segment cannot be discarded"
             )
         self.close()
-        if not self.open_path.exists():
-            self._current_bytes = 0
-            return
         discarded_bytes = self.open_path.stat().st_size
+        if discarded_bytes != self._current_bytes:
+            raise RuntimeError("market_spool_cleanup_forbidden: spool size changed")
+        # A complete frame can be on disk before fsync confirms the append.
+        # Check the file without repairing it or trusting the in-memory count.
+        header, rows, truncated = _read_spool_file(self.open_path, repair_tail=False)
+        if rows or truncated or header.get("spool_segment_id") != self.spool_segment_id:
+            raise RuntimeError("market_spool_cleanup_forbidden: expected only the original header")
         if self.backlog_tracker is not None:
             self.backlog_tracker._begin_mutation()
         try:
@@ -760,18 +778,19 @@ def _read_spool_file(
         final_newline = raw.rfind(b"\n")
         if final_newline < 0:
             raise RuntimeError("market_spool_corrupt: missing complete header")
-        if not repair_tail:
-            return {}, [], len(raw) - final_newline - 1
         truncated = len(raw) - final_newline - 1
         raw = raw[: final_newline + 1]
+    header, rows = _parse_spool_bytes(raw)
+    for _ in _validated_spool_records(header, rows):
+        pass
+    if truncated and repair_tail:
         with Path(path).open("r+b") as handle:
+            if os.fstat(handle.fileno()).st_size != len(raw) + truncated:
+                raise RuntimeError("market_spool_corrupt: spool changed during repair")
             handle.truncate(len(raw))
             handle.flush()
             os.fsync(handle.fileno())
         _fsync_directory(Path(path).parent)
-    header, rows = _parse_spool_bytes(raw)
-    for _ in _validated_spool_records(header, rows):
-        pass
     return header, rows, truncated
 
 
