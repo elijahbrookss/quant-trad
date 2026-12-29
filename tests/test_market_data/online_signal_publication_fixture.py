@@ -58,6 +58,8 @@ async def run_publication(root, *, stop_requested, owner_id, **kwargs):
         return day
     market_data.current_fact_storage_day=source_day
     market_data.CANONICAL_RANGE_ROW_FROM=market_data.CANONICAL_ROW_FROM
+    # This subprocess serves only the v1 source, before the dated registry exists.
+    market_structure.HOT_OBSERVATION_HEADERS="market.fact_versions"
     frozen=SourceV1Ingestion._ingest_canonical_rows_with_session
     ingest=FunctionType(frozen.__code__,vars(market_data),argdefs=frozen.__defaults__)
     ingest.__kwdefaults__=frozen.__kwdefaults__

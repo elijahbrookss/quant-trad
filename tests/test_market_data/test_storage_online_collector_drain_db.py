@@ -22,7 +22,7 @@ from portal.backend.service.market.continuous_stream_collector import (
 from portal.backend.service.market.collector_supervisor import (
     ContinuousCollectorSupervisor, CollectorAdapterRegistry,
 )
-from portal.backend.service.storage.repos import market_data
+from portal.backend.service.storage.repos import market_data, market_structure
 from tests.test_market_data.test_continuous_collector_supervisor import (
     _Repository as SupervisorDiscoveryFixture, _OperationsRepository,
 )
@@ -62,6 +62,7 @@ def test_real_collector_stop_waits_for_ack_and_recovers_retained_wal(
         frozen = _frozen_records(conn)
     candidate_day = market_data.current_fact_storage_day
     candidate_range = market_data.CANONICAL_RANGE_ROW_FROM
+    candidate_headers = market_structure.HOT_OBSERVATION_HEADERS
     candidate_ingest = market_data.PostgresMarketDataRepository._ingest_canonical_rows_with_session
     runtime_root = source
     # Execute the deployed v1 partition boundary, not implicit v2 provisioning.
@@ -72,6 +73,8 @@ def test_real_collector_stop_waits_for_ack_and_recovers_retained_wal(
     # The deployed range reader uses the same projection/filter with the v1
     # fact_versions FROM clause. No v2 range function exists before cutover.
     monkeypatch.setattr(market_data, "CANONICAL_RANGE_ROW_FROM", market_data.CANONICAL_ROW_FROM)
+    # The v1 source resolves exact observations on fact_versions without an identity registry.
+    monkeypatch.setattr(market_structure, "HOT_OBSERVATION_HEADERS", "market.fact_versions")
     v1_ingest = SourceV1Ingestion._ingest_canonical_rows_with_session
     source_ingest = FunctionType(v1_ingest.__code__, vars(market_data),
                                 argdefs=v1_ingest.__defaults__)
@@ -261,6 +264,7 @@ def test_real_collector_stop_waits_for_ack_and_recovers_retained_wal(
             assert file_snapshot(options["source_root"]) == preserved_objects
             monkeypatch.setattr(market_data, "current_fact_storage_day", candidate_day)
             monkeypatch.setattr(market_data, "CANONICAL_RANGE_ROW_FROM", candidate_range)
+            monkeypatch.setattr(market_structure, "HOT_OBSERVATION_HEADERS", candidate_headers)
             monkeypatch.setattr(market_data.PostgresMarketDataRepository,
                                "_ingest_canonical_rows_with_session", candidate_ingest)
         # Actual runtime startup recovers before claiming a new transport session.
