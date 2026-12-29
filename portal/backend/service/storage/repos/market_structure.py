@@ -137,6 +137,18 @@ def _session_event_material(
     }
 
 
+def verify_session_event_identity(row: Mapping[str, Any]) -> None:
+    """Check a stored capture event against its original immutable evidence."""
+    material = _session_event_material(
+        session_id=row["session_id"], event_ordinal=row["event_ordinal"],
+        connection_epoch=row["connection_epoch"], event_type=row["event_type"],
+        occurred_at=row["occurred_at"], reason=row["reason"], evidence=row["evidence"],
+    )
+    digest = _stable_hash(material)
+    if row["evidence_hash"] != digest or row["id"] != f"mse_{digest}":
+        raise RuntimeError("market_book_replay_invalid: publication receipt mismatch")
+
+
 def stream_quality_event_hash(
     *, session_id: str, product_id: str, channel: str, receive_ordinal: int,
     classification: str, reason: str, sequence_before: Optional[int],
@@ -3249,17 +3261,12 @@ class PostgresMarketStructureRepository:
                 dict(definition_id=definition_id, session_id=session_id,
                      connection_epoch=connection_epoch, spool_segment_id=spool_segment_id),
             ).mappings().all()
-        if len(rows) != 1:
+        if len(rows) > 1:
+            raise RuntimeError("market_book_replay_invalid: ambiguous publication receipt")
+        if not rows:
             return None
         row = rows[0]
-        material = _session_event_material(
-            session_id=session_id, event_ordinal=row["event_ordinal"],
-            connection_epoch=connection_epoch, event_type=row["event_type"],
-            occurred_at=row["occurred_at"], reason=row["reason"], evidence=row["evidence"],
-        )
-        digest = _stable_hash(material)
-        if row["evidence_hash"] != digest or row["id"] != f"mse_{digest}":
-            raise RuntimeError("market_book_replay_invalid: publication receipt mismatch")
+        verify_session_event_identity(row)
         return dict(row)
 
     def list_session_quality_events(

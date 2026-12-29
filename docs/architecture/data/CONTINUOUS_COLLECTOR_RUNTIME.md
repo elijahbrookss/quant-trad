@@ -170,6 +170,25 @@ off-thread scan detects drift; its result replaces the ledger only when no
 tracked filesystem mutation overlapped the scan. Corrected drift is logged, and
 uncertain accounting fails closed until a clean reconciliation succeeds.
 
+A frame that fails local spool admission, rotation or append fails the collector
+even if shutdown was requested. Preserve the open file for normal recovery.
+The byte ledger can reconcile after a failed flush while a complete record is
+still unconfirmed. Only recovery may remove an empty open segment, after
+checking its path, identity and header-only contents. Before discarding an
+already acknowledged predecessor, the finalizer can reconcile uncertain
+accounting once. Cleanup still requires the normal mutation guard. Failure
+leaves the acknowledged spool in place. An empty tail gives no evidence
+that an earlier segment closed its book interval.
+
+Inspect complete records without repairing partial tails during discovery.
+Under the resumed lease, record any incomplete byte counts at recovery start
+before repairing the files. For continuous L2, first check each retained spool.
+A committed book update without a processing receipt can still rewind. A
+surviving acknowledgement or publication receipt requires reconciliation
+before this definition may resume. Keep the files and the original receipt.
+Replaying under a new event ordinal could certify a different terminal state.
+A missing, ambiguous or conflicting publication cannot justify skipping rows.
+
 Supervisor shutdown must propagate an incomplete collector drain. Task exceptions,
 cancellations, drain timeouts and unresolved failures during restart backoff are
 retained by definition and leave the supervisor failed. A later successful run
@@ -231,10 +250,11 @@ six-disconnect storm threshold over fifteen minutes. Capture and lease
 renewal continue during that guard. Transport failures still follow their
 own reconnect policy.
 
-Operator telemetry joins each Level 2 definition to its disposable current
-reconstruction lifecycle. Fresh provider heartbeats therefore cannot make an
-invalid book projection appear healthy: the individual feed remains delayed
-until a complete snapshot restores `valid`. Container liveness remains a
+Operator telemetry uses the Level 2 reconstruction for the same series,
+definition, session and connection epoch as the latest archived provider
+activity. A fresh heartbeat on a new connection cannot carry forward a valid
+book from its predecessor. The feed remains delayed until the matching
+reconstruction is `valid`. Container liveness remains a
 separate process/supervisor signal so one delayed feed does not restart healthy
 sibling collectors.
 

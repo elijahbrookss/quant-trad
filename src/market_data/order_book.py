@@ -227,6 +227,26 @@ class BookSourcePosition:
         }
 
 
+def book_closing_version_id(
+    *,
+    interval_id: str,
+    revision: int,
+    status: BookValidityStatus,
+    position: BookSourcePosition,
+    quality_hash: Optional[str],
+) -> str:
+    return _id(
+        "bviv",
+        {
+            "interval_id": interval_id,
+            "revision": revision,
+            "status": status.value,
+            "closing_position": position.material(),
+            "quality_hash": quality_hash,
+        },
+    )
+
+
 @dataclass(frozen=True)
 class L2Mutation:
     mutation_ordinal: int
@@ -813,15 +833,12 @@ class Level2BookReconstructor:
         if current is None:
             return None
         closed = BookValidityIntervalVersion(
-            version_id=_id(
-                "bviv",
-                {
-                    "interval_id": current.interval_id,
-                    "revision": current.revision + 1,
-                    "status": status.value,
-                    "closing_position": position.material(),
-                    "quality_hash": quality_hash,
-                },
+            version_id=book_closing_version_id(
+                interval_id=current.interval_id,
+                revision=current.revision + 1,
+                status=status,
+                position=position,
+                quality_hash=quality_hash,
             ),
             interval_id=current.interval_id,
             revision=current.revision + 1,

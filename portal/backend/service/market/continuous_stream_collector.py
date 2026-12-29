@@ -483,19 +483,25 @@ class CoinbaseLevel2BookProjectionAdapter:
         entries: Sequence[tuple[Path, DurableRawSpoolSegment]],
         object_store: FilesystemRawArchiveObjectStore,
     ) -> dict[str, Any]:
-        del runtime, claim, object_store
         recovery_start_by_epoch: dict[int, int] = {}
         for _path, probe in entries:
+            # A committed book alone can be rewound. A published receipt cannot:
+            # restart allocates a fresh event ordinal and a different terminal.
+            if not claim.segmented_book and (probe.ack_path.exists() or runtime.repository.book_segment_publication(
+                definition_id=claim.definition_id, session_id=claim.session_id,
+                connection_epoch=probe.connection_epoch, spool_segment_id=probe.spool_segment_id,
+            ) is not None):
+                raise RuntimeError(
+                    "continuous_l2_recovery_receipt_overlap: "
+                    f"session_id={claim.session_id} spool_segment_id={probe.spool_segment_id}"
+                )
             if probe.record_count <= 0:
                 continue
-            first_record = next(probe.records(), None)
-            if first_record is None:
-                continue
-            epoch = int(probe.connection_epoch)
-            recovery_start_by_epoch[epoch] = min(
-                int(first_record.receive_ordinal),
-                recovery_start_by_epoch.get(epoch, int(first_record.receive_ordinal)),
-            )
+            if probe.recovery_evidence is None:
+                raise RuntimeError("continuous_l2_recovery_probe_missing")
+            first = probe.recovery_evidence.first_receive_ordinal
+            epoch = probe.connection_epoch
+            recovery_start_by_epoch[epoch] = min(first, recovery_start_by_epoch.get(epoch, first))
         return {
             "states": {},
             "parsers": {},
@@ -834,6 +840,7 @@ class ContinuousStreamRuntime:
                 segment_started = time.monotonic()
                 disconnect_reason: Optional[str] = None
                 invalid_stream_state = False
+                writing_spool = False
                 try:
                     established_epoch = int(await stream.connect())
                     if established_epoch != attempted_epoch:
@@ -920,6 +927,10 @@ class ContinuousStreamRuntime:
                         # data is actually delivered on the new epoch.
                         disconnect_started = None
                         backoff = policy.reconnect.initial_backoff_seconds
+                        # An error between receiving a frame and confirming its
+                        # append must preserve the open file for restart. A stop
+                        # request cannot turn a local write failure into success.
+                        writing_spool = True
                         estimated_spool_bytes = len(message.raw_frame) * 2 + 4096
                         backlog_tracker.require_capacity(
                             max_backlog_bytes=claim.max_spool_bytes,
@@ -975,6 +986,7 @@ class ContinuousStreamRuntime:
                             ),
                         )
                         current_segment.append(record)
+                        writing_spool = False
                         events = parser.parse_raw(
                             message.raw_frame,
                             received_at=message.received_at,
@@ -1022,6 +1034,8 @@ class ContinuousStreamRuntime:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
+                    if writing_spool:
+                        raise
                     disconnect_reason = f"{type(exc).__name__}: {exc}"
                     logger.warning(
                         "continuous_collector_connection_failed | "
@@ -1065,7 +1079,7 @@ class ContinuousStreamRuntime:
                         "invalid_stream_state": invalid_stream_state,
                     },
                 )
-                if current_segment is not None and current_segment.record_count > 0:
+                if current_segment is not None:
                     external_quality: tuple[Mapping[str, Any], ...] = ()
                     if not stopping and analyzer.last_record is not None:
                         external_quality = (
@@ -1112,9 +1126,6 @@ class ContinuousStreamRuntime:
                         external_quality=external_quality,
                     )
                     counters["segments"] += 1
-                    current_segment = None
-                elif current_segment is not None:
-                    current_segment.discard_empty_open()
                     current_segment = None
                 if stopping:
                     break
@@ -1271,7 +1282,7 @@ class ContinuousStreamRuntime:
             definition_id=definition_id,
         ):
             try:
-                probe = DurableRawSpoolSegment.from_path(path)
+                probe = DurableRawSpoolSegment.from_path(path, repair_open_tail=False)
             except FileNotFoundError as exc:
                 raise RuntimeError(
                     "continuous_collector_spool_disappeared_during_recovery: "
@@ -1284,6 +1295,9 @@ class ContinuousStreamRuntime:
                     f"definition_id={definition_id} "
                     f"spool_definition_id={probe.definition_id} path={path}"
                 )
+            expected_path = probe.open_path if path.suffix == ".open" else probe.sealed_path
+            if path != expected_path:
+                raise RuntimeError("continuous_collector_spool_path_mismatch")
             grouped.setdefault(probe.session_id, []).append((path, probe))
         for session_id, entries in sorted(grouped.items()):
             recovery_lease_seconds = max(float(lease_seconds), _RECOVERY_LEASE_SECONDS)
@@ -1301,13 +1315,6 @@ class ContinuousStreamRuntime:
                     initial_ordinal=self.repository.next_session_event_ordinal(claim),
                 )
                 max_epoch = max(probe.connection_epoch for _path, probe in entries)
-                recovery_event_id = event_writer.append(
-                    connection_epoch=max_epoch,
-                    event_type="collector_restart_recovery_started",
-                    occurred_at=datetime.now(UTC),
-                    reason="durable spool segments found after worker interruption",
-                    evidence={"spool_segment_count": len(entries)},
-                )
                 ordered_entries = sorted(
                     entries,
                     key=lambda item: (
@@ -1328,11 +1335,27 @@ class ContinuousStreamRuntime:
                         if probe.record_count > 0
                     }
                 }
+                if len({p.spool_segment_id for _, p in entries}) != len(entries):
+                    raise RuntimeError("continuous_collector_duplicate_spool_path")
                 projection_context = active_projection.begin_recovery(
                     self,
                     claim=claim,
                     entries=ordered_entries,
                     object_store=object_store,
+                )
+                recovery_event_id = event_writer.append(
+                    connection_epoch=max_epoch,
+                    event_type="collector_restart_recovery_started",
+                    occurred_at=datetime.now(UTC),
+                    reason="durable spool segments found after worker interruption",
+                    evidence={
+                        "spool_segment_count": len(entries),
+                        "incomplete_tail_bytes": {
+                            p.spool_segment_id: p.recovery_evidence.truncated_tail_bytes
+                            for _, p in entries
+                            if p.recovery_evidence and p.recovery_evidence.truncated_tail_bytes
+                        },
+                    },
                 )
                 recovered_records = 0
                 recovered_segments = 0
@@ -1347,10 +1370,14 @@ class ContinuousStreamRuntime:
                         else 0
                     )
                     if path.suffix == ".open":
+                        if path.stat().st_size != probe.current_bytes:
+                            raise RuntimeError("continuous_collector_spool_changed_after_discovery")
+                        if truncated_tail_bytes:
+                            segment = DurableRawSpoolSegment.from_path(path)
+                            if segment.recovery_evidence != probe.recovery_evidence:
+                                raise RuntimeError("continuous_collector_spool_changed_after_discovery")
                         if segment.record_count == 0:
-                            segment.close()
-                            with contextlib.suppress(FileNotFoundError):
-                                segment.open_path.unlink()
+                            segment.discard_empty_open()
                             event_writer.append(
                                 connection_epoch=probe.connection_epoch,
                                 event_type="empty_spool_discarded",

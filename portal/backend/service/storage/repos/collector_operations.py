@@ -722,6 +722,8 @@ class PostgresCollectorOperationsRepository:
                     LEFT JOIN market.book_reconstruction_state AS book_state
                       ON book_state.series_id = definitions.series_id
                      AND book_state.definition_id = definitions.id
+                     AND book_state.session_id = latest.session_id
+                     AND book_state.connection_epoch = latest.connection_epoch
                     WHERE definitions.id = ANY(:definition_ids)
                     """
                 ),
