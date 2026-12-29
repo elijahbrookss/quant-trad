@@ -60,15 +60,15 @@ def _definition(storage, structures, channel, product):
     return name
 
 
-def _messages(claim, channel, *, resumed, inject_gap):
+def _messages(claim, channel, *, resumed, inject_gap, trailing_heartbeat=False):
     now = datetime.now(UTC)
-    for index in range(4):
+    for index in range(5 if trailing_heartbeat else 4):
         when = (now + timedelta(microseconds=index)).isoformat()
         sequence = index if not (inject_gap and index == 3) else index + 1
         if index == 0:
             data = {"channel": "subscriptions", "events": [{"subscriptions": {channel: [claim.provider_product_id]}}]}
-        elif index == 1:
-            data = {"channel": "heartbeats", "events": [{"current_time": when, "heartbeat_counter": "1"}]}
+        elif index in (1, 4):
+            data = {"channel": "heartbeats", "events": [{"current_time": when, "heartbeat_counter": "1" if index == 1 else "2"}]}
         elif channel == "market_trades":
             data = {"channel": channel, "events": [{"type": "snapshot" if index == 2 else "update", "trades": [{
                 "trade_id": str(1000 * int(resumed) + index), "product_id": claim.provider_product_id,
@@ -85,7 +85,8 @@ def _messages(claim, channel, *, resumed, inject_gap):
 
 
 class ScriptedCoinbaseTransport(CoinbaseContinuousTransportAdapter):
-    def __init__(self, channel, *, inject_gap, resumed, received, stopped, roll_live_segment=False):
+    def __init__(self, channel, *, inject_gap, resumed, received, stopped, roll_live_segment=False, trailing_heartbeat=False):
+        self.trailing_heartbeat = trailing_heartbeat
         self.channel = channel
         self.inject_gap = inject_gap
         self.resumed = resumed
@@ -105,7 +106,8 @@ class ScriptedCoinbaseTransport(CoinbaseContinuousTransportAdapter):
         assert len(subscriptions) == 1
 
     async def raw_messages(self):
-        for row in _messages(self.claim, self.channel, resumed=self.resumed, inject_gap=self.inject_gap):
+        for row in _messages(self.claim, self.channel, resumed=self.resumed, inject_gap=self.inject_gap,
+                             trailing_heartbeat=self.trailing_heartbeat):
             if self.roll_live_segment and row.receive_ordinal == 4:
                 await asyncio.sleep(1.15)
             # Stop while the runtime consumes the invalidating frame. Its
@@ -120,8 +122,55 @@ class ScriptedCoinbaseTransport(CoinbaseContinuousTransportAdapter):
         pass
 
 
-@pytest.mark.parametrize("channel", ["market_trades", "level2"])
-def test_native_provider_boundary_drain_and_restart(storage, tmp_path, monkeypatch, channel):
+def test_previously_published_open_book_does_not_prove_a_clean_stop(storage, tmp_path, monkeypatch):
+    from tests.test_market_data.test_fact_raw_lineage_db import _publish_book_result, _raw_book_fixture
+
+    fixture = _raw_book_fixture(storage, tmp_path / "source", monkeypatch, continuous_sequence=True)
+    structures, claim = fixture.structures, fixture.claim
+    with storage.database._engine.begin() as conn:
+        conn.execute(text("""UPDATE market.stream_definitions SET enabled=true,desired_state='running'
+            WHERE id=:id"""), {"id": claim.definition_id})
+    for index in range(len(fixture.results)):
+        _publish_book_result(fixture, index)
+    raw = fixture.raws[-1]
+    structures.append_session_event(
+        claim, event_ordinal=0, connection_epoch=0, event_type="book_segment_canonicalized",
+        occurred_at=datetime.now(UTC), evidence={
+            "manifest_id": fixture.manifests[-1], "spool_segment_id": raw.spool_segment_id,
+            "record_count": 1, "lifecycle": "valid", "terminal": False,
+        },
+    )
+    with storage.database._engine.connect().execution_options(isolation_level="REPEATABLE READ") as conn, conn.begin():
+        conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+        before = drain.capture_collector_tail(conn, stream_ids=(claim.definition_id,), poll_ids=(), check=lambda: None)
+    assert before["streams"][0]["last_receive_ordinal"] == raw.receive_ordinal
+    structures.append_session_event(
+        claim, event_ordinal=1, connection_epoch=0, event_type="continuous_capture_stopped",
+        occurred_at=datetime.now(UTC), reason="supervisor_stop_requested",
+        evidence={"raw_record_count": raw.receive_ordinal, "invalid_stream_state": False},
+    )
+    structures.release(claim)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    limits = drain.CollectorDrainLimits(ArchiveVerificationLimits(max_objects=16, max_bytes=16 * 1024**2),
+                                       RawArchiveReadLimits(max_rows=64), max_events=64, max_raw_rows=64,
+                                       max_spool_entries=64)
+    with storage.database._engine.connect().execution_options(isolation_level="REPEATABLE READ") as conn, conn.begin():
+        conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+        with pytest.raises(RuntimeError, match="collector_drain_book_terminal_missing"):
+            drain.verify_collector_drain(
+                conn, before=before, source_commit_seq=before["source_commit_seq"], spool_root=empty,
+                store=fixture.store, limits=limits, check=lambda: None,
+            )
+
+
+@pytest.mark.parametrize(("channel", "heartbeat"), [
+    pytest.param("market_trades", False, id="market_trades"),
+    pytest.param("level2", False, id="level2"),
+    pytest.param("level2", True, id="level2-heartbeat"),
+])
+def test_native_provider_boundary_drain_and_restart(storage, tmp_path, monkeypatch, channel, heartbeat):
+    tail_count = 5 if heartbeat else 4
     monkeypatch.setattr(market_structure, "db", storage.database)
     monkeypatch.setenv("MARKET_STRUCTURE_STORAGE_ROOT", str(tmp_path))
     monkeypatch.setenv("MARKET_STRUCTURE_WORKING_ROOT", str(tmp_path))
@@ -157,7 +206,8 @@ def test_native_provider_boundary_drain_and_restart(storage, tmp_path, monkeypat
 
     async def run():
         received, stopped = asyncio.Event(), asyncio.Event()
-        transport = ScriptedCoinbaseTransport(channel, inject_gap=False, resumed=False, received=received, stopped=stopped)
+        transport = ScriptedCoinbaseTransport(channel, inject_gap=False, resumed=False, received=received, stopped=stopped,
+                                              trailing_heartbeat=heartbeat)
         task = asyncio.create_task(runtime.run(definition_id=definition_id, owner_id="fixture-old", stop_requested=stopped.is_set,
             bounded_validation=True, storage_root=tmp_path, projection=projection, transport=transport))
         await asyncio.wait_for(received.wait(), timeout=10)
@@ -196,10 +246,43 @@ def test_native_provider_boundary_drain_and_restart(storage, tmp_path, monkeypat
                 manifest_path.write_bytes(original)
             verified_drain = drain.verify_collector_drain(conn, **parameters)
             assert verified_drain["pre_stop_sha256"] == collector_tail["sha256"]
-            assert verified_drain["streams"][0]["last_receive_ordinal"] == 4
-            assert verified_drain["streams"][0]["segments"][0]["mappings"]["count"] == 4
+            assert verified_drain["streams"][0]["last_receive_ordinal"] == tail_count
+            assert verified_drain["streams"][0]["segments"][0]["mappings"]["count"] == tail_count
             assert verified_drain["streams"][0]["interruption"]["missing_events"] is None
             assert verified_drain["polls"][0]["first_due_at_risk"]
+        tail = verified_drain["streams"][0]["segments"][-1]
+        if channel == "level2":
+            close, = (row for row in drained["coverage"] if row["status"] == "closed_valid")
+            assert tail["book_close"]["id"] == close["id"]
+            assert tail["book_close"]["closing_receive_ordinal"] == tail_count
+            assert tail["book_close"]["last_receive_ordinal"] == close["last_receive_ordinal"] == 4
+            if heartbeat:
+                assert tail["book_close"]["closing_event_ordinal"] == 0
+            # The valid receipt alone cannot certify a stale projection. Roll
+            # back this disposable mutation before testing normal intake.
+            with storage.database._engine.connect() as conn:
+                assert conn.execute(text("""
+                    UPDATE market.book_reconstruction_state SET lease_generation=lease_generation+1
+                    WHERE definition_id=:id
+                """), {"id": definition_id}).rowcount == 1
+                with pytest.raises(RuntimeError, match="collector_drain_book_closure_unconfirmed"):
+                    drain.verify_collector_drain(conn, **parameters)
+            with storage.database._engine.connect() as conn:
+                assert conn.execute(text("""
+                    UPDATE market.book_validity_interval_versions SET interval_id='other'
+                    WHERE id=:id
+                """), {"id": close["id"]}).rowcount == 1
+                with pytest.raises(RuntimeError, match="collector_drain_book_closure_unconfirmed"):
+                    drain.verify_collector_drain(conn, **parameters)
+            with storage.database._engine.connect() as conn:
+                assert conn.execute(text("""
+                    UPDATE market.book_validity_interval_versions SET id='substituted'
+                    WHERE id=:id
+                """), {"id": close["id"]}).rowcount == 1
+                with pytest.raises(RuntimeError, match="collector_drain_book_closure_identity_changed"):
+                    drain.verify_collector_drain(conn, **parameters)
+        else:
+            assert "book_close" not in tail
         received, stopped = asyncio.Event(), asyncio.Event()
         transport = ScriptedCoinbaseTransport(channel, inject_gap=channel == "level2", resumed=True, received=received, stopped=stopped)
         task = asyncio.create_task(runtime.run(definition_id=definition_id, owner_id="fixture-new", stop_requested=stopped.is_set,
@@ -265,7 +348,8 @@ def test_native_provider_boundary_drain_and_restart(storage, tmp_path, monkeypat
     pre_stop, drained, resumed, first, second = asyncio.run(run())
     output = boundary.validate(pre_stop, drained, resumed)
     assert first["spool_backlog_bytes"] == second["spool_backlog_bytes"] == 0
-    assert output["pre_stop_tail_records"] == first["raw_records"] == second["raw_records"] == 4
+    assert output["pre_stop_tail_records"] == first["raw_records"] == tail_count
+    assert second["raw_records"] == 4
     assert output["interruption"]["missing_events"] is None
     if channel == "level2":
         assert len(output["pre_existing_bip_prefix_evidence"]) == 1
@@ -278,7 +362,7 @@ def test_native_provider_boundary_drain_and_restart(storage, tmp_path, monkeypat
     bad["sha256"] = archive_evidence_hash({key: value for key, value in bad.items() if key != "sha256"})
     with pytest.raises(RuntimeError, match="lost or changed a durable pre-stop raw receipt"):
         boundary.validate(pre_stop, bad, resumed)
-    if directory := os.getenv("QT_PROVIDER_BOUNDARY_FIXTURE_OUTPUT"):
+    if not heartbeat and (directory := os.getenv("QT_PROVIDER_BOUNDARY_FIXTURE_OUTPUT")):
         destination = Path(directory)
         for evidence in (pre_stop, drained, resumed):
             (destination / f"{channel}-{evidence['phase']}.json").write_text(json.dumps(evidence, indent=2) + "\n")

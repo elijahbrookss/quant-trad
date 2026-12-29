@@ -2,6 +2,7 @@
 
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,9 @@ from core.storage_mounts import require_configured_working_mount
 from market_data.archive import RawArchiveReadLimits
 from market_data.archive_verification import ArchiveVerificationBatch, ArchiveVerificationLimits
 from market_data.fact_archive import archive_evidence_hash
+from market_data.order_book import BookSourcePosition, BookValidityStatus, book_closing_version_id
 from portal.backend.service.storage.repos.market_data import PostgresMarketDataRepository
+from portal.backend.service.storage.repos.market_structure import verify_session_event_identity
 from scripts.db.canonical_cold_custody_audit import _raw_mappings
 from scripts.db.canonical_cold_recovery_pending_spool import PendingSpoolScope, measure_pending_spool_before_anchor
 
@@ -132,6 +135,75 @@ def _manifest(connection, event, *, definition_id, event_kind):
             or row["record_count"] != row["last_receive_ordinal"] - row["first_receive_ordinal"] + 1):
         raise RuntimeError(f"canonical_cold_collector_drain_segment_receipt_changed: {event['id']}")
     return row
+
+
+def _check_book_frame(record, *, stream, manifest):
+    if ((record.provider, record.venue, record.provider_product_id, record.requested_channel, record.spool_segment_id)
+            != (stream["provider"], stream["venue"], stream["provider_product_id"], "level2", manifest["spool_segment_id"])
+            or (record.receive_ordinal == manifest["last_receive_ordinal"] and record.received_at != manifest["last_received_at"])):
+        raise RuntimeError(f"canonical_cold_collector_drain_book_frame_changed: {stream['id']}")
+
+
+def _closed_book(connection, *, stream, stop, receipt, manifest, now):
+    """Require the authoritative close and the final projection at the same frame."""
+    verify_session_event_identity(stop)
+    verify_session_event_identity(receipt)
+    evidence = receipt["evidence"]
+    if (stop["evidence"].get("invalid_stream_state") is not False
+            or evidence.get("lifecycle") != "awaiting_snapshot"
+            or "state_hash" not in evidence or evidence["state_hash"] is not None
+            or not stop["occurred_at"] <= receipt["occurred_at"] <= now):
+        raise RuntimeError(f"canonical_cold_collector_drain_book_terminal_changed: {stream['id']}")
+
+    # A graceful close clears the mutable interval pointer. Match the immutable
+    # closing revision by series, close window and exact terminal position.
+    rows = connection.execute(text("""
+        SELECT v.id, v.interval_id, v.revision, v.last_receive_ordinal, v.last_event_ordinal,
+               v.last_state_hash, v.closing_receive_ordinal, v.closing_event_ordinal, v.closing_sequence_num, v.known_at
+        FROM market.book_validity_interval_versions v
+        JOIN market.book_validity_interval_versions o ON o.interval_id=v.interval_id
+          AND o.series_id=v.series_id AND o.revision=1 AND o.status='open_valid'
+          AND o.opening_snapshot_id=v.opening_snapshot_id
+          AND o.opening_session_id=v.opening_session_id AND o.opening_connection_epoch=v.opening_connection_epoch
+          AND o.opening_receive_ordinal=v.opening_receive_ordinal AND o.opening_event_ordinal=v.opening_event_ordinal
+          AND o.opening_sequence_num IS NOT DISTINCT FROM v.opening_sequence_num
+          AND o.opening_effective_at=v.opening_effective_at AND o.opening_known_at=v.opening_known_at
+        JOIN market.book_reconstruction_state s ON s.series_id = v.series_id
+        WHERE v.series_id=:series AND v.revision=2 AND v.status='closed_valid'
+          AND v.known_at BETWEEN :stopped AND :published
+          AND v.opening_session_id=:session AND v.opening_connection_epoch=:epoch
+          AND v.last_session_id=:session AND v.last_connection_epoch=:epoch
+          AND v.closing_session_id=:session AND v.closing_connection_epoch=:epoch
+          AND v.closing_receive_ordinal=:last AND v.closing_effective_at=:received
+          AND v.closing_quality_hash IS NULL
+          AND (v.last_receive_ordinal, v.last_event_ordinal)
+              < (v.closing_receive_ordinal, v.closing_event_ordinal)
+          AND s.definition_id=:definition AND s.lease_generation=:generation
+          AND s.session_id=:session AND s.connection_epoch=:epoch
+          AND s.lifecycle='awaiting_snapshot' AND s.validity_interval_id IS NULL AND s.state_hash IS NULL
+          AND s.receive_ordinal=v.closing_receive_ordinal AND s.event_ordinal=v.closing_event_ordinal
+          AND s.provider_sequence_num IS NOT DISTINCT FROM v.closing_sequence_num
+          AND NOT EXISTS (SELECT 1 FROM market.book_validity_interval_versions newer
+                          WHERE newer.interval_id=v.interval_id AND newer.revision>v.revision)
+        LIMIT 2
+    """), {"series": stream["series_id"], "definition": stream["id"], "generation": stop["lease_generation"],
+           "session": stop["session_id"], "epoch": stop["connection_epoch"], "stopped": stop["occurred_at"],
+           "published": receipt["occurred_at"], "last": manifest["last_receive_ordinal"],
+           "received": manifest["last_received_at"]}).mappings().all()
+    if len(rows) != 1:
+        raise RuntimeError(f"canonical_cold_collector_drain_book_closure_unconfirmed: {stream['id']}")
+    row = rows[0]
+    position = BookSourcePosition(
+        definition_id=stream["id"], session_id=stop["session_id"], connection_epoch=stop["connection_epoch"],
+        provider_product_id=stream["provider_product_id"], provider_sequence_num=row["closing_sequence_num"],
+        receive_ordinal=row["closing_receive_ordinal"], event_ordinal=row["closing_event_ordinal"],
+    )
+    if row["id"] != book_closing_version_id(
+        interval_id=row["interval_id"], revision=row["revision"], status=BookValidityStatus.CLOSED_VALID,
+        position=position, quality_hash=None,
+    ):
+        raise RuntimeError(f"canonical_cold_collector_drain_book_closure_identity_changed: {stream['id']}")
+    return dict(row)
 
 
 def _inactive_tail(connection, definition, approved, *, now, check, captured=None):
@@ -355,6 +427,10 @@ def verify_collector_drain(connection, *, before, source_commit_seq, spool_root,
         segment_events = [event for event in events if event is not stop]
         count = stop["evidence"].get("raw_record_count")
         baseline_only = not segment_events
+        if baseline_only and prior["channel"] == "level2":
+            # A pre-stop publication can still leave an open book. Equal raw
+            # counts and an empty spool do not establish a clean book boundary.
+            raise RuntimeError(f"canonical_cold_collector_drain_book_terminal_missing: {stream['id']}")
         if baseline_only:
             existing = connection.execute(text(f"""
                 SELECT {_EVENT_FIELDS} FROM market.stream_session_events WHERE id=:id
@@ -376,7 +452,9 @@ def verify_collector_drain(connection, *, before, source_commit_seq, spool_root,
                 raise RuntimeError(f"canonical_cold_collector_drain_ordinal_gap: {manifest['id']}")
             obj = files.verify(manifest["object_key"], manifest["object_sha256"], expected_bytes=manifest["byte_count"])
             exact = _raw_mappings(connection, manifest=manifest, path=store.local_path(obj.object_key),
-                                  limits=limits.raw, check=check)
+                                  limits=limits.raw, check=check,
+                                  observe=partial(_check_book_frame, stream=stream, manifest=manifest)
+                                  if prior["channel"] == "level2" else None)
             segments.append({"manifest_id": manifest["id"], "object_sha256": obj.object_sha256,
                              "first_receive_ordinal": manifest["first_receive_ordinal"], "event_id": event["id"],
                              "event_hash": event["evidence_hash"], "mappings": exact,
@@ -386,6 +464,11 @@ def verify_collector_drain(connection, *, before, source_commit_seq, spool_root,
         if (type(count) is not int or count != last or (not baseline_only and (
                 last_segment["event_ordinal"] <= stop["event_ordinal"] or last_segment["evidence"].get("terminal") is not True))):
             raise RuntimeError(f"canonical_cold_collector_drain_terminal_watermark_unconfirmed: {stream['id']}")
+        if prior["channel"] == "level2":
+            check()
+            segments[-1]["book_close"] = _closed_book(
+                connection, stream=stream, stop=stop, receipt=last_segment, manifest=manifest, now=now,
+            )
         positions.append({"definition_id": stream["id"], "definition": _stream_identity(stream),
                           "session_id": position["session_id"], "epoch": position["connection_epoch"],
                           "channel": prior["channel"], "stop_id": stop["id"], "stop_hash": stop["evidence_hash"],
