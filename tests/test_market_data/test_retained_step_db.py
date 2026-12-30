@@ -114,6 +114,10 @@ def test_explicit_source_admission_fences_policy_day_and_concurrent_publication(
     f, _, _, day, _, archive = _response_source(storage, tmp_path, monkeypatch, ends=(3, 4))
     settings, saved = _policy(storage, tmp_path, monkeypatch)
     owner = dict(session_id=f.claim.session_id, storage_root=tmp_path)
+    with pytest.raises(ValueError, match="source_only_required"):
+        f.repo.publish_book_calculation_inputs(
+            **owner, definition_id=f.claim.definition_id, cutoff=raw.BASE, as_of_commit_seq=1, max_segments=1,
+        )
 
     def advance():
         return f.service.advance_book_quotes(**owner, publish_source=True)
@@ -302,7 +306,7 @@ def test_publication_reuse_rejects_other_scopes_and_cannot_repeat():
                           ("session", [("other", {"digest": "abc"})]),
                           ("session", [("current", {"digest": "def"})]),
                           ("session", expected + expected)):
-        offered = book_projection.RetainedInput("session", "current", prior, {"digest": "abc"})
+        offered = book_projection.BookPublication("session", "current", "retained", prior, {"digest": "abc"})
         assert (offered.take_predecessor(sid, selected) is prior) == (sid == "session" and selected == expected)
         assert offered.take_predecessor("session", expected) is None
 

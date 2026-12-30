@@ -1798,6 +1798,21 @@ even for a still-hot source. The final lifecycle fence rechecks immutable
 ownership, membership, certificate and placement against that pass. This adds
 no per-event registry, producer, delivery claim or background worker.
 
+A small recent request can exceed the replay budget on a long source-only
+session before ordinary archive eligibility. An operator can explicitly call
+the market structure repository's `publish_book_calculation_inputs` with the
+exact definition, session, storage root, availability cutoff, commit ceiling
+and a budget of 1–256 segments. This uses the same publication controls and
+commits each verified object separately. Stop after the first certificate
+beyond either ceiling, including a span without accepted events. Leave hot
+authority and all delivery decisions alone. No periodic work is required.
+
+The return value counts publications by that call. Only the subsequent
+read checks readiness. A concurrent publisher or new uncertified tail can
+require another explicit pass at the same cut. Preparation reuses existing
+certificates. Reads still check the ordered chain and reconstruct from the
+applicable checkpoint, so a long gap between checkpoints can be expensive.
+
 Use the frozen dataset service's `prepare_book_calculation` for an explicit
 window, availability cutoff, commit ceiling, valuation contract and requested
 depth bands. The verified source prefix, calculation version, actual computation

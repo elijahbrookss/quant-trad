@@ -88,3 +88,55 @@ def test_late_window_hydrates_verified_checkpoint_and_honors_interruption(storag
     assert changed["certified_sources"][0]["interruption_hash"]
     assert not changed["samples"]
     assert changed["quality"]["excluded_seconds"][0]["status"] == "validity_boundary"
+
+
+def test_requested_source_publication_resumes_at_first_unverified_input(storage, managed, tmp_path, monkeypatch):
+    from portal.backend.service.storage.repos import book_segment_retention
+    from tests.test_market_data.test_mixed_book_retirement_db import _prepare_day
+    from tests.test_market_data.test_retained_step_db import _counts, _policy
+
+    def capture(f, root):
+        _capture(f, root, [SNAPSHOT])
+        _capture(f, root, [(2, "l2_data", 1, "update", [("bid", "99.9", "6")])], ordinal=1)
+
+    f = managed
+    *_, scope = _prepare_day(storage, f, tmp_path, monkeypatch, False, capture=capture, day=storage.today)
+    _policy(storage, tmp_path, monkeypatch)
+    with storage.database.session() as session:
+        commit = session.scalar(text("SELECT fact_high_water_commit_seq FROM market.book_operational_rollups"))
+    req = _request(f, tmp_path, cutoff=datetime.now(UTC), commit=commit)
+    cut = dict(**scope, cutoff=req["cutoff"], as_of_commit_seq=commit)
+    prepare = f.repo.publish_book_calculation_inputs
+    original = prepare_book_calculation(**req)["binding"]["calculation_hash"]
+    assert _counts(storage) == (2, 0, 0, 0)
+    with pytest.raises(ValueError, match="source_only_required"):
+        prepare(**(cut | {"definition_id": "another"}), max_segments=1)
+    with pytest.raises(ValueError, match="cut_invalid"):
+        prepare(**cut, max_segments=0)
+    with pytest.raises(ValueError, match="target_required"):
+        book_segment_retention.publish_book_input(storage.database, storage_root=tmp_path,
+                                                  day=storage.today, publication=None)
+
+    assert prepare(**cut, max_segments=1) == 1
+    assert _counts(storage) == (2, 1, 0, 0)
+    publish = book_segment_retention.publish_book_input
+
+    def competing_publisher(*args, **kwargs):
+        assert publish(*args, **kwargs)
+        return publish(*args, **kwargs)
+
+    with monkeypatch.context() as other:
+        other.setattr(book_segment_retention, "publish_book_input", competing_publisher)
+        assert prepare(**cut, max_segments=2) == 0
+    assert _counts(storage) == (2, 2, 0, 0)
+
+    # Later zero-event inputs do not advance the commit ceiling. Certify the
+    # first past the availability cutoff, leaving the following closure pending.
+    _capture(f, tmp_path, [(3, "heartbeats", 0, None, [])], ordinal=2)
+    _capture(f, tmp_path, [(4, "heartbeats", 1, None, [])], ordinal=3, terminal=True)
+    assert prepare(**cut, max_segments=2) == 1
+    assert prepare(**cut, max_segments=2) == 0
+    assert _counts(storage) == (4, 3, 0, 0)
+    assert prepare_book_calculation(**req)["binding"]["calculation_hash"] == original
+    assert prepare(**(cut | {"cutoff": datetime.now(UTC)}), max_segments=2) == 1
+    assert _counts(storage) == (4, 4, 0, 0)

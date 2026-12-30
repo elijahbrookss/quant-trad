@@ -14,17 +14,18 @@ def has_segments(session, day):
         "SELECT EXISTS(SELECT FROM market.book_segments WHERE storage_day=:day)"), {"day": day})
 
 
-def publish_retained_input(database, *, storage_root, day, session_id, manifest_id, storage_policy_witness=None):
+def publish_book_input(database, *, storage_root, day, publication, continuation=None, storage_policy_witness=None):
     """Publish one immutable spool into the existing generation, leaving hot authority untouched."""
     from core.settings import get_settings
     from core.storage_mounts import configured_archive_root
     from market_data.archive import FilesystemRawArchiveObjectStore
-    from ...market.book_projection import RetainedInput
     from ..history_policy import _archive_policy, _read, require_saved_history_policy
     from .cold_history import cold_layout_active
     from .fact_archival import PostgresCanonicalFactArchiveRepository
     from .fact_retention import archive_admission_blockers, canonical_fact_retention_repository
 
+    if publication is None or publication.delivery not in ("retained", "source_only"):
+        raise ValueError("market_book_publication_target_required")
     lifecycle = get_settings().market_data_lifecycle
     policy = lifecycle.canonical_retention
     if not (lifecycle.enabled and lifecycle.execution_enabled and policy.execution_enabled):
@@ -52,17 +53,15 @@ def publish_retained_input(database, *, storage_root, day, session_id, manifest_
             filesystem=canonical_fact_retention_repository._filesystem(root))
         if blockers:
             raise RuntimeError(f"market_book_publication_blocked: {blockers}")
-        publication = RetainedInput(session_id, manifest_id)
-        publish_next(archive, session, day, None, retained_input=publication)
-    return publication
+        return publish_next(archive, session, day, continuation, publication=publication)
 
 
-def publish_next(archive, session, day, continuation, *, retained_input=None):
+def publish_next(archive, session, day, continuation, *, publication=None):
     """The caller discards the continuation on any failure or end of visit."""
     from ...market.book_projection import certify_next_book_segment
 
     certified = certify_next_book_segment(
-        session, store=archive.object_store, day=day, continuation=continuation, retained_input=retained_input,
+        session, store=archive.object_store, day=day, continuation=continuation, publication=publication,
     )
     if certified is None:
         return None
