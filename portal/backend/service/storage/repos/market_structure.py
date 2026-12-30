@@ -782,7 +782,7 @@ def _book_position_from_material(value: Mapping[str, Any]) -> BookSourcePosition
 class BookCertificationScope:
     """Bounded replay inputs under the existing maintenance transaction."""
 
-    def __init__(self, session, *, day, version, store, retained_input=None):
+    def __init__(self, session, *, day, version, store, publication=None):
         self.session, self.version, self.store = session, version, store
         self.reader = day is None
         self.pending = None
@@ -790,11 +790,11 @@ class BookCertificationScope:
             return
         params = {"day": day, "v": version}
         target = ""
-        if retained_input is not None:
-            params["sid"], params["id"] = retained_input.session_id, retained_input.manifest_id
+        if publication is not None:
+            params.update(sid=publication.session_id, id=publication.manifest_id, delivery=publication.delivery)
             target = """AND s.manifest_id=:id AND s.session_id=:sid AND EXISTS (
                 SELECT FROM market.book_segment_sessions b
-                WHERE b.session_id=s.session_id AND b.contract->>'delivery'='retained')"""
+                WHERE b.session_id=s.session_id AND b.contract->>'delivery'=:delivery)"""
         self.pending = session.scalar(text(f"""
             SELECT s.manifest_id FROM market.book_segments s
             WHERE s.storage_day=:day {target} AND NOT EXISTS (
@@ -5430,10 +5430,65 @@ class PostgresMarketStructureRepository:
 
     def publish_book_quote_source(self, *, session_id, storage_root, day, manifest_id, storage_policy_witness=None):
         """Certify an explicit retained input without sealing or transferring authority."""
-        from .book_segment_retention import publish_retained_input
+        from ...market.book_projection import BookPublication
+        from .book_segment_retention import publish_book_input
 
-        return publish_retained_input(db, storage_root=storage_root, day=day, session_id=session_id,
-                                      manifest_id=manifest_id, storage_policy_witness=storage_policy_witness)
+        target = BookPublication(session_id, manifest_id, "retained")
+        publish_book_input(db, storage_root=storage_root, day=day, publication=target,
+                           storage_policy_witness=storage_policy_witness)
+        return target
+
+    def publish_book_calculation_inputs(self, *, definition_id, session_id, storage_root,
+                                        cutoff, as_of_commit_seq, max_segments):
+        """Explicit source-only preparation. Return work committed, never a completeness claim."""
+        from core.execution_control import execution_checkpoint
+        from ...market.book_projection import BookPublication, VERIFIER_VERSION, past_book_cut
+        from .book_segment_retention import publish_book_input
+
+        if (type(max_segments) is not int or not 1 <= max_segments <= 256
+                or type(as_of_commit_seq) is not int or as_of_commit_seq < 0
+                or not isinstance(cutoff, datetime) or cutoff.utcoffset() is None or cutoff > datetime.now(UTC)):
+            raise ValueError("market_book_publication_cut_invalid")
+        cut = dict(cutoff=cutoff, commit=as_of_commit_seq)
+        pending = []
+        with db.session() as session:
+            if not session.scalar(text("""
+                SELECT 1 FROM market.book_segment_sessions
+                WHERE definition_id=:definition AND session_id=:sid AND contract->>'delivery'='source_only'
+            """), {"definition": definition_id, "sid": session_id}):
+                raise ValueError("market_book_source_only_required")
+            # Snapshot only a bounded list of immutable targets. Never chase live arrivals.
+            scope = BookCertificationScope(session, day=None, store=None, version=VERIFIER_VERSION)
+            for manifest, _, receipt in scope.ordered_receipts(session_id=session_id):
+                execution_checkpoint()
+                if receipt:
+                    if past_book_cut(receipt, **cut):
+                        break
+                else:
+                    pending.append(manifest)
+                    if len(pending) == max_segments:
+                        break
+            if not pending:
+                return 0
+            days = dict(session.execute(text("""
+                SELECT manifest_id,storage_day FROM market.book_segments
+                WHERE session_id=:sid AND manifest_id=ANY(:ids)
+            """), {"sid": session_id, "ids": pending}).all())
+
+        committed = 0
+        continuation = None
+        for manifest in pending:
+            execution_checkpoint()
+            continuation = publish_book_input(
+                db, storage_root=storage_root, day=days[manifest], continuation=continuation,
+                publication=BookPublication(session_id, manifest, "source_only"),
+            )
+            if continuation is None:
+                break  # Another publisher won. Re-read its receipt before crossing that edge.
+            committed += 1
+            if past_book_cut(continuation[0], **cut):
+                break
+        return committed
 
     def retained_book_definitions(self) -> tuple[str, ...]:
         """Recover reviewed delivery scope once at dedicated worker startup."""

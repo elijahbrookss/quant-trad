@@ -798,10 +798,11 @@ def _restore_previous(scope, segment, product, previous, *, capture=None, restor
 
 
 @dataclass
-class RetainedInput:
-    """One publication call. Only its matching decision can consume the restored predecessor."""
+class BookPublication:
+    """One exact source input. Only retained delivery needs a predecessor copy."""
     session_id: str
     manifest_id: str
+    delivery: str
     predecessor: tuple[dict, Level2BookReconstructor, bytes] | None = None
     receipt: dict | None = None
 
@@ -812,14 +813,15 @@ class RetainedInput:
         return None
 
 
-def certify_next_book_segment(session, *, store, day, continuation=None, retained_input=None):
+def certify_next_book_segment(session, *, store, day, continuation=None, publication=None):
     """Certify one immutable source span. The maintenance caller owns commit."""
     from ..storage.repos.market_structure import BookCertificationScope
 
     scope = BookCertificationScope(session, day=day, store=store, version=VERIFIER_VERSION,
-                                   retained_input=retained_input)
+                                   publication=publication)
     if scope.pending is None:
         return None
+    retained_input = publication if publication and publication.delivery == "retained" else None
     segment, _, _, reducer, receipt = _verify_segment(
         scope, scope.pending, include_states=False, continuation=continuation, retained_input=retained_input,
     )
@@ -899,6 +901,11 @@ def _verify_segment(scope, manifest_id, *, include_states, continuation=None, qu
     return segment, project, frames, reducer, receipt
 
 
+def past_book_cut(receipt, *, cutoff, commit):
+    # Source availability and cumulative commit only advance, including across epochs.
+    return receipt["max_commit_seq"] > commit or datetime.fromisoformat(receipt["known_at"]) > cutoff
+
+
 def _window_manifests(rows, *, start, end, cutoff, commit, marker):
     """Keep only the ordered slice from first to last possible contributor."""
     from core.execution_control import execution_checkpoint
@@ -915,7 +922,7 @@ def _window_manifests(rows, *, start, end, cutoff, commit, marker):
         if (receipt["digest"] != digest or receipt["prefix_hash"] != chain
                 or receipt["predecessor_digest"] != previous):
             raise RuntimeError("market_book_certificate_chain_changed")
-        if receipt["max_commit_seq"] > commit or datetime.fromisoformat(receipt["known_at"]) > cutoff:
+        if past_book_cut(receipt, cutoff=cutoff, commit=commit):
             break
         previous = digest
         latest = (manifest_id, receipt)
