@@ -129,6 +129,29 @@ def test_owned_sessions_leave_unmanaged_compaction_slots(storage, managed, tmp_p
         """)).all()) == {f.claim.session_id: 2, trade.claim.session_id: 4}
 
 
+def test_source_reconciliation_detects_equal_valued_changes(managed, tmp_path):
+    from dataclasses import replace
+
+    from portal.backend.service.market.book_projection import certified_projections, reconcile_accepted_rows
+
+    f = managed
+    _capture(f, tmp_path, [SNAPSHOT, UPDATE], terminal=True)
+    (segment, project, *_), = certified_projections(
+        f.repo, definition_id=f.claim.definition_id, session_id=f.claim.session_id, store=f.store,
+    )
+    snapshot, update = segment.records
+    # Frozen records can still contain mutable JSON. Python considers 1 and 1.0 equal.
+    evidence = update.fact.provenance["_qt_l2_evidence"]
+    assert type(evidence["provider_sequence_num"]) is int and evidence["provider_sequence_num"] == 1
+    evidence["provider_sequence_num"] = 1.0
+    assert update.fact.row_hash != update.row_hash
+    # Neither keeping the old receipt nor rehashing the altered record may hide the change.
+    for candidate in (update, replace(update, row_hash=update.fact.row_hash)):
+        altered = replace(segment, records=(snapshot, candidate))
+        with pytest.raises(RuntimeError, match="market_book_segment_row_mismatch"):
+            reconcile_accepted_rows(altered, project)
+
+
 def test_segment_admission_and_source_replay(storage, managed, tmp_path):
     f = managed
     _capture(f, tmp_path, [SNAPSHOT, UPDATE])

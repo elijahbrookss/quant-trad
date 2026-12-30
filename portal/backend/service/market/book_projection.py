@@ -486,7 +486,9 @@ def reconcile_accepted_rows(segment, project):
     for actual, expected in zip(rows, segment.records, strict=True):
         build = canonicalize_l2_snapshot if isinstance(actual, L2SnapshotFact) else canonicalize_l2_mutation_batch
         fact = build(actual, source=expected.fact.source, provenance=provenance)
-        if fact.to_dict() != expected.fact.to_dict() or fact.row_hash != expected.row_hash:
+        # Compare the normalized fields directly. Recompute both L2 hashes against
+        # the receipt because equal Python values can have distinct JSON types.
+        if fact != expected.fact or not (fact.row_hash == expected.row_hash == expected.fact.row_hash):
             raise RuntimeError(f"market_book_segment_row_mismatch: id={expected.fact_version_id}")
 
 
