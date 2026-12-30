@@ -237,14 +237,18 @@ def _raw_scope(session, claim, manifest_id):
                  AND target_kind='raw_manifest' AND event_type IN ('planned','completed') AND target_id=:id)
             """), {"id": manifest_id})):
         raise RuntimeError("book_raw_scope_unavailable")
+    # Read the entire original in object order. Filtering by spool or session
+    # would hide a foreign row from the count and continuity checks.
     mapped = session.execute(text("""
-        SELECT receive_ordinal,raw_record_id,object_row_index FROM market.raw_archive_record_mappings
-        WHERE manifest_id=:id AND session_id=:sid AND connection_epoch=:epoch
-            AND spool_segment_id=:spool ORDER BY object_row_index LIMIT :bound
+        SELECT receive_ordinal,raw_record_id,object_row_index,
+               session_id=:sid AND connection_epoch=:epoch AND spool_segment_id=:spool AS matches_scope
+        FROM market.raw_archive_record_mappings
+        WHERE manifest_id=:id ORDER BY object_row_index LIMIT :bound
     """), {"id": manifest_id, "sid": claim.session_id, "epoch": raw["connection_epoch"],
            "spool": raw["spool_segment_id"], "bound": raw["record_count"]+1}).all()
     if len(mapped) != raw["record_count"] or any(
-            row.receive_ordinal != i+raw["first_receive_ordinal"] or row.object_row_index != i
+            row.matches_scope is not True or row.receive_ordinal != i+raw["first_receive_ordinal"]
+            or row.object_row_index != i
             for i, row in enumerate(mapped)):
         raise RuntimeError("book_raw_mapping_discontinuous")
     return raw, {row.receive_ordinal: row.raw_record_id for row in mapped}
