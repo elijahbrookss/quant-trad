@@ -21,7 +21,7 @@ from market_data.structure import MARKET_TRADE_FACT_VERSION, build_trade_coverag
 
 from ....db import db
 from .cold_history import _manifest, cold_layout_active, cold_page_is_visible
-from .fact_storage import canonical_fact_storage_repository
+from .fact_storage import HOT_OBSERVATION_HEADERS, canonical_fact_storage_repository
 from .market_lifecycle import market_storage_lifecycle_repository
 
 
@@ -30,7 +30,7 @@ _COLD_COLLECTOR_MAX_BYTES = 64 * 1024**2
 _COLD_COLLECTOR_MAX_ROWS = 250_000
 
 
-RECENT_FACTS_SQL = """
+RECENT_FACTS_SQL = f"""
 WITH latest AS (
     SELECT candidate.*
     FROM unnest(CAST(:series_ids AS bigint[])) AS requested(series_id)
@@ -45,12 +45,15 @@ WITH latest AS (
         FROM market.fact_versions AS versions
         WHERE versions.series_id = requested.series_id
           AND versions.state = 'active'
-          AND NOT EXISTS (
-              SELECT 1 FROM market.fact_versions AS newer
+          -- Keep the newer-revision probe keyed per candidate. An anti join
+          -- can materialize an entire series before accepting a single row.
+          AND (
+              SELECT newer.id FROM {HOT_OBSERVATION_HEADERS} AS newer
               WHERE newer.series_id = versions.series_id
                 AND newer.observation_key = versions.observation_key
                 AND newer.revision > versions.revision
-          )
+              LIMIT 1
+          ) IS NULL
         ORDER BY accepted_at DESC, market_commit_seq DESC
         LIMIT :limit
     ) AS candidate

@@ -17,7 +17,7 @@ from market_data.fact_archive import FactArchiveLimits
 from market_data.order_book import BOOK_RECONSTRUCTION_VERSION, L2ProductContract
 
 from .fact_lineage import _witness, BOOK_SCOPE_FIELDS
-from .fact_storage import PostgresCanonicalFactStorageRepository
+from .fact_storage import HOT_OBSERVATION_HEADERS, PostgresCanonicalFactStorageRepository
 from .fact_dependencies import _cold_enabled, read_canonical_dependency_rows, read_checkpoint_dependency_rows
 
 
@@ -64,13 +64,13 @@ def _hot_book_position_ids(session, indexed, *, max_rows, check_budget, budget_e
     for offset in range(0, len(locators), 128):
         if check_budget is not None:
             check_budget()
-        found = session.execute(text("""
+        found = session.execute(text(f"""
             WITH matches AS (
                 SELECT requested.root_id, source.id, source.market_commit_seq
                 FROM jsonb_to_recordset(CAST(:requests AS jsonb)) AS requested(
                     root_id text,series_id bigint,observation_key text,commit_seq bigint,known_at timestamptz)
                 CROSS JOIN LATERAL (
-                    SELECT source.id,source.market_commit_seq FROM market.fact_versions AS source
+                    SELECT source.id,source.market_commit_seq FROM {HOT_OBSERVATION_HEADERS} AS source
                     WHERE source.series_id=requested.series_id AND source.fact_type='market.l2_book'
                       AND source.observation_key=requested.observation_key
                       AND source.market_commit_seq<=requested.commit_seq AND source.known_at<=requested.known_at

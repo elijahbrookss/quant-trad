@@ -34,11 +34,12 @@ def test_trade_reconciliation_uses_exact_canonical_scope_after_retirement(storag
                 "path": f"/api/market-data/market-structure/definitions/{trade.claim.definition_id}/reconcile-recent"},
         }
         assert archive_status["trade_flow_aggregate_status"] == {"state": "not_applicable"}
+        missing = [f"missing-{i:03d}" for i in range(255)]
         overlap = trade.structures.recent_trade_id_overlap(
-            definition_id=trade.claim.definition_id, provider_trade_ids=["missing", "same-trade", "same-trade"],
+            definition_id=trade.claim.definition_id, provider_trade_ids=[*missing, "same-trade", "same-trade"],
         )
         assert overlap["canonical_overlap_trade_ids"] == ["same-trade"]
-        assert overlap["rest_only_trade_ids"] == ["missing"]
+        assert overlap["rest_only_trade_ids"] == missing
         replay = trade.structures.reconcile_manifest_trade_ids(
             manifest_id=trade.manifests[0], provider_product_id="BTC-USD", provider_trade_ids=["same-trade"],
         )
