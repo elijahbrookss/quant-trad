@@ -193,13 +193,29 @@ ordered index instead of repairing it at runtime.
 
 Fleet Fact telemetry uses the existing per-series observation and acceptance
 indexes to seek the latest active timestamps separately, and scans only the
-five-minute acceptance suffix for throughput. All reads share one SQL statement
-snapshot. Counts remain counts of active revisions (including earlier active
+five-minute acceptance suffix for throughput. Generic hot reads share one SQL statement. The collector
+merges storage tiers under the existing lifecycle snapshot. Counts remain counts of active revisions (including earlier active
 revisions of a corrected or later-invalidated observation), not a latest-state
 Fact count. A series with only invalidations retains null timestamps and zero
 counts; a series with no revisions remains absent. Backfills keep their distinct
 observation and acceptance clocks. This avoids routine full-history aggregation;
 an invalidation-only history can still require scanning to prove no active row.
+
+For managed L2, the same historical directory stores first and last
+acceptance times for each nonempty segment. The directory's partial
+`ix_book_segment_series_accepted` index keeps these seeks independent of
+observation time, receive order and commit order. The existing membership
+vector counts accepted events in fully covered segments. A window crossing
+a segment reads that segment once for both cutoffs. Control-only segments
+contribute no events. Detail merges actual events by acceptance time and
+commit sequence with the legacy candidates, using one shared read budget.
+A budget failure must never be reported as zero throughput.
+
+Enrolled L2 projections expect the declared source and its three one-second
+outputs until the recorded release. Registration reports a missing or
+inconsistent declaration. Retained historical series IDs still support
+replay and do not imply a current delivery. Provider activity and book
+validity remain distinct from Fact throughput.
 
 Operation results are separate immutable audit records. They never replace
 runtime attempts, session events, gaps, or Facts.

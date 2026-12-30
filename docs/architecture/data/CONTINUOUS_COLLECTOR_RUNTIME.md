@@ -42,6 +42,9 @@ code_paths:
   - portal/backend/service/storage/repos/fact_references.py
   - portal/backend/service/storage/repos/market_structure.py
   - portal/backend/workers/market_data_collector.py
+  - portal/backend/workers/retained_book_handoff.py
+  - tests/test_market_data/test_retained_book_handoff.py
+  - tests/test_market_data/test_book_handoff_db.py
   - portal/backend/workers/market_data_collector_health.py
   - portal/backend/workers/single_node_initializer.py
   - portal/backend/controller/market_data.py
@@ -179,12 +182,17 @@ that an earlier segment closed its book interval.
 
 Inspect complete records without repairing partial tails during discovery.
 Under the resumed lease, record any incomplete byte counts at recovery start
-before repairing the files. For continuous L2, first check each retained spool.
-A committed book update without a processing receipt can still rewind. A
-surviving acknowledgement or publication receipt requires reconciliation
-before this definition may resume. Keep the files and the original receipt.
-Replaying under a new event ordinal could certify a different terminal state.
-A missing, ambiguous or conflicting publication cannot justify skipping rows.
+before repairing the files. For legacy L2, a committed book update without
+a processing receipt can still rewind. A surviving acknowledgement or
+publication receipt requires reconciliation before this definition may
+resume. Keep the files and the original receipt. Replaying under a new event
+ordinal could certify a different terminal state.
+
+For a managed L2 session the admission already binds the raw content, original
+clocks and terminal decision. Reproduce the committed decisions and match
+the accepted rows before discarding a surviving spool. The last file on disk
+does not determine whether the committed segment closed the book. Neither
+format may skip rows on missing, ambiguous or conflicting evidence.
 
 Supervisor shutdown must propagate an incomplete collector drain. Task exceptions,
 cancellations, drain timeouts and unresolved failures during restart backoff are
@@ -303,14 +311,20 @@ The worker's generic supervisor drain budget defaults to 270 seconds through
 margin inside the single-node container's five-minute stop grace period.
 Scheduler wakeup and later heartbeat cleanup use that margin. The first
 supervisor stop request sets one deadline. Polling and task shutdown share
-that time. A repeated stop cannot extend the drain. While terminal segments
-are still finalizing, the runtime continues renewing the stream lease;
-a replacement owner cannot overlap unfinished canonicalization. Lease release
-failure is a task failure with correlated context, not a suppressed best-effort
-cleanup. Any supervisor, lifecycle, or worker-heartbeat shutdown failure also
-makes the worker exit nonzero after bounded cleanup. These rules apply to every
-registered continuous projection. L2 merely has enough terminal state to make
-the boundary especially visible.
+that time. A repeated stop cannot extend the drain.
+
+A managed book publication owns the next session event number until its
+transaction finishes. If a connection, disconnect or stop event waits behind
+it, the capture task renews its lease at the configured heartbeat interval.
+Waiting allocates no event number and never retries a database write.
+Renewal continues through terminal drain so a replacement owner cannot
+overlap unfinished canonicalization. Before recording interruption, capture
+settles any session event already submitted to a thread. A timed-out lock
+attempt writes nothing. Unfinished spool evidence remains for replay.
+Lease release failure is a task failure with correlated context. Any
+supervisor, lifecycle or worker-heartbeat shutdown failure makes the worker
+exit nonzero after bounded cleanup. These rules apply to every registered
+continuous projection.
 
 After an interruption, the next owner scans durable spool segments before
 opening a new session. It:
@@ -322,9 +336,12 @@ opening a new session. It:
 5. closes or invalidates prior coverage at its last already-proven event;
 6. records recovery lifecycle evidence and releases the recovery claim.
 
-Recovery discovery selects the definition directory before it opens any spool
-header, so concurrently starting definitions never parse or race sibling
-definition spools. A segment that disappears between that scoped discovery and
+Recovery, session handoff and interruption check the configured working
+mount and scan only the selected definition. A new definition may have no
+directory yet. An unreadable subtree, unexpected link or unavailable mount
+blocks the transition. Even a zero-byte open or sealed segment is pending.
+
+A segment that disappears between that scoped discovery and
 open fails that definition's recovery with the definition, path, and recovery
 phase; disappearance is not proof that another owner archived the segment.
 Corrupt headers and definition-identity mismatches likewise fail loudly.
@@ -628,6 +645,86 @@ recheck the policy under the storage-management lock, so a pause or revision
 change after planning prevents mutation under stale authority. This connection
 does not change raw-object expiry rules or add a timer.
 
+### Retained delivery in isolation
+
+The dedicated worker reads its fixed delivery scope once after database
+readiness and before worker registration. An ordinary enrollment, a
+source-only session or a layout without delivery receipts gives no
+retained authority. An explicit retained handoff keeps the existing output
+commitments. This path is qualified only in isolation. Production activation
+remains withheld under [ADR 0086](../decisions/0086-manage-l2-by-session-position.md).
+
+A reviewed retained declaration must match the original immutable
+successor contract and its closed predecessor. Check the reviewed
+session and lease against the terminal event, definition generation,
+source, series and delivery inputs. The original successor generation
+must still match. A missing receipt table for a declared stream, a
+changed binding or an unsupported delivery contract blocks startup. A later
+collector pause changes its control generation and leaves the existing
+delivery promise intact. Current leases do not select the pending owner.
+
+A retained request and its terminal transaction require dedicated
+maintenance ownership, a shared archive group and saved movement enabled.
+A busy storage journal refuses the attempt. The collector cannot establish
+a separate worker's deployment or execution settings. Before handoff,
+confirm its compatible build, enabled lifecycle and canonical execution,
+registered storage and adequate headroom.
+After handoff, restart it in its normal protected window to pick up the
+committed definition. An already running worker keeps its old scope.
+A restart never issues a release. The worker resolves the actual pending session
+on every turn. With a retained scope, only that supervisor thread can
+enter `run_once`, even at startup. Maintenance begins the visit.
+
+After a committed page acknowledgement, verification or hidden staging
+step, one retained decision may run before the next fresh canonical plan.
+Raw maintenance must have released its exclusive lock or deferred at
+entry with `lifecycle_busy` and zero actions. A reader can prevent expiry
+while still allowing shared source checks. The deferral stays visible
+and earns no turn itself. The same rule applies during the idle interval.
+No archive transaction stays open. Require another ordinary step available
+and enough remaining visit time for the turn, a full plan and one full
+statement. Each turn uses one statement budget. The visit clock keeps
+running. A stop request or handoff to a fresh whole-day visit skips
+the opportunity. The retry order stays intact.
+
+A deferred or failed canonical action prevents further retained turns
+inside this visit. The same applies to an identity cleanup statement
+timeout (`57014`) except during the candidate read before writer locks.
+That read can time out scanning an already emptied day. Cleanup yields
+for the visit after any [permitted retry](GENERALIZED_FACT_DATA_PLANE.md).
+A later committed page can still earn its usual turn.
+If the retry times out during locking, deletion or confirmation, the
+turn stays blocked. If cleanup finds the lifecycle lock busy or receives
+a lock refusal (`55P03`) without a prior timeout, only that attempt yields.
+Cleanup keeps its next ordinary opportunity.
+
+Failed raw or canonical work, an unavailable or disabled cold plan and
+archive-write blockers preclude delivery during that interval. A clean
+scan, a budget yield or day-level retirement limits can still leave room
+for [retained book decisions](MARKET_STRUCTURE_DATA_PLANE.md). An
+independently refused recovery remains visible without vetoing these
+turns. Neither an old witness nor a successful visit is permission to
+publish. Before each automatic turn, require the same saved revision and
+hash, enabled movement, writable target, reserve and current publication
+headroom. Release that admission transaction before taking source locks.
+
+The same thread handles one decision per definition in rotation, outside
+the maintenance transactions. The rotation continues across visits and
+into the wait after configured follow-ups. Only during this wait, a full
+round without progress pauses polling for up to one second. When the
+next visit falls due, finish the in-flight turn and return to maintenance
+before taking another. Shutdown interrupts owned SQL and requests
+cancellation at checkpoints.
+
+A busy archive day or storage journal leaves the owner eligible for its
+next turn. Other errors degrade the worker and defer that definition to
+the next visit. Discovery always reopens the committed binding and receipt.
+The cursor affects fairness only. A restart needs no queue recovery.
+The heartbeat identifies an active `retained_delivery` turn separately
+from ordinary retention. Acquisition leases and spool acknowledgement
+remain independent. A long indivisible action or follow-up can still
+delay delivery. Qualify aggregate throughput and lag before activation.
+
 ### Live working files and finished archives
 
 The continuous runtime and bounded stream-capture path can keep live spool and
@@ -709,3 +806,162 @@ loss of the deployment flock cannot erase this durable refusal. Read-only
 release status reports the hold without printing private receipt contents.
 This reuses the migration branch's existing refusal; it does not introduce a
 new state file, parse a receipt into authority, or enable the new storage layout.
+
+## Prospective managed L2 sessions
+
+[ADR 0086](../decisions/0086-manage-l2-by-session-position.md) preserves
+all existing deliveries until the reviewer resolves every live commitment
+for the selected stream. The base fleet manifest still declares L2, best
+quotes, depth and market response. Neither enrollment nor a normal restart
+authorizes a change.
+
+The internal supervisor method `request_book_handoff` accepts one externally
+approved `BookDeliveryRelease`. Supply the review reference, base manifest
+hash, exact definition, control and lease generations, current session,
+source series and three output IDs. Specify `delivery="retained"` to keep
+all four series. The existing source-only declaration still requires
+explicit resolution of every released commitment. Reconcile every
+consuming workflow before supplying this input. A reference identifies the review.
+The method cannot authenticate it or decide whether delivery may stop.
+No QT CLI, environment flag, default or public request endpoint issues it.
+Missing, additional or mismatched output declarations block the transition.
+
+Both delivery modes check the global, fleet and stream safety latches
+before queuing a request. Each fresh managed session, including a successor
+after restart, checks again at commit. A short, nonwaiting share lock on
+the safety state table covers even a scope with no prior row. An overlapping
+latch write can defer the handoff. An active applicable halt rolls back the
+entire transition. The existing owner can still drain its captured spool.
+
+Before queuing either request, check the live subscription under the
+current lease, active cold authority and placement of the segment directory
+and certificates. Retained requests also require decision receipts and all
+six series on one instrument, including trades and one-second flow.
+Terminal handoff checks the final predecessor evidence and current ownership. A stale session cannot consume the request.
+At the next spooled frame, only the selected task closes its transport.
+It retains the lease through the old feature writes, terminal acknowledgement
+and queue drain. A pause, changed owner, unconfirmed terminal boundary or
+pending spool prevents handoff. Under the existing cold authority,
+`handoff_closed_book` applies the reviewed `output_series`, advances
+the selected definition's generation, records the reviewed release in
+the session contract and replaces the lease in one transaction. The runtime
+consumes the returned claim directly. The new connection starts with no
+valid book. Record the coverage gap until a fresh valid snapshot. The
+existing acknowledged resync path treats a fallback heartbeat position
+as transport progress only.
+
+### Submitting one reviewed release to the running owner
+
+Use retained delivery for every unresolved consumer. A source-only release
+requires a prior decision covering all three future outputs on this exact
+definition. Keep every earlier delivery, frozen version and historical key.
+Current book validity, raw capture and source certification continue in
+both modes. Only retained sessions create recurring feature obligations.
+A calculated feature cannot stand in for a promised publication.
+
+The dedicated-maintenance deployment uses one local input for both modes. The existing collector checks one exact name under
+`/run` on its scheduled turns while a legacy book task is running. No directory
+scan or extra database poll runs. The continuous tasks and safety supervisor
+keep their own loops. A fresh process ignores all previous names.
+
+After [ADR 0086](../decisions/0086-manage-l2-by-session-position.md) qualification
+and separate operational approval, pin the running collector container, image
+and reviewed predecessor. Its active lease must have a recorded live
+subscription. A recovery owner can replay the same session under a reused
+lease number and still cannot accept a handoff. Take `worker_id` and `challenge` from its current
+`book_request_ready`. The challenge distinguishes process lifetimes. Anyone
+who can read logs can see it. Access to publish as container root under the
+protected directory is the authorization boundary.
+
+Both requests name `worker_id`, `challenge`, the attested `source_revision`
+and `source_tree_hash`, and `release`. Supply every field of
+[`BookDeliveryRelease`](../../../src/market_data/stream_enrollment.py)
+inside `release`, including an explicit `delivery` and the three output IDs.
+
+* For `retained`, include `trade_series_id` and `flow_1s_series_id` at the
+  top level. All six series must match.
+* For `source_only`, omit those two top-level fields. Extra fields or
+  missing delivery fail closed. The committed session keeps its existing
+  source-only serialization, which omits the delivery field. Compare the
+  entire stored declaration before reporting success.
+
+Serialize as `json.dumps(data, sort_keys=True, separators=(",", ":"))`
+plus one LF. Pin the SHA-256 of these exact bytes as `reviewed_sha256`
+during approval, independently of the file used for submission.
+
+With the reviewed file and full container ID, an authorized operator can
+publish atomically as UID 0 with primary GID 1000. This requires no added
+capabilities, shared host directory or ownership change.
+
+```sh
+docker exec -i --user 0:1000 "$collector_id" sh -eu -c '
+    case "$1" in *[!0-9a-f]*) exit 2 ;; esac
+    test "${#1}" -eq 32
+    target=/run/qt-retained-$1.json
+    staging=$(mktemp /run/.qt-retained.XXXXXXXX)
+    trap "rm -f -- $staging" EXIT
+    dd bs=4097 count=1 iflag=fullblock status=none > "$staging"
+    test -s "$staging"
+    test "$(wc -c < "$staging")" -le 4096
+    digest=$(sha256sum "$staging")
+    test "${digest%% *}" = "$2"
+    chmod 0440 "$staging"
+    mv -nT "$staging" "$target"
+    test ! -e "$staging"
+' sh "$challenge" "$reviewed_sha256" < "$reviewed_json"
+```
+
+A request must stay unchanged through submission within the 30-second worker
+liveness window from its last write. A busy scheduled job can delay that read.
+A refusal consumes the name. Review the reason before submitting fresh bytes
+under a new challenge. Match the digest in `book_request_queued` to the
+reviewed file. Only the terminal database transaction transfers authority.
+A confirmed matching declaration observed on the active task produces
+`book_request_committed` and allows another independently reviewed request.
+For retained delivery, confirm the dedicated worker settings before
+submission. After a verified binding, restart that worker in its protected
+window to pick up the new retained scope. A source-only binding adds no
+retained scope. Once the final legacy task leaves, file checks stop.
+
+Remove the inert input as container root after the result. If the outcome
+is unclear, keep further requests on hold. Inspect the durable binding,
+predecessor completion, coverage through a fresh valid snapshot and any promised
+output progress. An unresolved queued transition stays blocked in
+that process. Neither deleting the file nor restarting can undo a binding.
+
+### Duties after the session boundary
+
+Pair materialization resolves the registered one-second BBO inputs, futures
+basis and derivative-state outputs, and the exact spot mapping already known
+at the decision time. It can reuse historical BBO after release. It never
+asks the provider to provision a symbol, changes a stream definition or
+fills an absent BBO. Missing or conflicting bindings stop the request.
+Only the requested derived facts can be published.
+
+Keep explicit pair setup separate and offline. Serialize it with enrollment
+and collector controls. It is a multi-step provisioning operation for new or
+stopped, unowned ordinary pairs. It refuses partial configurations, aliases
+and supervised definitions before writing either side. Its preflight does
+not lock out another administrator.
+
+Keep the old feature series keys for historical tape replay. Reapplying
+the same base enrollment preserves the release. Restart recovers the
+bound spool and follows only the managed predecessor. Once bound, even
+an empty session requires a compatible release for rollback. After a
+retained handoff, a build that rejects retained contracts cannot resume
+the collector or the dedicated worker. Keep a compatible build available.
+
+For either managed mode, acknowledge the spool only after the exact
+segment, operational state, decision record and completion commit.
+Feature publication runs separately under the dedicated owner. Ordinary
+ordered arrivals use bounded in-memory duplicate evidence. After commit,
+ambiguous earlier deliveries can reopen the corresponding original raw
+evidence. A restart may replay the committed prefix. Reject a changed retry
+or any attempt to reinterpret an already bound session.
+
+When restoring a managed spool or closing an interrupted session, renew
+the existing recovery lease at completed replay spans when the heartbeat
+is due. Replay still checks the exact prefix and restores the reducer.
+It can discard intermediate states used only for research. A stalled
+read gets no independent renewal. Expiry or ownership loss blocks the
+old worker from acknowledging the spool or recording an interruption.

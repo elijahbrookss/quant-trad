@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
 from datetime import date, timedelta
-from math import isfinite
+from math import inf, isfinite, nextafter
 import logging
 from pathlib import Path
 from threading import Lock
@@ -22,9 +22,12 @@ from ..storage.repos.cold_retirement import prune_oldest_retired_identities
 from ..storage.repos.fact_archival import (
     PostgresCanonicalFactArchiveRepository, SelectedVerificationPage, validate_selected_verification_batch,
 )
-from ..storage.repos.fact_reclamation import FactReclamationLimits, PostgresCanonicalFactReclamationRepository
+from ..storage.repos.fact_reclamation import (
+    FactReclamationLimits, PostgresCanonicalFactReclamationRepository, ReclamationHandoffBusy,
+)
 from ..storage.repos.fact_retention import (
-    COLD_RETIREMENT_ORDER_BLOCKER, archive_admission_blockers, canonical_fact_retention_repository,
+    COLD_RETIREMENT_ORDER_BLOCKER, VERIFICATION_BYTE_BLOCKER, VERIFICATION_OBJECT_BLOCKER,
+    VERIFICATION_PAGE_BLOCKER, archive_admission_blockers, canonical_fact_retention_repository,
     require_hot_window_elapsed,
 )
 from ..storage.repos.market_lifecycle import MarketStorageLifecycleBusyError
@@ -133,8 +136,13 @@ class CanonicalFactRetentionExecutor:
             "next_eligible_in_seconds": max(0.0, state.next_eligible_at - now),
         } for state in sorted(self._retry_states.values(), key=lambda item: item.storage_day)]
 
-    def _schedule_retry(self, *, day, reason, policy, now, count_attempt=True):
+    def _schedule_retry(self, *, day, reason, policy, now, count_attempt=True, handoff_busy=False):
         state = self._retry_states.get(day)
+        # The worker selects due retries once at visit start. Allow only the
+        # first counted refusal at handoff to return on the next ordinary
+        # visit. Repeated contention pays the full cooldown, even if the
+        # conflicting lock changes. A retry must rebuild fresh evidence.
+        delay = 0 if handoff_busy and (state is None or not state.attempt_count) else policy.max_run_seconds
         if state is None:
             limit = max(1, policy.max_candidate_partitions)
             if len(self._retry_states) >= limit:
@@ -148,19 +156,19 @@ class CanonicalFactRetentionExecutor:
                 del self._retry_states[newest]
             state = _RetryState(
                 storage_day=day, first_failure_at=now, last_failure_at=now,
-                next_eligible_at=now + policy.max_run_seconds,
+                next_eligible_at=now + delay,
                 attempt_count=1 if count_attempt else 0, reason=reason,
             )
             self._retry_states[day] = state
         else:
             state.last_failure_at = now
-            state.next_eligible_at = now + policy.max_run_seconds
+            state.next_eligible_at = now + delay
             state.attempt_count += int(count_attempt)
             state.reason = reason
         logger.info(
             "canonical_retention_retry_scheduled | storage_day=%s attempt_count=%s "
             "retry_after_seconds=%s reason=%s",
-            day, state.attempt_count, policy.max_run_seconds, reason,
+            day, state.attempt_count, delay, reason,
         )
 
     def _clear_retry(self, day):
@@ -171,17 +179,31 @@ class CanonicalFactRetentionExecutor:
                 day, state.attempt_count,
             )
 
-    def _require_archive(self, *, policy, storage_root, action):
+    def _recheck_order_hint(self, reclaimed_day):
+        # Only the earliest later hint might now be unblocked. Gaps in the
+        # queue say nothing about the next authoritative day. Replan as usual.
+        day = min((day for day in self._retry_states if day > reclaimed_day), default=None)
+        hint = self._retry_states.get(day)
+        if hint is None or hint.attempt_count or hint.reason != COLD_RETIREMENT_ORDER_BLOCKER:
+            return
+        now = monotonic()
+        if hint.next_eligible_at > now:
+            # Join behind all due retries, even on an identical clock tick.
+            hint.next_eligible_at = nextafter(now, inf)
+            logger.info("canonical_retention_order_recheck | reclaimed_day=%s storage_day=%s", reclaimed_day, day)
+
+    def _require_archive(self, *, policy, storage_root, action, book_publication=False):
         filesystem = self.repository._filesystem(storage_root)
         blockers = archive_admission_blockers(policy=policy, filesystem=filesystem,
-                                              publication=action in {"seal_partition", "stage_page"})
+                                              publication=book_publication or action in {"seal_partition", "stage_page"},
+                                              book_publication=book_publication)
         if blockers:
             raise RuntimeError(f"canonical_retention_archive_admission_failed: action={action} blockers={blockers}")
 
     def _execute_step(self, *, item, policy, storage_root, check_budget, remaining_seconds,
                       storage_policy_witness=None, prerequisite_commits=None,
                       expected_verification_pages=None, selected_verification_page=None,
-                      expected_manifest_set_hash=None):
+                      expected_manifest_set_hash=None, automatic_cold=False):
         day = date.fromisoformat(item["storage_day"])
         action = item["action"]
         reusable = action in {"stage_page", "verify_page"}
@@ -196,7 +218,8 @@ class CanonicalFactRetentionExecutor:
         if (self._retained_checkpoint_evidence is not None
                 and self._retained_checkpoint_scope != scope):
             self._dispose_retained_checkpoint_evidence(reason="action_or_scope_changed")
-        self._require_archive(policy=policy, storage_root=storage_root, action=action)
+        publishing = (action == "verify_partition" and item.get("book_segments", 0) > item.get("book_verified", 0))
+        self._require_archive(policy=policy, storage_root=storage_root, action=action, book_publication=publishing)
 
         def guard(session, partition):
             check_budget()
@@ -205,7 +228,8 @@ class CanonicalFactRetentionExecutor:
                 current_policy = require_saved_history_policy(session,
                     witness=storage_policy_witness, policy=policy, storage_root=storage_root)
             require_hot_window_elapsed(session, partition, policy=current_policy)
-            self._require_archive(policy=current_policy, storage_root=storage_root, action=action)
+            self._require_archive(policy=current_policy, storage_root=storage_root, action=action,
+                                  book_publication=publishing)
 
         # Reuse only the current run's staging repository. Its one-page buffer
         # avoids repeating hot hydration for each committed prefix interval.
@@ -321,7 +345,8 @@ class CanonicalFactRetentionExecutor:
                         policy.pinned_ranges_statement_timeout_ms, timeout),
                     max_handoff_seconds=policy.max_handoff_seconds,
                     count_statement_timeout_ms=_COUNT_STATEMENT_TIMEOUT_MS,
-                ), remaining_run_seconds=current_remaining_seconds, **stage_options)
+                ), remaining_run_seconds=current_remaining_seconds, retry_handoff_probe=automatic_cold,
+                **stage_options)
             reclaim_scope = ({"expected_page_count": expected_verification_pages,
                               "expected_manifest_set_hash": expected_manifest_set_hash}
                              if expected_manifest_set_hash is not None else {})
@@ -331,7 +356,7 @@ class CanonicalFactRetentionExecutor:
 
     def run(self, *, policy: CanonicalFactRetentionPolicy, storage_root: Path,
             execute: bool = False, after_storage_day: date | None = None, cancelled=None,
-            progress=None):
+            progress=None, _between_pages=None):
         if type(execute) is not bool or (after_storage_day is not None and type(after_storage_day) is not date):
             raise ValueError("canonical_retention_request_invalid")
         witness = None
@@ -350,7 +375,7 @@ class CanonicalFactRetentionExecutor:
             result = self._run(
                 policy=policy, storage_root=storage_root,
                 after_storage_day=after_storage_day, cancelled=cancelled,
-                storage_policy_witness=witness, progress=progress,
+                storage_policy_witness=witness, progress=progress, _between_pages=_between_pages,
             )
             return result
         finally:
@@ -499,7 +524,7 @@ class CanonicalFactRetentionExecutor:
 
     @staticmethod
     def _selected_plan_item(*, plan, storage_day, expected_action, verification_pages=None,
-                            manifest_set_hash=None):
+                            manifest_set_hash=None, report_limit_failure=False):
         matches = [
             item for item in plan["actions"]
             if date.fromisoformat(item["storage_day"]) == storage_day
@@ -511,7 +536,15 @@ class CanonicalFactRetentionExecutor:
                 f"matching_actions={len(matches)}"
             )
         item = matches[0]
-        if item["action"] != expected_action or not item["eligible"]:
+        # Selected executions report known whole-day limit failures in their
+        # outcome. Dry runs, changed pins and other blockers still refuse here.
+        blockers = set(item.get("blockers", []))
+        limit_only = (
+            report_limit_failure and expected_action in {"verify_partition", "reclaim_partition"}
+            and blockers and blockers <= {VERIFICATION_PAGE_BLOCKER, VERIFICATION_OBJECT_BLOCKER,
+                                          VERIFICATION_BYTE_BLOCKER}
+        )
+        if item["action"] != expected_action or (not item["eligible"] and not limit_only):
             raise RuntimeError(
                 "canonical_retention_selected_action_changed: "
                 f"storage_day={storage_day} expected_action={expected_action} "
@@ -576,6 +609,7 @@ class CanonicalFactRetentionExecutor:
         item = self._selected_plan_item(
             plan=plan, storage_day=storage_day, expected_action=expected_action,
             verification_pages=verification_pages, manifest_set_hash=manifest_set_hash,
+            report_limit_failure=True,
         ) if pending else None
         outcomes, status, failure_count = [], "completed", 0
         for page in pending:
@@ -594,7 +628,8 @@ class CanonicalFactRetentionExecutor:
                     outcome["reason"] = outcome.pop("error")
             outcomes.append(outcome)
             if outcome["status"] != _SELECTED_SUCCESS[expected_action]:
-                status, failure_count = outcome["status"], 1
+                status = outcome["status"]
+                failure_count = int(outcome.get("actual_status") != "book_segments_published")
                 break
         finished = monotonic()
         result = {
@@ -646,6 +681,14 @@ class CanonicalFactRetentionExecutor:
         scope = {"action": expected_action, "storage_day": storage_day.isoformat()}
         try:
             check_budget()
+            if not item["eligible"]:
+                # Preserve the selected verifier's page-scope diagnostic without
+                # starting publication, checkpoint work or retirement.
+                blockers = item["blockers"]
+                error = ", ".join(blockers)
+                if expected_action == "verify_partition" and VERIFICATION_PAGE_BLOCKER in blockers:
+                    error = f"canonical_archive_verify_page_scope_invalid: {error}"
+                return {**scope, "status": "failed", "error": error}
             with_pins = {}
             if verification_page is not None:
                 with_pins["selected_verification_page"] = verification_page
@@ -661,6 +704,10 @@ class CanonicalFactRetentionExecutor:
             )
             if outcome.get("status") == _SELECTED_SUCCESS[expected_action]:
                 return {**outcome, **scope}
+            if expected_action == "verify_partition" and outcome.get("status") == "book_segments_published":
+                return {**outcome, **scope, "status": "deferred", "actual_status": outcome["status"],
+                        "reason": "canonical_retention_book_progress",
+                        "prerequisite_commit_count": outcome["segments"]}
             return {
                 **outcome, **scope, "status": "failed", "actual_status": outcome.get("status"),
                 "error": (
@@ -683,7 +730,7 @@ class CanonicalFactRetentionExecutor:
             return {**scope, "status": "failed", "error": str(exc)}
 
     def _run(self, *, policy, storage_root, after_storage_day, cancelled, storage_policy_witness=None,
-             progress=None):
+             progress=None, _between_pages=None):
         started = monotonic()
         deadline = started + policy.max_run_seconds
         cursor = after_storage_day if after_storage_day is not None else self._cursor
@@ -701,15 +748,14 @@ class CanonicalFactRetentionExecutor:
             due = [state for state in self._retry_states.values()
                    if state.next_eligible_at <= started]
             if due:
-                # Finish the one progressing hidden day that blocks all
-                # retirement. For failures service the longest cooled retry.
-                # Sorting only by storage day lets an older failing partition
-                # win every bounded run while later due failures never retry.
-                # The existing cooldown, fresh-plan admission and one selected
-                # retry per run remain unchanged; storage day breaks ties.
-                retry_day = min(due, key=lambda item: (
-                    item.reason not in {"cold_page_admitted", "whole_day_ready"}, item.next_eligible_at, item.storage_day,
-                )).storage_day
+                # Only the oldest due day can earn priority for committed
+                # progress. Otherwise a succession of younger final pages
+                # could indefinitely delay the handoff that unblocks them.
+                oldest_due = min(due, key=lambda item: item.storage_day)
+                if oldest_due.reason in {"cold_page_admitted", "book_segments_published", "whole_day_ready"}:
+                    retry_day = oldest_due.storage_day
+                else:
+                    retry_day = min(due, key=lambda item: (item.next_eligible_at, item.storage_day)).storage_day
                 cursor = retry_day - timedelta(days=1)
             elif cursor is None:
                 # Skip cooling failures while still allowing later work. The
@@ -738,11 +784,11 @@ class CanonicalFactRetentionExecutor:
             check_budget()
             return deadline - monotonic()
 
-        cleanup_timed_out = False
+        cleanup_timeout_phase = None
 
         def prune_one():
-            nonlocal cleanup_timed_out
-            if cleanup_timed_out:
+            nonlocal cleanup_timeout_phase
+            if cleanup_timeout_phase is not None:
                 return False
             # A decision owns bounded independent commits. A cancellation can
             # only roll back the current transaction, never earlier removals.
@@ -774,10 +820,10 @@ class CanonicalFactRetentionExecutor:
                         # The first-ID seek can traverse cold, deleted entries.
                         # The candidate query runs before either writer lock.
                         # At the floor, retry once while those pages may be warm.
-                        retry = (not cleanup_timed_out and phase == "probe"
+                        retry = (cleanup_timeout_phase is None and phase == "probe"
                                  and rows == self._prune_rows == 1
                                  and min(deadline, began + 4) - monotonic() >= 2)
-                        cleanup_timed_out = True
+                        cleanup_timeout_phase = phase
                         self._prune_rows = max(1, rows // 2)
                         if retry:
                             check_budget()
@@ -806,7 +852,7 @@ class CanonicalFactRetentionExecutor:
                     "canonical_cold_identity_cleanup_committed | storage_day=%s removed=%s complete=%s seconds=%.6f",
                     cleanup["storage_day"], cleanup["rows_removed"], cleanup["day_complete"], now - batch_start,
                 )
-                if cleanup_timed_out or cleanup["day_complete"] or now - began >= 4:
+                if cleanup_timeout_phase is not None or cleanup["day_complete"] or now - began >= 4:
                     break
                 # Grow only on a full, fast batch with substantial margin under
                 # the one-second statement cap. Never grow on a lock refusal.
@@ -874,14 +920,15 @@ class CanonicalFactRetentionExecutor:
                     # A changed fresh plan cannot be bypassed. Delay another
                     # attempt and continue unrelated eligible work this run.
                     retry_attempted = True
-                    retirement_order_blocked = COLD_RETIREMENT_ORDER_BLOCKER in retry_plan_item["blockers"]
+                    blockers = retry_plan_item["blockers"]
                     self._schedule_retry(
                         day=retry_day,
-                        reason=COLD_RETIREMENT_ORDER_BLOCKER if retirement_order_blocked else "fresh_plan_not_eligible",
+                        reason=(COLD_RETIREMENT_ORDER_BLOCKER if blockers == [COLD_RETIREMENT_ORDER_BLOCKER]
+                                else "fresh_plan_not_eligible"),
                         policy=policy, now=monotonic(), count_attempt=False,
                     )
                     oldest = plan.get("oldest_header_day")
-                    if not rewound_for_retirement and oldest and retirement_order_blocked:
+                    if not rewound_for_retirement and oldest and COLD_RETIREMENT_ORDER_BLOCKER in blockers:
                         oldest_day = date.fromisoformat(oldest)
                         if cursor is not None and oldest_day <= cursor:
                             # The exact retry scan skipped the day that can
@@ -908,6 +955,20 @@ class CanonicalFactRetentionExecutor:
                 next_day = plan["next_after_storage_day"]
                 cursor = date.fromisoformat(next_day) if next_day else None
                 if cursor is None:
+                    # Only after fresh discovery runs out, spend otherwise
+                    # idle capacity on one day with committed progress. Keep
+                    # the normal due-retry priority and every failure cooldown.
+                    if cold_cleanup and retry_day is None and not retry_attempted and not rewound_for_retirement:
+                        progress_day = min(
+                            (state for state in self._retry_states.values()
+                             if state.reason == "partition_followthrough"),
+                            key=lambda state: (state.next_eligible_at, state.storage_day), default=None,
+                        )
+                        if progress_day is not None:
+                            retry_day = progress_day.storage_day
+                            cursor = retry_day - timedelta(days=1)
+                            remaining_steps += 1  # Fresh plan still required before executing.
+                            continue
                     if cold_cleanup and not prune_attempted:
                         try:
                             if prune_one():
@@ -943,7 +1004,8 @@ class CanonicalFactRetentionExecutor:
                 result = self._execute_step(item=item, policy=policy, storage_root=storage_root,
                                            check_budget=check_budget, remaining_seconds=remaining_run_seconds,
                                            storage_policy_witness=storage_policy_witness,
-                                           prerequisite_commits=prerequisite_commits)
+                                           prerequisite_commits=prerequisite_commits,
+                                           automatic_cold=bool(cold_cleanup))
                 outcomes.append({**result, "action": item["action"], "storage_day": day.isoformat()})
                 observe(stage="step_finished", completed_steps=len(outcomes),
                         storage_day=day.isoformat(), action=item["action"],
@@ -951,7 +1013,7 @@ class CanonicalFactRetentionExecutor:
                 # A later day cannot retire before this one. Put actual
                 # verification progress back behind retries due at visit end.
                 # Only hidden admission and final-page work get priority.
-                if result["status"] == "cold_page_admitted" or (
+                if result["status"] in {"cold_page_admitted", "book_segments_published"} or (
                         cold_cleanup and result["status"] == "page_verified"
                         and item["storage_day"] == plan.get("oldest_header_day")):
                     staged_day, staging_reason = day, result["status"]
@@ -967,6 +1029,8 @@ class CanonicalFactRetentionExecutor:
                 if result["status"] in {"partition_reclaimed", "already_reclaimed"}:
                     cursor = day
                     self._clear_retry(day)
+                    if cold_cleanup and result["status"] == "partition_reclaimed":
+                        self._recheck_order_hint(day)
                     budget_followthrough.pop(day, None)
                     if day == retry_day:
                         retry_followthrough = False
@@ -1012,6 +1076,8 @@ class CanonicalFactRetentionExecutor:
                 self._schedule_retry(
                     day=day, reason=("cold_stage_pressure" if isinstance(exc, ColdStagePressure) else "lifecycle_busy"),
                     policy=policy, now=monotonic(),
+                    handoff_busy=(cold_cleanup and item["action"] == "reclaim_partition"
+                                  and isinstance(exc, ReclamationHandoffBusy)),
                 )
                 if day == retry_day:
                     retry_followthrough = False
@@ -1050,8 +1116,17 @@ class CanonicalFactRetentionExecutor:
                         {"action": item["action"], "storage_day": day.isoformat(),
                          "status": "deferred", "reason": "canonical_retention_relation_busy"}
                     ))
+                    # 55P03 also covers lock timeouts. Only the handoff's
+                    # market SHARE and ACCESS EXCLUSIVE probes qualify. Keep
+                    # placement guards (public or ACCESS SHARE) cooling.
+                    statement = getattr(exc, "statement", None)
                     self._schedule_retry(
                         day=day, reason="relation_busy", policy=policy, now=monotonic(),
+                        handoff_busy=(cold_cleanup and item["action"] == "reclaim_partition"
+                                      and isinstance(statement, str)
+                                      and statement.startswith(("LOCK TABLE ONLY market.", "LOCK TABLE market."))
+                                      and statement.endswith((" IN SHARE MODE NOWAIT",
+                                                              " IN ACCESS EXCLUSIVE MODE NOWAIT"))),
                     )
                     if day == retry_day:
                         retry_followthrough = False
@@ -1070,6 +1145,21 @@ class CanonicalFactRetentionExecutor:
                         retry_followthrough = False
                     logger.exception("canonical_retention_step_failed | storage_day=%s action=%s", day, item["action"])
                 cursor = day
+            else:
+                # Only between successful page transactions. The final page
+                # breaks above for a fresh whole-day visit. Fund one bounded
+                # turn, the next plan and a full statement on the same clock.
+                if (_between_pages and remaining_steps and cold_cleanup and storage_policy_witness
+                        and result["status"] in {"page_acknowledged", "page_verified", "cold_page_admitted"}
+                        # A canceled pre-lock read stops cleanup only. The
+                        # retry may instead have timed out behind a writer fence.
+                        and cleanup_timeout_phase in (None, "probe")
+                        and (retry_day is None or retry_attempted)
+                        and not any(row["status"] in {"failed", "deferred"} for row in outcomes)
+                        and not (cancelled and cancelled())
+                        and deadline - monotonic() >= policy.max_plan_seconds
+                        + 2 * policy.execution_statement_timeout_ms / 1000):
+                    _between_pages(plan, storage_policy_witness)
         if retry_followthrough and retry_day in self._retry_states:
             self._schedule_retry(
                 day=retry_day, reason="partition_followthrough", policy=policy,

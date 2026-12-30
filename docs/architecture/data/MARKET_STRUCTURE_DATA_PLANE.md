@@ -15,6 +15,9 @@ tags:
   - known-at
   - active
 code_paths:
+  - portal/backend/service/market/book_projection.py
+  - src/market_data/book_calculation.py
+  - src/market_data/book_certification.py
   - src/core/storage_mounts.py
   - src/market_data/stream_quality.py
   - src/data_providers/streams
@@ -1535,3 +1538,287 @@ while publication is blocked, then requires complete archive/canonical
 acknowledgement and preserved known-at timing. This does not choose a production
 queue size or admit a move duration. Changing a definition's runtime policy
 changes its generation and requires coordinated lifecycle handling.
+
+## Prospective managed L2 sessions
+
+For a session explicitly bound under [ADR 0086](../decisions/0086-manage-l2-by-session-position.md),
+certify the book against raw evidence, exact ordering, decisions and checkpoint
+continuation. A missing optional feature is neither a source gap nor a recorded
+delivery. Existing tapes and stored versions keep their original commitments.
+
+The existing supervised handoff can describe a retained delivery decision for
+one reviewed predecessor. It keeps all four declared outputs and freezes the
+trade and one-second flow inputs needed for response. Earlier source-only
+reviews keep their original serialized form. A retained binding requires
+the exact reviewed legacy completion. A declaration alone cannot authorize
+a new collector, a fresh legacy boundary or a delivery.
+
+For a bounded delivery decision, `certified_book_spans(delivery=...)` uses
+the session order and exact manifest and prefix boundaries in
+`BookDeliveryRange`. Read after the saved predecessor through the inclusive
+end, including zero-event controls, with the recorded source cutoff, commit
+ceiling and visible interruption hash. A missing certificate stops the
+decision. Never substitute a time-window search or an unbounded session
+replay. Newer arrivals cannot extend the recorded decision.
+
+Pass that same range and the entire reader to `retained_book_features`.
+The existing selector runs once at the recorded computation time. A chunk
+cannot create a revision. A later decision can produce a correction.
+Carry forward the slice beginning immediately before the earliest source
+position with an unfinished second, even if later events have earlier
+effective times. A timer can revisit that slice at a later decision time
+without new arrivals. Only unfinished seconds of that earlier slice remain
+eligible. New input can still correct a closed second. Candidates preserve
+the existing input watermark and do not prove delivery or establish when a
+consumer observed them.
+
+For a retained decision with fresh valid states, use only those states for
+response. Carry and timer replay cannot open a second response decision.
+Read canonical trades and one-second flow for the declared instrument in
+one short snapshot. Use the original two-second margins around the fresh
+states. The response clock is separate from the quote clock. Bind that
+clock, both series, their commit ceilings, row counts and ordered revision
+hashes in the same decision, including an empty input. A retry must recover
+the same revisions even after physical retirement. A late flow cannot fill
+a previously empty selection. Reconcile every eligible flow with its exact
+trades before using the existing directional one-second response formula.
+
+During retained replay keep the full ladder for the latest quote candidate
+per UTC second in each spool. Use the same effective-time and source-position
+ordering as the quote selector. Keep every other valid state in source
+order with its clocks, identity, validity, hash, valuation, midpoint and
+exact ten-basis-point bid and ask notionals. The response formula needs
+only those values. It can still choose any eligible pre-trade, trough or
+post-trade state. A compact input can never supply a quote. Ordinary
+research replay keeps the original full views.
+
+The retained selection budget remains 250,000 ladder entries. Charge every
+retained candidate plus the incoming full view before displacing a winner
+or reducing a losing view. The budget spans the whole decision including
+carry. This bounds retained ladders, not total process memory or cumulative
+levels visited.
+
+For retained responses the finalized spool can straddle its nominal minute.
+Keep the exact interval from two seconds before the earliest fresh state
+through two seconds after the latest, excluding the upper endpoint. The
+provider clock can span more than the local rotation period. Never split
+a decision or truncate its input interval. Ordinary research keeps its
+one-minute response limit.
+
+In the canonical reader, charge at most 50,000 matching revisions per input
+series before ranking, including superseded and invalidated versions.
+Identical hot and cold copies count once. Reject conflicting copies.
+Use the caller’s finite deadline when running inside a controlled job.
+Require that deadline without replacing the caller’s budget. Otherwise
+the combined read attempt gets one canonical statement time allowance.
+A timeout leaves any existing pin unchanged. Physical page sizes, placement
+and elapsed time never become part of that pin.
+
+An original spool can occupy more than 63 UTC seconds when provider
+timestamps advance faster than local delivery. Bound fresh output before
+reservation using one allowance of 376 rows. Charge one BBO and all three
+approved depth bands per distinct occupied UTC second, including open
+seconds. Refuse excess quote work before opening the response snapshot.
+An eligible one-second flow ends after the first fresh state and no later
+than the last. Limit these to 62 before matching trades because each flow
+scans states and trades. Reconcile each bucket with its exact directed trades
+and charge one slot per distinct aggressor side with a quoted notional in
+that bucket. Check the combined allowance before deriving responses. For
+example, 76 occupied seconds leave 72 slots for directional responses.
+Keep the existing carry and ladder budgets and the single transaction for
+quotes and responses.
+
+The last `response_count` IDs in a completed response decision are its
+exact committed response versions, including unchanged versions. The
+receipt does not establish delivery to a consumer.
+
+A receipt owner can supply its own transaction and an empty output list to
+`ingest_market_state_features`. Source registration and the existing per-series
+writes then share that transaction. The list receives exact version IDs in
+canonical write order, including unchanged hot or cold versions. An empty
+selection leaves it empty. Discard the list on rollback. These IDs become
+durable only with the transaction. The caller must pin a unique decision
+before writing and return its saved result on retry. Replaying older feature
+values through the writer after a correction can create a new revision.
+This interface alone records no decision and opens no delivery path.
+
+In isolated qualification, `retain_book_quotes` can pin a verified retained
+range on the registered history volume. A session and decision ordinal
+identify the pin and its single completion. The pin binds the source cut,
+contract, verifier, previous result, candidate hashes and earliest unfinished
+input. Restrict a decision to 256 source spans and 50,000 accepted states.
+After a decision, advance the source, close a due second, or record a newly
+visible interruption. A clock tick alone cannot create a new record.
+
+The feature write and completion commit together under the pin's row lock.
+The pin binds family, series, observation time, key and full canonical row
+hash in writer order. This includes availability and provenance. Store the
+exact IDs in that order, independent of input order. A completed retry
+returns the original receipt even after corrections. To recover the latest
+ordinal, pass `ordinal=None` with no decision. A pending ordinal replays its
+recorded range. An older, uncompleted test pin cannot authorize writes under
+the v2 commitment. A failure before the first pin leaves no accepted decision.
+Database recording times are neither commit visibility nor consumer times.
+
+A new source session can start while earlier quotes are unfinished. The
+source binding closes the old session to appends. In the first successor
+pin transaction, require the same owner and contract, the old final
+certified prefix, any visible interruption and a matching completion with
+no unfinished second. Follow interrupted empty sessions back to the last
+source and bind their marker hashes. A pending write, missed source,
+unseen interruption or clock or commit regression blocks the successor.
+The previous producer must actually finish its remaining decisions.
+Reconnecting never supplies a decision time or closes a second.
+
+The first successor pin names the earlier session and final ordinal and
+binds its receipt hash. The earlier session has no legal next input, marker
+or timer. Exact retries still return the original IDs. A later snapshot in
+the same second can publish a correction without changing the old receipt.
+This component rejects source-only sessions. The dedicated lifecycle
+owner handles retained decisions independently of source capture.
+No collector invokes feature publication for a managed spool.
+
+In isolation, `advance_book_quotes` takes either an explicit retained
+session or a stream definition. After a restart, use the definition. Find
+its unique last binding by predecessor links, independent of timestamps.
+Walk back through sessions without a pin, stopping at the first pinned
+owner or the root. The first pin already checked all earlier handoffs.
+Read only the latest pin and matching completion hash for each owner.
+The number of head reads grows with the unstarted suffix. Missing or
+ambiguous links, cycles and inconsistent bindings found on this walk
+block discovery.
+
+Take one decision for the earliest remaining source. Pending writes, open
+seconds, later spools and unseen interruptions stay with their owner.
+Only interrupted empty predecessors can be skipped. A successor link
+alone never closes a source. Its predecessor can finish already admitted
+source work, but an open predecessor blocks handoff. Discovery reserves
+nothing. The first pin still checks the handoff in its write transaction.
+An explicit session request bypasses discovery only. Neither form grants
+a collector lease or enrolls a live delivery producer.
+
+Use the next original finalized spool in connection and receive order.
+The continuous collector computes response over exactly that spool's fresh
+valid states. Combining adjacent spools could create a response the
+collector would never have calculated. Neither elapsed time alone nor the
+number of certificates ready at a visit defines a decision.
+
+Read the latest pin and completion, next source manifest and certificate,
+applicable interruption and managed series commit ceiling in one PostgreSQL statement.
+The statement start records the source cutoff. A separate clock reading in
+the same statement records the decision time. Both are distinct from
+consumer visibility. A heartbeat can advance the source without raising
+the commit ceiling. Archive reads run after the metadata read ends.
+
+Resume a pending pin first. A later uncertified spool cannot block an
+earlier certified spool. A missing certificate for the next spool blocks
+fresh progress, but a due timer can still close its own earlier certified
+cut. An oversized original decision stops advancement. Never silently
+split it. An unchanged input without a new interruption or a due second
+produces no new receipt.
+
+A session interruption applies at its exact last manifest. Earlier spools
+can finish in order even after that closure commits. A restart can commit
+an interruption detected before an existing pin. Only an exact recorded
+decision may replay the prior absence of a marker for that endpoint. The
+next decision must account for the new marker. Ordinary unpinned replay
+still requires every applicable marker visible by its requested cutoff.
+In isolated qualification, an explicit `publish_source=True` lets this
+caller certify just its next missing original spool. It still resumes a
+pending decision first. A due timer on an earlier certified cut can close
+before the new publication. Default calls still wait for certification.
+
+Require the configured and saved movement gates, authorized archive root,
+capacity reserve and cold directory placement. Even an open day with no
+ordinary Facts has a registered partition from source admission. A missing
+registration stops publication. Take the usual lifecycle and archive day
+fences. Share the partition row with hot inserts while excluding any
+change of day state. Do not seal the day or change its authority.
+
+The [saved movement switch](../persistence/STORAGE_MANAGEMENT.md#one-saved-recent-data-window)
+governs archive and reclaim transactions. For automatic source publication,
+recheck the supervisor's exact saved policy revision and hash under that
+transaction's management lock. A pause blocks admission of further
+automatic turns, including timers and retries. It cannot cancel feature
+ingestion already admitted against certified history. An explicit request
+can still finish that historical decision without moving source data.
+
+Use the same source verifier, immutable object, byte check and certificate
+transaction as normal maintenance. Resample the decision clocks after that
+commit. Stop if a competing decision advanced the head. If the process
+exits between publication and the first pin, the certificate survives
+and the next attempt takes a fresh decision. A committed pin still fixes
+the retry. Whole-day verification reuses the certificate and retains all
+current custody checks.
+
+A single advance may avoid calculating a valid predecessor book twice.
+Before applying the selected spool, keep a private copy within the existing
+ladder limit. In the decision pass, reopen and verify the checkpoint and
+its opening, every accepted body and all mapped raw frames as usual.
+Reuse the calculation once only for the same session, manifest, committed
+certificate, predecessor receipt, state hash and connection epoch. Require
+the same checkpoint evidence and the same ordered segment digests, raw
+object hashes and sequence bounds. Always reconcile the current spool.
+
+Use ordinary replay across a new checkpoint, a duplicate requiring
+historical lookup, a carry, timer, interruption, pending retry or change
+of scope. No book copy or mutable cursor passes to the next decision.
+
+The [existing lifecycle owner](CONTINUOUS_COLLECTOR_RUNTIME.md#retained-delivery-in-isolation)
+can exercise these decisions between committed pages and during the
+ordinary wait in isolation. The dedicated worker requires a reviewed
+handoff and supported receipt storage. Production activation remains
+withheld. Before activation, prove timely progress under
+representative maintenance, including the oldest outstanding owner
+across successive sessions.
+
+Before enabling delivery, the producer must retain the actual decision
+boundaries and delivered BBO and depth revisions, and compute response from
+the exact trade, flow and book inputs available at its decision time.
+Preserve measured availability, late corrections and missing delivery
+intervals. Recover pending delivery after interruption without
+delaying source acknowledgement or claiming that a later reconstruction was
+delivered live. Verify output versions, replay and consumer coverage separately
+from the source certificate.
+
+When a feature names an input book state, resolve ownership from its recorded
+session. For managed sessions the canonical reader checks accepted positions
+in the original hot or retired segment, batching shared inputs. The source
+identity, product contract, position, validity, state and causal clocks must
+agree with the declaration. A missing managed input fails admission without
+falling back to legacy history. Source membership alone grants no delivery
+authority. A pair decision can also require the exact previously registered
+mapping known and effective at its decision time.
+
+An already committed BBO or depth output retains its exact accepted events and
+checkpoint witnesses through the ordinary archive dependency catalog. Charge
+each distinct input segment before decoding. Keep the raw prefix and checkpoint
+checks. Partition verification requires current certified segment and raw bytes
+even for a still-hot source. The final lifecycle fence rechecks immutable
+ownership, membership, certificate and placement against that pass. This adds
+no per-event registry, producer, delivery claim or background worker.
+
+A small recent request can exceed the replay budget on a long source-only
+session before ordinary archive eligibility. An operator can explicitly call
+the market structure repository's `publish_book_calculation_inputs` with the
+exact definition, session, storage root, availability cutoff, commit ceiling
+and a budget of 1–256 segments. This uses the same publication controls and
+commits each verified object separately. Stop after the first certificate
+beyond either ceiling, including a span without accepted events. Leave hot
+authority and all delivery decisions alone. No periodic work is required.
+
+The return value counts publications by that call. Only the subsequent
+read checks readiness. A concurrent publisher or new uncertified tail can
+require another explicit pass at the same cut. Preparation reuses existing
+certificates. Reads still check the ordered chain and reconstruct from the
+applicable checkpoint, so a long gap between checkpoints can be expensive.
+
+Use the frozen dataset service's `prepare_book_calculation` for an explicit
+window, availability cutoff, commit ceiling, valuation contract and requested
+depth bands. The verified source prefix, calculation version, actual computation
+time and value hash travel with the result. The caller may keep that immutable
+output and reopen it through `read_frozen_book_calculation`. A later 15 bp
+calculation never fills an old 5, 10 or 25 bp delivery. Requests outside the
+bounded window require explicit smaller requests. Ordinary historical series
+still use the canonical reader. The execution tape and source replay APIs
+retain their existing responsibilities.

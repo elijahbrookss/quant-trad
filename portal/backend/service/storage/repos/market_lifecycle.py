@@ -171,9 +171,13 @@ class PostgresMarketStorageLifecycleRepository:
         else:
             raise ValueError(f"canonical_book_session_target_invalid: kind={target_kind}")
         return bool(session.execute(text(f"""
-            SELECT EXISTS (SELECT 1 FROM ({scope}) AS scope
+            WITH scope AS ({scope})
+            SELECT EXISTS (SELECT 1 FROM scope
                 JOIN market.fact_book_prefix_chunks AS prefixes
                   ON prefixes.definition_id=scope.definition_id AND prefixes.session_id=scope.session_id)
+                OR EXISTS (SELECT 1 FROM scope
+                JOIN market.book_segment_sessions AS bound
+                  ON bound.session_id=scope.session_id AND bound.definition_id=scope.definition_id)
         """), {"id": target_id}).scalar_one())
 
     @staticmethod
@@ -479,16 +483,29 @@ class PostgresMarketStorageLifecycleRepository:
     def list_compaction_manifests(
         self, *, older_than: datetime, limit: int = 5000
     ) -> list[dict[str, Any]]:
+        from .book_segments import installed
+
         with db.session() as session:
+            # A bound session retains every original for replay. Exclude it
+            # before LIMIT so it cannot crowd out other sessions of the same
+            # definition. Older layouts have no managed session directory.
+            unbound = """
+                      AND NOT EXISTS (
+                          SELECT 1 FROM market.book_segment_sessions AS bound
+                          WHERE bound.session_id = manifests.session_id
+                            AND bound.definition_id = manifests.definition_id
+                      )
+            """ if installed(session) else ""
             rows = session.execute(
                 text(
-                    """
+                    f"""
                     SELECT manifests.*, definitions.provider_product_id,
                            definitions.channels
                     FROM market.raw_archive_manifests AS manifests
                     JOIN market.stream_definitions AS definitions
                       ON definitions.id = manifests.definition_id
                     WHERE manifests.last_received_at < :older_than
+                      {unbound}
                       AND NOT EXISTS (
                           SELECT 1
                           FROM market.raw_archive_compaction_sources AS sources

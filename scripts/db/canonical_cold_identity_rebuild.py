@@ -12,6 +12,7 @@ import re
 from sqlalchemy import text
 
 from core.storage_move_budget import MAX_MIGRATION_SECONDS
+from portal.backend.db.cold_retirement_schema import BOOK_ID_EXPRESSION, book_namespace_validated
 from portal.backend.service.storage.repos.market_lifecycle import _LIFECYCLE_LOCK_NAME
 from scripts.db import fact_header_v2_online_proof as online
 
@@ -97,14 +98,20 @@ def _source_registry(conn, oid):
         ("ck_market_fact_identity_key", "CHECK (((observation_key)::text <> ''::text))", True, False),
         ("ck_market_fact_identity_revision", "CHECK ((revision > 0))", True, False),
     ]
-    if check_rows != expected:
+    reserved = ("ck_fact_identities_reserved_book_id", f"CHECK ({BOOK_ID_EXPRESSION})", True, False)
+    # A pre-book registry has only the two original checks. Once the namespace
+    # is reserved on locators or sessions can bind, it is mandatory here too.
+    if check_rows != [reserved, *expected] and (
+        check_rows != expected or _oid(conn, "market.book_segment_sessions") is not None
+        or book_namespace_validated(conn, "cold_fact_locators") is not None
+    ):
         raise RuntimeError("cold_identity_unreviewed_check_constraints")
     if conn.scalar(text("""
         SELECT EXISTS (SELECT FROM pg_publication_rel WHERE prrelid=:oid)
             OR EXISTS (SELECT FROM pg_publication WHERE puballtables)
     """), {"oid": oid}):
         raise RuntimeError("cold_identity_logical_replication_unreviewed")
-    return metadata
+    return {**metadata, "checks": check_rows}
 
 
 def _index_groups(conn, oid, *, staged=False, promoted=False):
@@ -402,6 +409,8 @@ def swap_identity_suffix(conn, *, expected_database: str, cutoff: date,
         raise RuntimeError("cold_identity_source_payload_prefix_still_present")
     metadata = _source_registry(conn, old_oid)
     stage_metadata = _source_registry(conn, new_oid)
+    if stage_metadata["checks"] != metadata["checks"]:
+        raise RuntimeError("cold_identity_staged_check_constraints_changed")
     guards = _verify_guards(conn, old_oid)
     expected_indexes = _index_groups(conn, old_oid)
     expected_indexes[_DAY_INDEX] = expected_indexes["uq_market_fact_identity_day"]
@@ -438,7 +447,8 @@ def swap_identity_suffix(conn, *, expected_database: str, cutoff: date,
         raise RuntimeError("cold_identity_promoted_contract_mismatch")
     if _RETAINED_PARENT in bindings:
         _assert_retained_parent(conn, expected_retired_legacy_oid)
-    _source_registry(conn, new_oid)
+    if _source_registry(conn, new_oid)["checks"] != metadata["checks"]:
+        raise RuntimeError("cold_identity_promoted_contract_mismatch")
     _assert_no_external_dependencies(conn, old_oid)
     conn.exec_driver_sql(f"""
         CREATE TABLE {_SWAP_RECEIPT} (

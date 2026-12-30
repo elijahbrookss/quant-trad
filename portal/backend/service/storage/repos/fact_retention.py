@@ -25,13 +25,17 @@ from .fact_archival import (
 from .fact_reclamation import unproven_reclamation_fact_types
 
 
-def archive_admission_blockers(*, policy, filesystem, publication=True):
+def archive_admission_blockers(*, policy, filesystem, publication=True, book_publication=False):
     if filesystem["status"] != "available":
         return ["archive_mount_unavailable"]
     blockers = ["archive_mount_read_only"] if filesystem["read_only"] else []
     if not publication:
         return blockers
-    reserve = 4 * policy.max_page_logical_bytes
+    largest = policy.max_page_logical_bytes
+    if book_publication:
+        from market_data.book_segments import MAX_BYTES
+        largest = max(largest, MAX_BYTES)
+    reserve = 4 * largest
     if filesystem["available_bytes"] < policy.archive_min_free_bytes:
         blockers.append("archive_free_reserve_reached")
     elif filesystem["available_bytes"] < policy.archive_min_free_bytes + reserve:
@@ -61,7 +65,11 @@ FACT_STORAGE_FAMILIES_SQL = """
         ) AS next_family
         WHERE families.ordinal < 257
     )
-    SELECT fact_type FROM families ORDER BY fact_type
+    SELECT fact_type FROM families
+    UNION SELECT 'market.l2_book' WHERE EXISTS (
+        SELECT FROM market.book_segments WHERE storage_day=:day
+    )
+    ORDER BY fact_type LIMIT 257
 """
 
 RETENTION_SIZE_INVENTORY_QUERY = text("""
@@ -77,6 +85,9 @@ RETENTION_PARTITION_TREE_QUERY = text("""
     LIMIT :limit
 """)
 COLD_RETIREMENT_ORDER_BLOCKER = "cold_fact_retirement_requires_oldest_day"
+VERIFICATION_PAGE_BLOCKER = "canonical_archive_partition_page_budget_exceeded"
+VERIFICATION_OBJECT_BLOCKER = "archive_verification_object_budget_exceeded"
+VERIFICATION_BYTE_BLOCKER = "archive_verification_byte_budget_exceeded"
 _COLD_RETIREMENT_ORDER_QUERY = text("""
     SELECT (SELECT storage_day FROM market.fact_header_partitions ORDER BY storage_day LIMIT 1)
                AS oldest_header_day,
@@ -103,6 +114,7 @@ RETENTION_PHYSICAL_CHILDREN_QUERY = text("""
 """)
 RETENTION_PAGE_COUNTS_QUERY = text("""
     SELECT count(*) AS page_count,coalesce(sum(pages.row_count),0) AS archived_rows,
+           coalesce(sum(pages.byte_count),0) AS canonical_page_bytes,
            count(receipts.manifest_id) AS verified_page_count
     FROM market.fact_archive_manifests AS pages
     LEFT JOIN market.fact_archive_verifications AS receipts
@@ -172,23 +184,43 @@ class PostgresCanonicalFactRetentionRepository:
             by_name = {row["relname"]: int(row["bytes"]) for row in physical}
             if set(by_name) != {fact_partition_name(row["storage_day"]) for row in partitions}:
                 raise RuntimeError("canonical_retention_inventory_changed: progress and physical partitions disagree; retry and inspect cutover if persistent")
-            sizes["hot_payload_bytes"] = sum(by_name.values())
+            from .book_segments import body_relation
+            bodies = {row.relname: int(row.size) for row in query(text("""
+                SELECT c.relname,pg_total_relation_size(c.oid) AS size
+                FROM pg_inherits h JOIN pg_class c ON h.inhrelid=c.oid
+                WHERE h.inhparent=to_regclass('market.book_segment_bodies') LIMIT :bound
+            """), {"bound": policy.max_inventory_partitions+1})}
+            sizes["hot_payload_bytes"] = sum(by_name.values()) + sum(bodies.values())
             sizes["hot_partition_count"] = len(partitions)
             for row in partitions:
-                row["hot_payload_bytes"] = by_name[fact_partition_name(row["storage_day"])]
+                name = body_relation(row["storage_day"]).split(".")[1]
+                row["managed_book"] = name in bodies
+                row["hot_payload_bytes"] = by_name[fact_partition_name(row["storage_day"])] + bodies.pop(name, 0)
+            if bodies:
+                raise RuntimeError("canonical_retention_book_partition_unowned")
             candidates = [row for row in partitions
                           if after_storage_day is None or row["storage_day"] > after_storage_day]
             deferred = len(candidates) > policy.max_candidate_partitions
             candidates = candidates[:policy.max_candidate_partitions]
+            from ...market.book_projection import VERIFIER_VERSION as book_version
             for row in candidates:
                 row["fact_types"] = list(query(
                     text(FACT_STORAGE_FAMILIES_SQL), {"day": row["storage_day"]}
                 ).scalars())
-                if len(row["fact_types"]) > 256:
-                    raise RuntimeError(f"canonical_retention_family_budget_exceeded: storage_day={row['storage_day']}")
                 row.update(query(RETENTION_PAGE_COUNTS_QUERY, {
                     "day": row["storage_day"], "version": FACT_ARCHIVE_VERIFIER_VERSION,
                 }).mappings().one())
+                if row["managed_book"]:
+                    if row["state"] in {"sealed","verified"} and row["archived_rows"] == row["expected_rows"]:
+                        row.update(query(text("""
+                            SELECT count(*) AS spans, COALESCE(sum(s.byte_count),0) AS span_bytes,
+                                   count(c.manifest_id) AS certified
+                            FROM market.book_segments s
+                            LEFT JOIN market.book_segment_certificates c ON c.manifest_id=s.manifest_id
+                              AND c.digest=s.digest AND c.verifier_version=:v WHERE s.storage_day=:day
+                        """), {"v": book_version, "day": row["storage_day"]}).mappings().one())
+                if len(row["fact_types"]) > 256:
+                    raise RuntimeError(f"canonical_retention_family_budget_exceeded: storage_day={row['storage_day']}")
             return {**sizes, "partitions": candidates, "cold_layout": cold_layout,
                     "next_after_storage_day": candidates[-1]["storage_day"] if deferred else None}
 
@@ -252,18 +284,36 @@ class PostgresCanonicalFactRetentionRepository:
                 if row["archived_rows"] != row["expected_rows"]:
                     raise RuntimeError(f"canonical_retention_progress_invalid: storage_day={day} verified source coverage disagrees")
                 stale = (row["verified_page_count"] != row["page_count"]
-                         or (row["page_count"] == 0 and row["manifest_set_hash"] != _partition_manifest_set_hash(day, 0, [])))
+                         or row.get("certified", 0) != row.get("spans", 0)
+                         or (row["page_count"] == 0 and not row.get("managed_book")
+                             and row["manifest_set_hash"] != _partition_manifest_set_hash(day, 0, [])))
                 action = "restart_verification" if stale else "reclaim_partition"
             else:
                 raise RuntimeError(f"canonical_retention_progress_invalid: storage_day={day} state={row['state']}")
+            # Unique manifest object keys give a cheap, exact lower bound.
+            # Never count the same raw/checkpoint dependency per reference.
+            # Passing this screen does not qualify the actual dependency set.
+            page_bytes = int(row.get("canonical_page_bytes", 0))
+            if action in {"verify_partition", "reclaim_partition"}:
+                if row["page_count"] > policy.max_verification_pages:
+                    blockers.append(VERIFICATION_PAGE_BLOCKER)
+                if row["page_count"] + row.get("spans", 0) > policy.max_verification_objects:
+                    blockers.append(VERIFICATION_OBJECT_BLOCKER)
+                if page_bytes + row.get("span_bytes", 0) > policy.max_verification_bytes:
+                    blockers.append(VERIFICATION_BYTE_BLOCKER)
             if action == "reclaim_partition" and (
                     legacy_header_present or (oldest_header_day is not None and day > oldest_header_day)):
                 blockers.append(COLD_RETIREMENT_ORDER_BLOCKER)
             # Lack of HDD headroom blocks publication, not byte-preserving
             # reclamation of an already verified copy. Every action still
             # requires an available writable archive mount before execution.
-            blockers.extend(item for item in archive_blockers if action in {"seal_partition", "stage_page"}
-                            or item in {"archive_mount_unavailable", "archive_mount_read_only"})
+            publishing_book = (action == "verify_partition" and row.get("spans", 0) > row.get("certified", 0))
+            if publishing_book:
+                blockers.extend(archive_admission_blockers(
+                    policy=policy, filesystem=filesystem, book_publication=True))
+            else:
+                blockers.extend(item for item in archive_blockers if action in {"seal_partition", "stage_page"}
+                                or item in {"archive_mount_unavailable", "archive_mount_read_only"})
             actions.append({
                 "action": action, "storage_day": day.isoformat(), "state": row["state"],
                 "fact_types": row["fact_types"], "unproven_fact_types": unsupported,
@@ -275,6 +325,9 @@ class PostgresCanonicalFactRetentionRepository:
                 "expected_rows": row["expected_rows"], "archived_rows": int(row["archived_rows"]),
                 "page_count": int(row["page_count"]), "verified_page_count": int(row["verified_page_count"]),
                 "manifest_set_hash": row.get("manifest_set_hash"),
+                "canonical_page_bytes": page_bytes,
+                "book_segments": row.get("spans", 0), "book_verified": row.get("certified", 0),
+                "book_bytes": int(row.get("span_bytes", 0)),
             })
         if hot_pressure:
             actions.sort(key=lambda row: (row["action"] != "reclaim_partition", not row["eligible"], row["storage_day"]))

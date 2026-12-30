@@ -5,7 +5,7 @@ import json
 import random
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, Rounded, localcontext
 from pathlib import Path
 
 import pytest
@@ -28,6 +28,9 @@ from market_data.order_book import (
     L2Mutation,
     L2ProductContract,
     Level2BookReconstructor,
+    _LevelText,
+    _canonical_decimal,
+    book_state_hash,
     checkpoint_canonical_rows,
     translate_coinbase_l2_event,
 )
@@ -161,6 +164,104 @@ def test_snapshot_and_absolute_update_are_atomic() -> None:
     assert result.batch.unknown_zero_delete_count == 1
     assert [item.classification for item in result.quality] == ["unknown_zero_delete"]
     assert result.validity_versions == ()
+
+
+def test_book_decimal_text_keeps_fixed_point_zero_and_context_traps() -> None:
+    with localcontext() as context:
+        context.prec = 4
+        context.traps[Rounded] = True
+        assert _canonical_decimal(Decimal("-0E-12")) == "0"
+        assert _canonical_decimal(Decimal("1E+3")) == "1000"
+        assert _canonical_decimal(Decimal("1.20E-9")) == "0.0000000012"
+        assert _canonical_decimal(Decimal("1.2")) == "1.2"
+        # The same numerical value with extra places still signals rounding.
+        with pytest.raises(Rounded):
+            _canonical_decimal(Decimal("1.2000"))
+
+
+def test_adjacent_levels_preserve_decimal_signals_and_exact_scale() -> None:
+    with localcontext() as context:
+        context.prec = 4
+        context.traps[Rounded] = False
+        context.clear_flags()
+        levels = _LevelText()
+        price, size = Decimal("9.87654"), Decimal("1")
+        bids = ((price, size),)
+        assert levels.render(bids, ())[0] == [("9.877", "1")]
+        assert context.flags[Rounded]
+        context.clear_flags()
+        levels.render(bids, ())
+        assert context.flags[Rounded]
+        context.traps[Rounded] = True
+        with pytest.raises(Rounded):
+            levels.render(bids, ())
+        context.prec = 6
+        assert levels.render(bids, ())[0] == [("9.87654", "1")]
+        with pytest.raises(Rounded):
+            levels.render(((price, Decimal("1.000000")),), ())
+
+
+def test_adjacent_levels_match_fresh_hash_across_price_shifts_and_reopen() -> None:
+    reducer = Level2BookReconstructor(series_id=1, contract=_contract())
+    opening = [(BookSide.BID, "99", "10"), (BookSide.ASK, "102", "5")]
+    for sequence, updates in enumerate((
+        opening, [(BookSide.BID, "98", "8")],
+        [(BookSide.BID, "98", "0"), (BookSide.ASK, "102", "7")],
+        opening,
+    ), start=1):
+        event = _event(
+            event_type=L2EventType.SNAPSHOT if updates is opening else L2EventType.UPDATE,
+            receive_ordinal=sequence, sequence_num=sequence, updates=updates,
+        )
+        step = reducer.process(event)
+        assert step.accepted
+        assert step.state.state_hash == book_state_hash(
+            contract=reducer.contract, position=event.position,
+            ordering_assurance=reducer.ordering_assurance, bids=reducer.bids, asks=reducer.asks,
+        )
+
+
+def test_snapshot_and_later_checkpoint_reproduce_v1_levels_and_hashes() -> None:
+    reducer = Level2BookReconstructor(series_id=1, contract=_contract())
+    opening = reducer.process(_snapshot())
+    updated = reducer.process(_event(
+        event_type=L2EventType.UPDATE,
+        receive_ordinal=301,
+        sequence_num=2,
+        updates=[
+            (BookSide.BID, "99", "12"),
+            (BookSide.ASK, "102", "0"),
+            (BookSide.ASK, "103", "5"),
+            (BookSide.BID, "95", "0"),
+        ],
+    ))
+
+    # Pinned v1 values include the source position and the original unsorted
+    # snapshot. A later update cannot mutate the opening view or checkpoint.
+    assert opening.state.bids == ((Decimal(98), Decimal(20)), (Decimal(99), Decimal(10)))
+    assert opening.snapshot.bids == opening.state.bids
+    assert opening.snapshot.asks == opening.state.asks
+    assert updated.batch.before_state_hash == opening.state.state_hash
+    assert updated.batch.after_state_hash == updated.state.state_hash
+    for result, expected_hash, expected_fingerprint in (
+        (opening, "eab74ac3bde2f0154728d88aaf5209c72dbec9d7d93632ed11346285795747a7",
+         "31351747d71de7e1e8ce6d57e4b1f37da2384467d0cbdb6b42c5a2c6e9b620ba"),
+        (updated, "8209b724a62de5d4199fda7fb1600908c5f19df7b8386e1940d0d920aa91b4a2",
+         "12532d8f1e7318435a325648573f5f941a479c623c04d55b612a1f91b7558de5"),
+    ):
+        state = result.state
+        checkpoint, = result.checkpoints
+        assert state.bids == checkpoint.bids
+        assert state.asks == checkpoint.asks
+        assert state.state_hash == checkpoint.state_hash == expected_hash
+        assert checkpoint.content_fingerprint == expected_fingerprint
+        assert book_state_hash(
+            contract=reducer.contract,
+            position=state.source_position,
+            ordering_assurance=reducer.ordering_assurance,
+            bids=dict(reversed(state.bids)),
+            asks=dict(reversed(state.asks)),
+        ) == expected_hash
 
 
 def test_update_before_snapshot_is_suppressed_without_claiming_validity() -> None:

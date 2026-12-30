@@ -15,7 +15,7 @@ from core.storage_mounts import (StorageMountError, require_configured_archive_m
                                  require_configured_working_mount)
 from .observability import BackendObserver
 
-from .storage.repos.capacity import record_database_capacity_snapshot
+from .storage.repos.capacity import STORAGE_WORKER_PHASES, record_database_capacity_snapshot
 
 logger = logging.getLogger(__name__)
 _SETTINGS = get_settings().observability
@@ -44,7 +44,7 @@ def _observe_storage_snapshot(snapshot):
             "storage_snapshot_complete": snapshot.get("state") == "ready" and not snapshot.get("partial"),
             "storage_backlog_rows_available": snapshot.get("backlog_rows") is not None,
             "storage_admitted_revisions_available": False,
-            "storage_worker_phase_known": snapshot.get("worker_phase") in {"canonical_retention", "local_recovery", "history_movement"},
+            "storage_worker_phase_known": snapshot.get("worker_phase") in STORAGE_WORKER_PHASES,
         }.items():
             _STORAGE_OBSERVER.gauge(name, int(value), **labels)
     except Exception as exc:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 import uuid
 from collections import defaultdict
@@ -11,6 +12,7 @@ from typing import Any, Mapping
 from sqlalchemy import text
 
 from core.execution_control import execution_checkpoint
+from market_data.canonical_storage import record_to_storage_row
 from market_data.collector_operations import (
     CollectorAction,
     CollectorDesiredState,
@@ -20,6 +22,7 @@ from market_data.collector_operations import (
 from market_data.structure import MARKET_TRADE_FACT_VERSION, build_trade_coverage_interval_id
 
 from ....db import db
+from . import book_segments
 from .cold_history import _manifest, cold_layout_active, cold_page_is_visible
 from .fact_storage import canonical_fact_storage_repository
 from .market_lifecycle import market_storage_lifecycle_repository
@@ -194,16 +197,8 @@ def _hot_fact_ids(session, identities):
     return found
 
 
-def _merge_cold_telemetry(session, hot, series_ids):
-    bounds = session.execute(text(f"""
-        SELECT bounds.series_id, max(bounds.last_active_observation_at) AS last_observation_time,
-               max(bounds.last_active_accepted_at) AS last_accepted_at
-        FROM market.cold_fact_page_series AS bounds
-        JOIN market.cold_fact_pages AS page ON page.id=bounds.page_id
-        WHERE bounds.series_id=ANY(:series_ids) AND {cold_page_is_visible("page")}
-        GROUP BY bounds.series_id
-    """), {"series_ids": series_ids}).mappings()
-    telemetry = {row["series_id"]: dict(row) for row in hot}
+def _merge_bounds(current, bounds):
+    telemetry = {row["series_id"]: dict(row) for row in current}
     for row in bounds:
         state = telemetry.setdefault(row["series_id"], {
             "series_id": row["series_id"], "last_observation_time": None,
@@ -212,11 +207,24 @@ def _merge_cold_telemetry(session, hot, series_ids):
         })
         for name in ("last_observation_time", "last_accepted_at"):
             state[name] = max((value for value in (state[name], row[name]) if value is not None), default=None)
+    return telemetry
+
+
+def _merge_cold_telemetry(session, hot, series_ids, *, budget=None):
+    bounds = session.execute(text(f"""
+        SELECT bounds.series_id, max(bounds.last_active_observation_at) AS last_observation_time,
+               max(bounds.last_active_accepted_at) AS last_accepted_at
+        FROM market.cold_fact_page_series AS bounds
+        JOIN market.cold_fact_pages AS page ON page.id=bounds.page_id
+        WHERE bounds.series_id=ANY(:series_ids) AND {cold_page_is_visible("page")}
+        GROUP BY bounds.series_id
+    """), {"series_ids": series_ids}).mappings()
+    telemetry = _merge_bounds(hot, bounds)
     now = session.execute(text("SELECT transaction_timestamp()")).scalar_one()
     since_minute = now - timedelta(minutes=1)
     since_five = now - timedelta(minutes=5)
     cold = canonical_fact_storage_repository.cold_history(session)
-    budget = _CollectorReadBudget()
+    budget = budget or _CollectorReadBudget()
     for _, manifest in _collector_pages(session, series_ids=series_ids, accepted_at=since_five):
         budget.admit(manifest)
         page = cold.reader.read_page(manifest)
@@ -264,14 +272,14 @@ def _hot_keys(session, series_id, keys):
     return result
 
 
-def _merge_cold_recent(session, hot_rows, series_ids, limit):
+def _merge_cold_recent(session, hot_rows, series_ids, limit, *, budget=None):
     cold = canonical_fact_storage_repository.cold_history(session)
     series = dict(session.execute(text("""
         SELECT id, instrument_id FROM market.series WHERE id=ANY(:series_ids)
     """), {"series_ids": series_ids}).all())
     top = {row["id"]: row for row in hot_rows}
     threshold = min((row["accepted_at"] for row in hot_rows), default=None) if len(top) >= limit else None
-    budget = _CollectorReadBudget()
+    budget = budget or _CollectorReadBudget()
     for last_accepted, manifest in _collector_pages(session, series_ids=series_ids, accepted_at=threshold):
         if threshold is not None and last_accepted < threshold:
             break
@@ -305,6 +313,86 @@ def _merge_cold_recent(session, hot_rows, series_ids, limit):
         if len(best) >= limit:
             threshold = best[-1]["accepted_at"]
     return sorted(top.values(), key=lambda row: (row["accepted_at"], row["market_commit_seq"]), reverse=True)[:limit]
+
+
+def _book_segment(session, row, budget):
+    execution_checkpoint()
+    budget.admit(row)
+    segment = book_segments.committed_segment(
+        session, manifest_id=row.manifest_id, reader=True,
+        store_factory=canonical_fact_storage_repository.object_store_factory,
+    )
+    if segment is None:
+        raise RuntimeError("collector_book_segment_missing")
+    return segment
+
+
+def _merge_book_telemetry(session, current, series_ids, budget):
+    # Observation, acceptance and arrival order can disagree. Seek each clock
+    # independently, including sessions whose latest span has no accepted event.
+    params = {"series_ids": series_ids}
+    bounds = session.execute(text("""
+        SELECT w.series_id, obs.last_observation_time, accepted.last_accepted_at
+        FROM unnest(CAST(:series_ids AS bigint[])) w(series_id)
+        CROSS JOIN LATERAL (
+            SELECT last_accepted_at FROM market.book_segments
+            WHERE series_id=w.series_id AND last_accepted_at IS NOT NULL
+            ORDER BY last_accepted_at DESC LIMIT 1
+        ) accepted
+        CROSS JOIN LATERAL (
+            SELECT last_observation_at AS last_observation_time FROM market.book_segments
+            WHERE series_id=w.series_id AND last_observation_at IS NOT NULL
+            ORDER BY last_observation_at DESC LIMIT 1
+        ) obs
+    """), params).mappings()
+    telemetry = _merge_bounds(current, bounds)
+    spans = session.execute(text("""
+        SELECT series_id, manifest_id, byte_count, cardinality(members) AS row_count,
+               first_accepted_at, last_accepted_at, transaction_timestamp() AS observed_at
+        FROM market.book_segments
+        WHERE series_id=ANY(:series_ids) AND last_accepted_at >= now() - interval '5 minutes'
+    """), params)
+    for row in spans:
+        state = telemetry[row.series_id]
+        accepted = None
+        for minutes, field in ((1, "accepted_last_minute"), (5, "accepted_last_five_minutes")):
+            cutoff = row.observed_at - timedelta(minutes=minutes)
+            if row.first_accepted_at >= cutoff:
+                state[field] += row.row_count
+            elif row.last_accepted_at >= cutoff:
+                # Read only windows that cut through a segment, once per span.
+                if accepted is None:
+                    accepted = [r.fact.accepted_at for r in _book_segment(session, row, budget).records]
+                state[field] += sum(at >= cutoff for at in accepted)
+    return telemetry.values()
+
+
+def _merge_book_recent(session, current, series_ids, limit, budget):
+    # One extra candidate forces a clear budget failure if even the last
+    # possible span still ties the threshold. Positions have one revision.
+    spans = session.execute(text("""
+        SELECT series.instrument_id, span.* FROM market.series series
+        CROSS JOIN LATERAL (
+            SELECT manifest_id, byte_count, cardinality(members) AS row_count, last_accepted_at
+            FROM market.book_segments
+            WHERE series_id=series.id AND last_accepted_at IS NOT NULL
+            ORDER BY last_accepted_at DESC LIMIT :candidates
+        ) span
+        WHERE series.id=ANY(:series_ids)
+        ORDER BY span.last_accepted_at DESC LIMIT :candidates
+    """), {"series_ids": series_ids, "candidates": _COLD_COLLECTOR_MAX_PAGES + 1})
+    top = list(current)
+    for row in spans:
+        if len(top) == limit and row.last_accepted_at < top[-1]["accepted_at"]:
+            break
+        segment = _book_segment(session, row, budget)
+        for record in heapq.nlargest(limit, segment.records,
+                                     key=lambda r: (r.fact.accepted_at, r.market_commit_seq)):
+            candidate = record_to_storage_row(record, series_dimensions=segment.dimensions)
+            top.append(_cold_recent_row(candidate, row.instrument_id))
+        top.sort(key=lambda r: (r["accepted_at"], r["market_commit_seq"]), reverse=True)
+        del top[limit:]
+    return top
 
 
 class PostgresCollectorOperationsRepository:
@@ -589,8 +677,11 @@ class PostgresCollectorOperationsRepository:
                 text(FACT_SERIES_TELEMETRY_SQL),
                 {"series_ids": normalized_ids},
             ).mappings().all()
+            budget = _CollectorReadBudget()
+            if book_segments.installed(session):
+                rows = _merge_book_telemetry(session, rows, normalized_ids, budget)
             if cold_layout_active(session):
-                rows = list(_merge_cold_telemetry(session, rows, normalized_ids))
+                rows = _merge_cold_telemetry(session, rows, normalized_ids, budget=budget)
         return {int(row["series_id"]): _public_row(row) for row in rows}
 
     def continuous_stream_telemetry(
@@ -708,8 +799,11 @@ class PostgresCollectorOperationsRepository:
             payloads = canonical_fact_storage_repository.read_rows_by_ids(session, [row["id"] for row in rows])
             rows = [{**row, **{name: payloads[row["id"]][name] for name in ("payload", "provenance", "quality")}}
                     for row in rows]
+            budget = _CollectorReadBudget()
+            if book_segments.installed(session):
+                rows = _merge_book_recent(session, rows, normalized_ids, bounded_limit, budget)
             if cold_layout_active(session):
-                rows = _merge_cold_recent(session, rows, normalized_ids, bounded_limit)
+                rows = _merge_cold_recent(session, rows, normalized_ids, bounded_limit, budget=budget)
         return [_public_row(row) for row in rows]
 
     def list_gap_evidence(

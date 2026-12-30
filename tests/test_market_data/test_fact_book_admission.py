@@ -71,6 +71,59 @@ def test_source_admission_binds_all_causal_revisions_not_latest_aliases(monkeypa
             admission.resolve_book_source_revisions(SimpleNamespace(execute=execute), **args)
 
 
+def test_empty_cold_book_lookups_are_scoped_to_one_call_and_exact_key(monkeypatch):
+    rows = {"first": _source("first"), "other": _source("other"), "next": _source("next")}
+    rows["other"]["series_id"] = 2
+    rows["next"]["observation_key"] = "definition:session:0:4:0"
+    rows["next"]["provenance"]["_qt_l2_evidence"]["receive_ordinal"] = 4
+    requests = []
+    for root, identity in (("z", "first"), ("b", "other"), ("x", "next"), ("a", "first")):
+        source = rows[identity]
+        requests.append({
+            "root_id": root, "position": source["provenance"]["_qt_l2_evidence"],
+            "series_id": source["series_id"], "state_hash": "state",
+            "validity_interval_id": "interval", "commit_seq": 11 if root == "a" else 10,
+            "known_at": BASE,
+        })
+    calls = []
+    cold_ids = ()
+
+    def lookup(_session, *, series_id, key, max_candidates):
+        calls.append((series_id, key, max_candidates))
+        return cold_ids if (series_id, key) == (1, rows["first"]["observation_key"]) else ()
+
+    catalog = SimpleNamespace(key_candidate_ids=lookup)
+    monkeypatch.setattr(admission, "_cold_enabled", lambda _: True)
+    monkeypatch.setattr(admission.PostgresCanonicalFactStorageRepository, "cold_history", lambda *_: catalog)
+    monkeypatch.setattr(admission, "record_from_storage_row", lambda row: None)
+    monkeypatch.setattr(admission, "read_canonical_dependency_rows",
+                        lambda _, ids, **kw: {key: rows[key] for key in ids})
+    hot = [("a", "first"), ("b", "other"), ("x", "next"), ("z", "first")]
+    session = SimpleNamespace(execute=lambda *_: SimpleNamespace(all=lambda: hot))
+
+    def resolve():
+        return admission.resolve_book_position_revisions(
+            session, requests=requests, object_store=None, max_rows=6, max_logical_bytes=1024,
+        )
+
+    _, selected = resolve()
+    assert selected == {root: [identity] for root, identity in hot}
+    first, second = rows["first"]["observation_key"], rows["next"]["observation_key"]
+    assert calls == [(1, first, 2), (2, first, 2), (1, second, 2)]
+
+    # A retry can see a newly visible page. Positive probes still run and
+    # consume the remaining candidate allowance per root, before clock checks.
+    calls.clear()
+    cold_ids = ("later",)
+    rows["later"] = {**_source("later"), "market_commit_seq": 11}
+    _, selected = resolve()
+    assert calls == [(1, first, 2), (2, first, 1), (1, second, 1), (1, first, 1)]
+    assert selected["z"] == ["first"]
+    assert selected["a"] == ["first", "later"]
+    rows["later"]["known_at"] += timedelta(microseconds=1)
+    assert resolve()[1]["a"] == ["first"]
+
+
 @pytest.mark.parametrize("mode", ["valid", "missing_validity", "validity_scope", "validity_position", "version",
                                  "missing_product", "product_scope", "unit", "bound_checkpoint_missing"])
 def test_book_metadata_fails_closed_without_mutable_stream_config(mode):

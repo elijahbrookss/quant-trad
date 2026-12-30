@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from sqlalchemy import (
     BigInteger,
+    ARRAY, LargeBinary,
     Boolean,
     CheckConstraint,
     Column,
@@ -183,6 +184,7 @@ class MarketFactIdentityRecord(Base):
 
     __tablename__ = "fact_identities"
     __table_args__ = (
+        CheckConstraint("left(id,5) <> 'l2p1_'", name="ck_fact_identities_reserved_book_id"),
         UniqueConstraint("id", "storage_day", name="uq_market_fact_identity_day"),
         UniqueConstraint("series_id", "observation_key", "revision",
                          name="uq_market_fact_identity_revision"),
@@ -1894,3 +1896,105 @@ __all__ = [
     "MarketStreamSessionEventRecord",
     "MarketTradeIdentityRecord",
 ]
+
+
+class BookSegmentSessionRecord(Base):
+    """Permanent namespace reservation. Ownership still comes from the stream lease."""
+
+    __tablename__ = "book_segment_sessions"
+    __table_args__ = (
+        UniqueConstraint("definition_id", "predecessor"),
+        Index("uq_book_segment_first", "definition_id", unique=True,
+              postgresql_where=text("predecessor IS NULL")),
+        CheckConstraint("session_id ~ '^mss_[0-9a-f]{32}$'"),
+        CheckConstraint("session_id IS DISTINCT FROM predecessor"),
+        CheckConstraint("legacy_completion_id IS NULL OR predecessor IS NULL"),
+        {"schema": MARKET_DATA_SCHEMA},
+    )
+    session_id = Column(String(36), primary_key=True)
+    definition_id = Column(String(64), ForeignKey("market.stream_definitions.id"), nullable=False)
+    series_id = Column(BigInteger, ForeignKey("market.series.id"), nullable=False)
+    source_id = Column(BigInteger, ForeignKey("market.sources.id"), nullable=False)
+    predecessor = Column(String(64))
+    legacy_completion_id = Column(String(128), ForeignKey("market.stream_session_events.id"), unique=True)
+    contract = Column(JSONB, nullable=False)
+    bound_at = Column(DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()"))
+
+
+class BookSegmentRecord(Base):
+    """Exact accepted subset and search bounds shared by both placements."""
+
+    __tablename__ = "book_segments"
+    __table_args__ = (
+        UniqueConstraint("session_id", "connection_epoch", "first_receive_ordinal"),
+        Index("ix_book_segment_series_time", "series_id", "last_observation_at"),
+        Index("ix_book_segment_series_accepted", "series_id", "last_accepted_at",
+              postgresql_where=text("last_accepted_at IS NOT NULL")),
+        Index("ix_book_segment_day", "storage_day", "manifest_id"),
+        Index("ix_book_segment_highwater", "series_id", "max_commit_seq"),
+        CheckConstraint("connection_epoch >= 0 AND first_receive_ordinal > 0 AND "
+                        "last_receive_ordinal >= first_receive_ordinal AND "
+                        "last_receive_ordinal - first_receive_ordinal < 50000"),
+        CheckConstraint("(max_commit_seq=0 AND first_accepted_at IS NULL AND last_accepted_at IS NULL) "
+                        "OR (max_commit_seq>0 AND first_accepted_at IS NOT NULL AND last_accepted_at IS NOT NULL "
+                        "AND first_accepted_at<=last_accepted_at)"),
+        CheckConstraint("logical_byte_count > 0 AND logical_byte_count <= 67108864"),
+        CheckConstraint("byte_count > 0 AND byte_count <= 67108864 AND "
+                        "cardinality(members) <= 50000 AND "
+                        "((max_commit_seq=0) = (cardinality(members)=0))"),
+        {"schema": MARKET_DATA_SCHEMA},
+    )
+    manifest_id = Column(String(128), ForeignKey("market.raw_archive_manifests.id"), primary_key=True)
+    session_id = Column(String(36), ForeignKey("market.book_segment_sessions.session_id"), nullable=False)
+    series_id = Column(BigInteger, ForeignKey("market.series.id"), nullable=False)
+    connection_epoch = Column(Integer, nullable=False)
+    first_receive_ordinal = Column(BigInteger, nullable=False)
+    last_receive_ordinal = Column(BigInteger, nullable=False)
+    storage_day = Column(Date, nullable=False)
+    first_observation_at = Column(DateTime(timezone=True))
+    last_observation_at = Column(DateTime(timezone=True))
+    first_accepted_at = Column(DateTime(timezone=True))
+    last_accepted_at = Column(DateTime(timezone=True))
+    max_commit_seq = Column(BigInteger, nullable=False)
+    members = Column(ARRAY(BigInteger), nullable=False)
+    digest = Column(String(64), nullable=False)
+    logical_byte_count = Column(Integer, nullable=False)
+    byte_count = Column(Integer, nullable=False)
+    terminal = Column(Boolean, nullable=False)
+
+
+class BookSegmentBodyRecord(Base):
+    """Only these accepted bytes retire. The immutable directory remains searchable."""
+
+    __tablename__ = "book_segment_bodies"
+    __table_args__ = ({"schema": MARKET_DATA_SCHEMA, "postgresql_partition_by": "RANGE (storage_day)"},)
+    storage_day = Column(Date, primary_key=True)
+    manifest_id = Column(String(128), ForeignKey("market.book_segments.manifest_id"), primary_key=True)
+    body = Column(LargeBinary, nullable=False)
+
+
+class BookSegmentCertificateRecord(Base):
+    """A verified source result remains tied to exact accepted bytes and replay rules."""
+
+    __tablename__ = "book_segment_certificates"
+    __table_args__ = {"schema": MARKET_DATA_SCHEMA}
+    manifest_id = Column(String(128), ForeignKey("market.book_segments.manifest_id"), primary_key=True)
+    verifier_version = Column(Text, primary_key=True)
+    digest = Column(String(64), nullable=False)
+    receipt = Column(JSONB, nullable=False)
+
+
+class BookQuoteDecisionRecord(Base):
+    """One immutable pin and at most one atomic result per bounded L2 decision."""
+
+    __tablename__ = "book_quote_decisions"
+    __table_args__ = (
+        CheckConstraint("ordinal > 0 AND jsonb_typeof(evidence) = 'object'"),
+        {"schema": MARKET_DATA_SCHEMA},
+    )
+    session_id = Column(String(36), ForeignKey("market.book_segment_sessions.session_id"), primary_key=True)
+    ordinal = Column(BigInteger, primary_key=True)
+    completed = Column(Boolean, primary_key=True)
+    manifest_id = Column(String(128), ForeignKey("market.book_segments.manifest_id"), nullable=False)
+    evidence = Column(JSONB, nullable=False)
+    recorded_at = Column(DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()"))

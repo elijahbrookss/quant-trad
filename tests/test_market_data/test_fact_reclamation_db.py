@@ -109,21 +109,13 @@ def test_actual_reclamation_keeps_pinned_history_and_returns_space(storage, tmp_
     assert any(record.revision == 3 for record in _read(storage))
 
 
-def test_cold_daily_retirement_publishes_and_prunes_exactly(storage, tmp_path, monkeypatch):
-    from market_data.archive_verification import ArchiveVerificationBatch, ArchiveVerificationLimits
-    from portal.backend.service.storage.repos.fact_dependencies import read_checkpoint_dependency_rows
+def _configure_cold_day(storage, tmp_path):
     from portal.backend.db.cold_history_models import (
         Base, COLD_HISTORY_LAYOUT_VERSION, COLD_TABLE_NAMES,
     )
     from portal.backend.db.cold_retirement_schema import prepare_cold_dependency_bindings
-    from portal.backend.service.storage.repos.cold_retirement import prune_oldest_retired_identities
     from tests.test_market_data.test_canonical_cold_activate_db import _configure_fixture_catalog
 
-    day, archive, reclaimer = _prepare(storage, tmp_path, monkeypatch)
-    request = DatasetSeriesRequest(storage.series_id, BASE - timedelta(days=1), BASE + timedelta(days=1))
-    frozen = storage.repo.freeze_dataset([request])
-    before = storage.repo.read_dataset_fact_revisions(dataset_id=frozen.dataset_id, series_id=storage.series_id)
-    identities = [record.fact_version_id for record in before]
     with storage.database.session() as session:
         for table in Base.metadata.sorted_tables:
             if table.schema != "market" or table.name not in COLD_TABLE_NAMES:
@@ -137,6 +129,114 @@ def test_cold_daily_retirement_publishes_and_prunes_exactly(storage, tmp_path, m
         prepare_cold_dependency_bindings(session.connection())
         session.execute(text("UPDATE market.fact_storage_state SET layout_version=:layout"),
                         {"layout": COLD_HISTORY_LAYOUT_VERSION})
+
+
+@pytest.mark.parametrize("case, probes, pauses, failure", [
+    ("released", 2, 1, None),
+    ("released_late", 3, 2, None),
+    ("held", 3, 2, "canonical_reclaim_lifecycle_busy"),
+    ("changed", 2, 1, "cold_fact_locator_history_tablespace_required"),
+    ("changed_late", 3, 2, "cold_fact_locator_history_tablespace_required"),
+    ("cancelled", 1, 1, "worker stopped"),
+    ("cancelled_on_second", 2, 1, "worker stopped"),
+    ("cancelled_second_pause", 2, 2, "worker stopped"),
+    ("cancelled_on_third", 3, 2, "worker stopped"),
+    ("expired", 1, 1, "canonical_reclaim_handoff_budget_exceeded"),
+    ("short", 1, 0, "canonical_reclaim_lifecycle_busy"),
+    ("short_run", 2, 1, "canonical_reclaim_lifecycle_busy"),
+    ("short_handoff", 2, 1, "canonical_reclaim_lifecycle_busy"),
+    ("short_after_pause", 2, 2, "canonical_reclaim_lifecycle_busy"),
+    ("no_run_clock", 2, 1, "canonical_reclaim_lifecycle_busy"),
+    ("manual", 1, 0, "canonical_reclaim_lifecycle_busy"),
+    ("unknown", 1, 0, "canonical_reclaim_lifecycle_probe_invalid"),
+    ("unknown_on_second", 2, 1, "canonical_reclaim_lifecycle_probe_invalid"),
+])
+def test_automatic_cold_handoff_reprobes_only_a_clean_refusal(
+    storage, tmp_path, monkeypatch, case, probes, pauses, failure,
+):
+    from portal.backend.service.market.canonical_retention import CanonicalRetentionStopRequested
+
+    day, archive, reclaimer = _prepare(storage, tmp_path, monkeypatch)
+    _configure_cold_day(storage, tmp_path)
+    args = dict(eligible_before=storage.today, execute=True)
+    assert reclaimer.reclaim_partition(day, **args)["status"] == "cold_page_admitted"
+
+    attempts, delays = [], []
+
+    def observe(conn, cursor, sql, params, context, many):
+        if "pg_try_advisory_xact_lock(" in sql and fact_reclamation._LIFECYCLE_LOCK_NAME in params.values():
+            attempts.append(conn)
+            if case == "unknown" or (case == "unknown_on_second" and len(attempts) == 2):
+                return "SELECT NULL::boolean", {}
+        return sql, params
+
+    def pause(seconds):
+        assert len(attempts) == len(delays) + 1 and attempts[-1].closed
+        delays.append(seconds)
+        if case in {"released", "changed", "cancelled_on_second"} or (
+            len(delays) == 2 and case in {"released_late", "changed_late", "cancelled_on_third"}
+        ):
+            if case.startswith("changed"):
+                holder.execute(text("UPDATE public.portal_storage_targets SET state='disabled' WHERE id='activation-fixture'"))
+            holder.commit()
+
+    def check_budget():
+        if ((delays and case == "cancelled") or (len(attempts) == 2 and case == "cancelled_on_second")
+                or (len(delays) == 2 and case == "cancelled_second_pause")
+                or (len(attempts) == 3 and case == "cancelled_on_third")):
+            raise CanonicalRetentionStopRequested("worker stopped")
+
+    def monotonic():
+        if delays and case == "expired":
+            return 15
+        if len(attempts) == 2 and case == "short_handoff":
+            return 6.01
+        return sum(delays)
+
+    def remaining_run():
+        if (attempts and case == "short") or (len(attempts) == 2 and case == "short_run"):
+            return 3.99
+        if len(delays) == 2 and case == "short_after_pause":
+            return 0.99
+        return 600 - sum(delays)
+
+    archive.check_budget = check_budget
+    monkeypatch.setattr(fact_reclamation, "sleep", pause)
+    monkeypatch.setattr(fact_reclamation, "monotonic", monotonic)
+    reclaimer = PostgresCanonicalFactReclamationRepository(
+        archive_repository=archive, enabled=True, retry_handoff_probe=case != "manual",
+        remaining_run_seconds=None if case == "no_run_clock" else remaining_run,
+    )
+    with storage.database.session() as holder:
+        holder.execute(text("SELECT pg_advisory_xact_lock_shared(hashtextextended(:name,0))"),
+                       {"name": fact_reclamation._LIFECYCLE_LOCK_NAME})
+        event.listen(storage.database._engine, "before_cursor_execute", observe, retval=True)
+        try:
+            if failure:
+                expected = CanonicalRetentionStopRequested if case.startswith("cancelled") else RuntimeError
+                with pytest.raises(expected, match=failure):
+                    reclaimer.reclaim_partition(day, **args)
+            else:
+                assert reclaimer.reclaim_partition(day, **args)["status"] == "partition_reclaimed"
+        finally:
+            event.remove(storage.database._engine, "before_cursor_execute", observe)
+    assert len(attempts) == probes
+    assert delays == [3.0] * pauses
+    state = _physical(storage, day)
+    assert state["hot_rows"] == state["header_rows"] == (3 if failure else 0)
+
+
+def test_cold_daily_retirement_publishes_and_prunes_exactly(storage, tmp_path, monkeypatch):
+    from market_data.archive_verification import ArchiveVerificationBatch, ArchiveVerificationLimits
+    from portal.backend.service.storage.repos.fact_dependencies import read_checkpoint_dependency_rows
+    from portal.backend.service.storage.repos.cold_retirement import prune_oldest_retired_identities
+
+    day, archive, reclaimer = _prepare(storage, tmp_path, monkeypatch)
+    request = DatasetSeriesRequest(storage.series_id, BASE - timedelta(days=1), BASE + timedelta(days=1))
+    frozen = storage.repo.freeze_dataset([request])
+    before = storage.repo.read_dataset_fact_revisions(dataset_id=frozen.dataset_id, series_id=storage.series_id)
+    identities = [record.fact_version_id for record in before]
+    _configure_cold_day(storage, tmp_path)
     cold_storage = market_data.canonical_fact_storage_repository
     with storage.database.session() as session:
         session.execute(text("UPDATE public.portal_storage_targets SET roles='[]' WHERE id='activation-fixture'"))
@@ -153,7 +253,7 @@ def test_cold_daily_retirement_publishes_and_prunes_exactly(storage, tmp_path, m
             cold_storage.cold_history(session).placement_claims(
                 session, identities, expected_staged_days=dict.fromkeys(identities, day),
             )
-    with pytest.raises(RuntimeError, match="archive_verification_byte_budget_exceeded"):
+    with pytest.raises(RuntimeError, match="archive_verification_byte_budget_exceeded: bytes_at_least="):
         reclaimer.reclaim_partition(day, eligible_before=storage.today, execute=True,
                                     verification_limits=ArchiveVerificationLimits(max_bytes=1))
     assert _physical(storage, day)["header_rows"] == len(identities)

@@ -211,6 +211,33 @@ def test_selected_verification_uses_one_exact_page_scope_without_updating_policy
     ), 2)
 
 
+@pytest.mark.parametrize("action", ["verify_partition", "reclaim_partition"])
+def test_selected_budget_refusal_stops_before_book_publication_or_retirement(tmp_path, monkeypatch, action):
+    reclaim = action == "reclaim_partition"
+    blockers = ["archive_verification_object_budget_exceeded", "archive_verification_byte_budget_exceeded"]
+    item = dict(_item(action, eligible=False), page_count=int(reclaim), manifest_set_hash="a" * 64,
+                book_segments=2, book_verified=2 if reclaim else 0, blockers=blockers)
+    executor, _ = _executor([_plan([item])])
+    monkeypatch.setattr(executor, "_execute_step", lambda **_: pytest.fail("blocked before any archive work"))
+    request = dict(policy=CanonicalFactRetentionPolicy(execution_enabled=True, max_verification_objects=1,
+                                                       max_verification_bytes=1),
+                   storage_root=tmp_path, storage_day=DAY, expected_action=action)
+    if reclaim:
+        request.update(verification_pages=1, manifest_set_hash="a" * 64)
+        with pytest.raises(RuntimeError, match="selected_manifest_set_changed"):
+            executor.run_selected(**(request | {"manifest_set_hash": "b" * 64}), execute=True)
+    with pytest.raises(RuntimeError, match="selected_action_changed"):
+        executor.run_selected(**request)
+    result = executor.run_selected(**request, execute=True)
+    assert result["status"] == "failed" and result["failure_count"] == 1
+    assert result["prerequisite_commit_count"] == 0 and not item["eligible"]
+    outcome, = result["outcomes"]
+    assert all(reason in outcome["error"] for reason in blockers)
+    blockers.append("cold_fact_retirement_requires_oldest_day" if reclaim else "archive_free_reserve_reached")
+    with pytest.raises(RuntimeError, match="selected_action_changed"):
+        executor.run_selected(**request, execute=True)
+
+
 def test_selected_action_never_uses_retry_schedule_or_runs_a_second_step(tmp_path, monkeypatch):
     executor, calls = _executor([_plan([_item("stage_page")]), _plan([_item("reclaim_partition")])])
     executor._retry_states[DAY] = module._RetryState(DAY, 0, 0, 0, 7, "old failure")
@@ -1511,3 +1538,193 @@ def test_only_progressing_hidden_page_resumes_on_next_normal_tick(tmp_path, monk
     assert calls[-1]["after_storage_day"] == DAY - timedelta(days=1)
     assert second["failure_count"] == 1
     assert second["retry_schedule"][0]["next_eligible_in_seconds"] == policy.max_run_seconds
+
+
+def test_selected_book_progress_does_not_claim_whole_day_success(tmp_path, monkeypatch):
+    executor, _ = _executor([_plan([{**_item("verify_partition"), "page_count": 0}])])
+    monkeypatch.setattr(executor, "_execute_step", lambda **_: {"status": "book_segments_published", "segments": 64})
+    result = executor.run_selected(policy=CanonicalFactRetentionPolicy(execution_enabled=True),
+                                   storage_root=tmp_path, storage_day=DAY, expected_action="verify_partition",
+                                   execute=True)
+    assert result["status"] == "deferred"
+    assert result["failure_count"] == 0
+    assert result["prerequisite_commit_count"] == 64
+
+
+def _scoped_pages(monkeypatch, item):
+    plans = [dict(_plan([item]), cold_layout=True)]
+    worker, plans_seen = _executor(plans)
+    worker.use_saved_history_policy = True
+    worker.repository.database = object()
+    monkeypatch.setattr(module, "saved_canonical_policy", lambda db, **kw: (kw["policy"], {"revision": 1}))
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", lambda db, **kw: None)
+    return worker, plans_seen
+
+
+def test_between_pages_charges_turn_to_original_wall_and_leaves_next_statement(tmp_path, monkeypatch):
+    item = dict(_item(), archived_rows=0, expected_rows=12)
+    worker, plans_seen = _scoped_pages(monkeypatch, item)
+    clock = [0]
+    remaining = []
+    turns = []
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+
+    def commit(**kw):
+        remaining.append(kw["remaining_seconds"]())
+        clock[0] += [465, 60, 10, 4][len(remaining) - 1]
+        return {"status": "page_acknowledged", "row_count": 1}
+
+    def turn(plan, witness):
+        assert plan["cold_layout"] and witness == {"revision": 1}
+        turns.append((len(plans_seen), clock[0]))
+        # At exactly 135 seconds left there is capacity for one 60s turn,
+        # a fresh 15s plan and one full 60s statement.
+        clock[0] += 60
+
+    monkeypatch.setattr(worker, "_execute_step", commit)
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_run_seconds=600,
+        max_plan_seconds=15, execution_statement_timeout_ms=60_000, max_steps_per_run=4)
+    result = worker.run(policy=policy, storage_root=tmp_path, execute=True, _between_pages=turn)
+    assert turns == [(1, 465)] and remaining == [600, 75, 15, 5]
+    assert result["elapsed_seconds"] == 599 and result["stop_reason"] == "step_budget"
+    assert len(plans_seen) == len(result["outcomes"]) == 4
+
+
+@pytest.mark.parametrize("status,final", [
+    ("page_verified", False), ("cold_page_admitted", False),
+    ("page_verified", True), ("cold_page_admitted", True),
+    ("book_segments_published", True), ("partition_sealed", True),
+])
+def test_only_partial_verification_and_staging_share_the_visit(tmp_path, monkeypatch, status, final):
+    action = {"page_verified": "verify_page", "partition_sealed": "seal_partition"}.get(status, "verify_partition")
+    item = dict(_item(action), page_count=2, verified_page_count=int(final))
+    worker, plans_seen = _scoped_pages(monkeypatch, item)
+    turns = []
+    monkeypatch.setattr(worker, "_execute_step", lambda **kw: dict(status=status, last_hidden_page=final))
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_run_seconds=600, max_steps_per_run=2)
+    result = worker.run(policy=policy, storage_root=tmp_path, execute=True,
+        _between_pages=lambda *a: turns.append(len(plans_seen)))
+    assert turns == ([] if final else [1])
+    if final and status in {"cold_page_admitted", "page_verified"}:
+        assert len(plans_seen) == 1 and result["retry_schedule"][0]["reason"] == "whole_day_ready"
+
+
+def test_stop_between_pages_keeps_committed_authority(tmp_path, monkeypatch):
+    worker, plans_seen = _scoped_pages(monkeypatch, dict(_item(), archived_rows=0, expected_rows=4))
+    monkeypatch.setattr(worker, "_execute_step", lambda **kw: dict(status="page_acknowledged", row_count=1))
+    turns = []
+    result = worker.run(policy=CanonicalFactRetentionPolicy(execution_enabled=True, max_run_seconds=600),
+        storage_root=tmp_path, execute=True, cancelled=lambda: bool(turns),
+        _between_pages=lambda *a: turns.append(len(plans_seen)))
+    assert len(plans_seen) == 1 and turns == [1]
+    assert len(result["outcomes"]) == 1 and result["outcomes"][0]["status"] == "page_acknowledged"
+    assert result["failure_count"] == 0 and result["stop_reason"] == "stop_requested"
+
+
+@pytest.mark.parametrize("error,status", [
+    (RuntimeError("fault"), "failed"),
+    (module.MarketStorageLifecycleBusyError("busy"), "deferred"),
+])
+def test_prior_failure_or_deferral_preserves_retry_and_precludes_delivery(tmp_path, monkeypatch, error, status):
+    worker, _ = _scoped_pages(monkeypatch, dict(_item(), archived_rows=0, expected_rows=4))
+    next_day = DAY + timedelta(days=1)
+
+    def plan(**kw):
+        day = DAY if kw["after_storage_day"] is None else next_day
+        return dict(_plan([dict(_item(day=day), archived_rows=0, expected_rows=4)]), cold_layout=True)
+
+    def step(**kw):
+        if kw["item"]["storage_day"] == DAY.isoformat():
+            raise error
+        return dict(status="page_acknowledged", row_count=1)
+
+    monkeypatch.setattr(worker.repository, "plan", plan)
+    monkeypatch.setattr(worker, "_execute_step", step)
+    result = worker.run(policy=CanonicalFactRetentionPolicy(execution_enabled=True, max_run_seconds=600,
+        max_steps_per_run=3), storage_root=tmp_path, execute=True,
+        _between_pages=lambda *a: pytest.fail("service after a failed or deferred page"))
+    assert [item["status"] for item in result["outcomes"]] == [status, "page_acknowledged", "page_acknowledged"]
+    assert any(item["storage_day"] == DAY.isoformat() for item in result["retry_schedule"])
+
+
+@pytest.mark.parametrize("miss", ["lifecycle_busy", "55P03", "57014"])
+def test_cleanup_lock_miss_keeps_turn_and_next_cleanup_but_statement_timeout_yields(
+    tmp_path, monkeypatch, miss,
+):
+    worker, _ = _scoped_pages(monkeypatch, dict(_item(), archived_rows=0, expected_rows=4))
+    events = []
+
+    def prune(db, **kw):
+        events.append("cleanup")
+        if len(events) > 1:
+            return dict(status="cold_identity_pruned", storage_day=DAY.isoformat(), rows_removed=1, day_complete=True)
+        if miss == "lifecycle_busy":
+            raise module.MarketStorageLifecycleBusyError("cold_fact_identity_prune_lifecycle_busy")
+        error = RuntimeError(miss)
+        reason = "canceling statement due to statement timeout" if miss == "57014" else "could not obtain lock"
+        error.orig = SimpleNamespace(pgcode=miss, diag=SimpleNamespace(message_primary=reason))
+        raise error
+
+    def page(**kw):
+        events.append("page")
+        return dict(status="page_acknowledged", row_count=1)
+
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", prune)
+    monkeypatch.setattr(worker, "_execute_step", page)
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_run_seconds=600, max_steps_per_run=2)
+    result = worker.run(policy=policy, storage_root=tmp_path, execute=True,
+                        _between_pages=lambda *a: events.append("turn"))
+    assert events == (["cleanup", "page", "page"] if miss == "57014" else ["cleanup", "page", "turn", "cleanup"])
+    assert result["failure_count"] == 0
+
+
+@pytest.mark.parametrize("retry", [
+    "larger", "probe", "empty", "positive", "busy", "55P03", "confirm", "delete", "fence",
+])
+def test_committed_pages_keep_turns_after_prelock_timeout_unless_retry_times_out_past_probe(tmp_path, monkeypatch, retry):
+    from sqlalchemy.exc import OperationalError
+
+    from portal.backend.service.storage.repos.cold_retirement import _FIRST_REMAINING_ID, _prune_candidates
+
+    worker, _ = _scoped_pages(monkeypatch, dict(_item(), archived_rows=0, expected_rows=10))
+    events = []
+    success = retry in ("empty", "positive")
+    worker._prune_rows = 2 if retry == "larger" else 1
+
+    def timeout(statement, params):
+        cause = RuntimeError()
+        cause.pgcode = "57014"
+        cause.diag = SimpleNamespace(message_primary="canceling statement due to statement timeout")
+        raise OperationalError(str(statement), params, cause)
+
+    def prune(db, *, max_rows, deadline):
+        events.append("probe")
+        assert max_rows == worker._prune_rows and len(events) <= 2
+        if len(events) == 1 or retry == "probe":
+            _prune_candidates(SimpleNamespace(execute=timeout), DAY, max_rows)
+        if retry == "busy":
+            raise module.MarketStorageLifecycleBusyError("cold_fact_identity_prune_lifecycle_busy")
+        if retry == "55P03":
+            cause = RuntimeError("lock unavailable")
+            cause.pgcode = "55P03"
+            raise OperationalError("SELECT locked", {}, cause)
+        if success:
+            return dict(status="cold_identity_pruned", storage_day=DAY.isoformat(),
+                        rows_removed=int(retry == "positive"), day_complete=retry == "empty")
+        timeout({"confirm": _FIRST_REMAINING_ID, "delete": "DELETE FROM market.fact_identities",
+                 "fence": "SELECT pg_try_advisory_xact_lock(1)"}[retry], {})
+
+    def page(**kwargs):
+        events.append("page")
+        return {"status": "page_acknowledged", "row_count": 1}
+
+    monkeypatch.setattr(module, "prune_oldest_retired_identities", prune)
+    monkeypatch.setattr(worker, "_execute_step", page)
+    policy = CanonicalFactRetentionPolicy(execution_enabled=True, max_run_seconds=600,
+                                         max_steps_per_run=3 + int(success))
+    result = worker.run(policy=policy, storage_root=tmp_path, execute=True,
+                        _between_pages=lambda *args: events.append("turn"))
+    attempts = 1 if retry == "larger" else 2
+    expected = ["page"] * 3 if retry in ("confirm", "delete", "fence") else ["page", "turn", "page", "turn", "page"]
+    assert events == ["probe"] * attempts + expected
+    assert worker._prune_rows == 1 and result["failure_count"] == 0

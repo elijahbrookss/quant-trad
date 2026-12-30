@@ -44,7 +44,8 @@ def run(*, settings, stop: threading.Event) -> int:
         raise RuntimeError("storage_maintenance_database_timeout")
     worker_id = f"storage-maintenance:{socket.gethostname()}:{os.getpid()}"
     supervisor = MarketStorageLifecycleSupervisor(policy=settings.market_data_lifecycle,
-        owner_id=worker_id, storage_root=DEFAULT_STORAGE_ROOT, **runners)
+        owner_id=worker_id, storage_root=DEFAULT_STORAGE_ROOT,
+        retained_definitions=runners["service"].market_repository.retained_book_definitions(), **runners)
     market_collection_repo.register_worker(worker_id=worker_id,
         worker_role="market_storage_maintenance", worker_version="storage_maintenance.v1",
         ttl_seconds=_TTL_SECONDS, state="starting",

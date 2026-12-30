@@ -20,6 +20,7 @@ from market_data.archive import (
     FilesystemRawArchiveObjectStore,
     publish_compacted_raw_archives,
 )
+from core.execution_control import ExecutionCancelledError, ExecutionControl, controlled_execution
 from core.market_storage_lifecycle import (
     MARKET_STORAGE_LIFECYCLE_POLICY_VERSION,
     MarketStorageLifecyclePolicy,
@@ -37,9 +38,10 @@ from ..storage.repos.market_structure import (
     market_structure_repository,
 )
 from ..storage.repos.fact_retention import canonical_fact_retention_repository
-from .market_structure_service import DEFAULT_STORAGE_ROOT
+from ..storage_management import StorageConflict
+from .market_structure_service import DEFAULT_STORAGE_ROOT, MarketStructureService
 from .canonical_retention import CanonicalFactRetentionExecutor
-from ..storage.history_policy import saved_canonical_policy
+from ..storage.history_policy import require_saved_history_policy, saved_canonical_policy
 
 
 logger = logging.getLogger(__name__)
@@ -177,6 +179,7 @@ class MarketStorageLifecycleService:
         canonical_after_storage_day: date | None = None,
         cancelled=None,
         progress=None,
+        _between_pages=None,
     ) -> dict[str, Any]:
         policy = self._canonical_policy(policy, storage_root)
         requested_execute = bool(execute)
@@ -254,12 +257,16 @@ class MarketStorageLifecycleService:
         # The archive owner takes a SHARED raw-evidence fence and the reclaimer
         # later tries an EXCLUSIVE handoff. Never invoke either while the raw
         # lifecycle connection above still owns its exclusive session lock.
+        # A busy admission applied no raw actions. Like an idle turn, a turn
+        # earned by a later page takes its own admission and shared fences.
         canonical_run = {"status": "disabled", "outcomes": [], "failure_count": 0}
         if policy.canonical_retention.execution_enabled:
             canonical_run = self.canonical_executor.run(
                 policy=policy.canonical_retention, storage_root=storage_root, execute=True,
                 after_storage_day=canonical_after_storage_day,
                 cancelled=cancelled, progress=progress,
+                **({"_between_pages": _between_pages} if _between_pages
+                   and not any(row.get("status") == "failed" for row in outcomes) else {}),
             )
             outcomes.extend(canonical_run["outcomes"])
         failures = [item for item in outcomes if item.get("status") == "failed"]
@@ -830,6 +837,7 @@ class MarketStorageLifecycleSupervisor:
         owner_id: Optional[str] = None,
         recovery_runner=None,
         history_runner=None,
+        retained_definitions: tuple[str, ...] = (),
     ) -> None:
         for name,runner in (("recovery",recovery_runner),("history",history_runner)):
             if runner is not None and not callable(runner):
@@ -839,6 +847,20 @@ class MarketStorageLifecycleSupervisor:
         self._enabled = policy.enabled or recovery_runner is not None or history_runner is not None
         self.policy = policy
         self.service = service or MarketStorageLifecycleService()
+        # The dedicated worker discovers this fixed scope at startup. It
+        # cannot authorize a transition or change delivery declarations.
+        if (not isinstance(retained_definitions, tuple)
+                or any(not isinstance(d, str) or not 1 <= len(d) <= 64 or d != d.strip()
+                       or not d.isprintable() for d in retained_definitions)
+                or len(set(retained_definitions)) != len(retained_definitions)):
+            raise ValueError("market_storage_retained_definitions_invalid")
+        if retained_definitions and not (policy.enabled and policy.execution_enabled
+                and policy.canonical_retention.execution_enabled and self.service.use_saved_history_policy
+                and self.service.canonical_executor.use_saved_history_policy):
+            raise ValueError("market_storage_retained_admission_required")
+        self._retained_definitions = retained_definitions
+        self._retained_index = 0
+        self._retained_failures: dict[str, str] = {}
         self.storage_root = Path(storage_root)
         self.owner_id = str(owner_id or f"market-lifecycle:{socket.gethostname()}")
         self._stop = threading.Event()
@@ -881,9 +903,12 @@ class MarketStorageLifecycleSupervisor:
             return dict(self._snapshot)
 
     def run_once(self) -> dict[str, Any]:
+        if self._retained_definitions and threading.current_thread() is not self._thread:
+            raise MarketStorageLifecycleBusyError("market_storage_lifecycle_owner_busy")
         with self._snapshot_lock:
             if self._snapshot["state"] in {"starting", "disabled"}:
                 self._snapshot["state"] = "running"
+        self._retained_failures.clear()
         phase_results = {}
         phase_durations = {}
         failure = None
@@ -916,6 +941,7 @@ class MarketStorageLifecycleSupervisor:
                     execute=self.policy.execution_enabled,
                     owner_id=self.owner_id,
                     cancelled=self._stop.is_set, progress=retention_progress,
+                    **({"_between_pages": self._between_pages} if self._retained_definitions else {}),
                 )
         except MarketStorageLifecycleBusyError:
             if not followups:
@@ -1004,6 +1030,11 @@ class MarketStorageLifecycleSupervisor:
                           "duration_seconds": phase_durations[key],
                           "outcome": dict(outcome)},
                 }
+        if self._retained_failures:
+            # Keep the canonical result and its day retry state independent.
+            result["status"] = "degraded"
+            result["failure_count"] += len(self._retained_failures)
+            failure = failure or next(iter(self._retained_failures.values()))
         with self._snapshot_lock:
             self._snapshot = {
                 "state": "degraded" if failure or result["failure_count"] else "running",
@@ -1048,12 +1079,115 @@ class MarketStorageLifecycleSupervisor:
                     json.dumps(value, sort_keys=True, allow_nan=False))
         return value
 
+    @staticmethod
+    def _retained_plan_admitted(plan):
+        return (plan.get("execution_enabled") is True and plan.get("cold_layout") is True
+                and plan.get("execution_available") is True
+                and plan.get("pressure", {}).get("archive_write_blockers") == [])
+
+    def _retained_witness(self, result):
+        # Independent follow-ups may have degraded the aggregate status. Only
+        # the actual raw and canonical visit establishes this opportunity.
+        canonical = result.get("canonical_retention", {})
+        plan = canonical.get("plan") or {}
+        # "blocked" also covers older-day ordering, even when every
+        # publication resource is available. Never override a write blocker.
+        if (canonical.get("status") not in ("bounded", "scan_complete", "no_eligible_work", "blocked")
+                or canonical.get("failure_count") != 0 or not self._retained_plan_admitted(plan)
+                or any(outcome["status"] == "failed" for outcome in result.get("outcomes", ()))):
+            return None
+        return canonical.get("storage_policy")
+
+    def _admit_retained_turn(self, witness):
+        # Even an already-certified head or a pending timer needs fresh
+        # automatic admission. End this transaction before taking source locks.
+        executor = self.service.canonical_executor
+        with executor.repository.database.session() as session:
+            policy = require_saved_history_policy(
+                session, witness=witness, policy=self.policy.canonical_retention, storage_root=self.storage_root)
+            executor._require_archive(policy=policy, storage_root=self.storage_root,
+                                      action="retained_delivery", book_publication=True)
+
+    def _between_pages(self, plan, witness) -> None:
+        if self._retained_plan_admitted(plan):
+            self._retained_turn(witness)
+
+    def _retained_turn(self, witness) -> bool:
+        """One fair opportunity, never a loop or sleep inside a canonical visit."""
+        if self._stop.is_set():
+            return False
+        definitions = self._retained_definitions
+        definition = definitions[self._retained_index]
+        self._retained_index = (self._retained_index + 1) % len(definitions)
+        if definition in self._retained_failures:
+            return False
+
+        def check_stop():
+            if self._stop.is_set():
+                raise ExecutionCancelledError("market_storage_retained_stop_requested")
+
+        with self._snapshot_lock:
+            previous = self._snapshot["current_phase"]
+            self._snapshot["current_phase"] = {
+                "name": "retained_delivery", "state": "running", "definition_id": definition,
+                "started_at": datetime.now(UTC).isoformat(),
+            }
+        try:
+            control = ExecutionControl()
+            control.limit(seconds=self.policy.canonical_retention.execution_statement_timeout_ms / 1000)
+            control.register_check(self, check_stop)
+            with controlled_execution(control, check_on_exit=False):
+                self._admit_retained_turn(witness)
+                books = MarketStructureService(repository=self.service.market_repository)
+                receipt = books.advance_book_quotes(
+                    definition_id=definition, storage_root=self.storage_root, publish_source=True,
+                    _storage_policy_witness=witness)
+            return receipt is not None
+        except Exception as exc:
+            if isinstance(exc, ExecutionCancelledError) and self._stop.is_set():
+                return False
+            if ((isinstance(exc, StorageConflict) and str(exc) == "storage_journal_busy")
+                    or (isinstance(exc, MarketStorageLifecycleBusyError)
+                        and str(exc).startswith("canonical_archive_partition_busy:"))):
+                logger.info("market_retained_delivery_busy | definition_id=%s reason=%s", definition, exc)
+                return False
+            # A hard error parks just this definition through the idle interval.
+            self._retained_failures[definition] = f"{type(exc).__name__}: retained_delivery {definition}"
+            logger.exception("market_retained_delivery_failed | definition_id=%s", definition)
+            with self._snapshot_lock:
+                self._snapshot["state"] = "degraded"
+                if not self._snapshot["last_error"]:
+                    self._snapshot["last_error"] = self._retained_failures[definition]
+            return False
+        finally:
+            with self._snapshot_lock:
+                self._snapshot["current_phase"] = previous
+
+    def _retained_turns(self, next_visit: float, witness) -> None:
+        """Fill the wait between visits using the same rotation."""
+        while len(self._retained_failures) < len(self._retained_definitions):
+            progressed = False
+            for _ in self._retained_definitions:
+                if self._stop.is_set() or monotonic() >= next_visit:
+                    return
+                if self._retained_turn(witness):
+                    progressed = True
+            if not progressed:
+                self._stop.wait(min(1.0, max(0, next_visit - monotonic())))
+
     def _run(self) -> None:
         with self._snapshot_lock:
             self._snapshot["state"] = "running"
         while not self._stop.is_set():
+            wait = self.policy.interval_seconds
             try:
-                self.run_once()
+                result = self.run_once()
+                if self._retained_definitions and (witness := self._retained_witness(result)):
+                    due = monotonic() + wait
+                    try:
+                        self._retained_turns(due, witness)
+                    finally:
+                        wait = max(0, due - monotonic())
             except MarketStorageLifecycleBusyError as exc:
                 logger.warning(
                     "market_storage_lifecycle_schedule_busy | owner_id=%s error=%s",
@@ -1068,7 +1202,7 @@ class MarketStorageLifecycleSupervisor:
                 with self._snapshot_lock:
                     self._snapshot["state"] = "degraded"
                     self._snapshot["last_error"] = f"{type(exc).__name__}: {exc}"
-            if self._stop.wait(self.policy.interval_seconds):
+            if self._stop.wait(wait):
                 break
         with self._snapshot_lock:
             self._snapshot["state"] = "stopped"

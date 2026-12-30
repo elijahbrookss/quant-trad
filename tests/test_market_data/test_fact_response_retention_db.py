@@ -24,8 +24,7 @@ from tests.test_market_data.test_fact_storage_tiers_db import storage, _placemen
 pytestmark = pytest.mark.db
 
 
-@pytest.mark.parametrize("source_cold", [False, True, "legacy"])
-def test_response_archive_keeps_exact_witnesses_and_wider_causal_windows(storage, tmp_path, monkeypatch, source_cold):
+def _response_fixture(storage, tmp_path, monkeypatch):
     flow = _flow_fixture(storage, tmp_path, monkeypatch)
     book = _raw_book_fixture(storage, tmp_path, monkeypatch, definition_id="response-book", response_window=True)
     for index in range(len(book.results)):
@@ -52,6 +51,12 @@ def test_response_archive_keeps_exact_witnesses_and_wider_causal_windows(storage
     response_day = storage.today - timedelta(days=1)
     _placement(monkeypatch, response_day)
     assert flow.structures.ingest_market_state_features(response_facts=responses).inserted_count == 1
+    return flow, book, response_series, response, response_day
+
+
+@pytest.mark.parametrize("source_cold", [False, True, "legacy"])
+def test_response_archive_keeps_exact_witnesses_and_wider_causal_windows(storage, tmp_path, monkeypatch, source_cold):
+    flow, book, response_series, response, response_day = _response_fixture(storage, tmp_path, monkeypatch)
     monkeypatch.setenv("MARKET_STRUCTURE_STORAGE_ROOT", str(tmp_path))
     cold = FilesystemRawArchiveObjectStore(flow.store.root, writable=False)
     monkeypatch.setattr(market_data, "canonical_fact_storage_repository",

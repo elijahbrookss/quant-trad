@@ -416,7 +416,7 @@ def _canonical_trade(fixture, raw, *, trade_id="same-trade"):
 
 def _raw_book_fixture(storage, tmp_path, monkeypatch, *, trailing_heartbeat=False, replay_features=False,
                       definition_id="book-prefix", instrument_id="storage-fixture", provider_product_id="BTC-USD",
-                      response_window=False, event_start=None, continuous_sequence=False, object_store=None):
+                      response_window=False, event_start=None, continuous_sequence=False, object_store=None, segment_contract=None):
     from data_providers.streams.coinbase import CoinbaseMessageParser
     from data_providers.streams.contracts import ProviderRawMessage
     from market_data.canonical_adapters import canonicalize_l2_snapshot, canonicalize_l2_mutation_batch
@@ -452,6 +452,11 @@ def _raw_book_fixture(storage, tmp_path, monkeypatch, *, trailing_heartbeat=Fals
         contract_version="market.l2_book.v1", max_spool_bytes=1024**3, max_segment_bytes=128 * 1024**2,
         config=config)
     claim = structures.claim_stream(definition_id=definition_id, owner_id="book-prefix-test", lease_seconds=600, bounded=True)
+    if segment_contract is not None:
+        from portal.backend.service.storage.repos.book_segments import bind_session
+        segment_contract.update(definition_id=definition_id, series_id=series_id)
+        with storage.database.session() as session:
+            bind_session(session, claim=claim, contract=segment_contract)
     parser = CoinbaseMessageParser(symbol_by_product_id={provider_product_id: provider_product_id})
     reducer = Level2BookReconstructor(series_id=series_id, contract=contract)
     store = object_store or FilesystemRawArchiveObjectStore(tmp_path / "objects")

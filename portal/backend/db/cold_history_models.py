@@ -205,6 +205,7 @@ class ColdFactLocatorRecord(Base):
 
     __tablename__ = "cold_fact_locators"
     __table_args__ = (
+        CheckConstraint("left(id,5) <> 'l2p1_'", name="ck_cold_fact_locators_reserved_book_id"),
         CheckConstraint("ordinal >= 0 AND revision > 0", name="ck_cold_locator_position"),
         CheckConstraint("octet_length(key_digest) = 32", name="ck_cold_locator_key_digest"),
         CheckConstraint("octet_length(row_hash) = 32", name="ck_cold_locator_row_hash"),

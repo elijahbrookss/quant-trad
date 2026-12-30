@@ -13,6 +13,7 @@ from typing import Any, Mapping, Protocol, Sequence
 
 from core.storage_mounts import StorageMountError
 from market_data.collector_operations import CollectorAction, CollectorKind
+from market_data.stream_enrollment import BookDeliveryRelease, book_output_series
 
 from ..storage.repos.market_structure import (
     PostgresMarketStructureRepository,
@@ -65,6 +66,7 @@ class CoinbaseMarketTradeCollectorAdapter:
     """Compose Coinbase transport with the market-trade projection."""
 
     adapter_id = "coinbase.market_structure_trades.v1"
+    _take_book_release = None
 
     def __init__(
         self,
@@ -112,6 +114,7 @@ class CoinbaseMarketTradeCollectorAdapter:
             bounded_validation=bounded_validation,
             projection=self.projection,
             transport=self.transport,
+            take_book_release=self._take_book_release,
         )
 
 
@@ -129,6 +132,38 @@ class CoinbaseLevel2CollectorAdapter(CoinbaseMarketTradeCollectorAdapter):
             projection=CoinbaseLevel2BookProjectionAdapter(),
             transport=CoinbaseContinuousTransportAdapter(),
         )
+        self._release_lock = threading.Lock()
+        self._pending_release: BookDeliveryRelease | None = None
+
+    def _request_release(self, release):
+        with self._release_lock:
+            if self._pending_release is not None:
+                raise RuntimeError("book_handoff_already_pending")
+            self._pending_release = release
+
+    async def run(self, **options):
+        try:
+            return await super().run(**options)
+        finally:
+            with self._release_lock:
+                if self._pending_release and self._pending_release.definition_id == options["definition_id"]:
+                    logger.warning("book_handoff_unconsumed | review_id=%s", self._pending_release.review_id)
+                    self._pending_release = None
+
+    def _take_book_release(self, claim):
+        pending = self._pending_release
+        if pending is None or pending.definition_id != claim.definition_id:
+            return None
+        with self._release_lock:
+            if self._pending_release is not pending:
+                return None
+            self._pending_release = None
+        if not pending.releases(claim):
+            logger.warning("book_handoff_stale | definition_id=%s review_id=%s",
+                           claim.definition_id, pending.review_id)
+            return None
+        return pending
+
 
     def supports(self, definition: Mapping[str, Any]) -> bool:
         return self.transport.supports(definition) and tuple(
@@ -151,6 +186,19 @@ class CoinbaseLevel2CollectorAdapter(CoinbaseMarketTradeCollectorAdapter):
         flow_series = dict(config.get("flow_feature_series_ids") or {})
         if not {"1", "60"}.issubset(flow_series):
             reasons.append("config_incomplete:flow_feature_series_ids")
+        # Legacy manually defined streams predate fleet output declarations.
+        # An enrolled stream may shed deliveries only with a matching release.
+        if "book_delivery_release" in config:
+            try:
+                release = BookDeliveryRelease.active_for(config)
+                if (release.definition_id, release.series_id) != (definition["id"], definition["series_id"]):
+                    reasons.append("config_mismatch:book_delivery_release")
+            except (TypeError, ValueError):
+                reasons.append("config_invalid:book_delivery_release")
+        elif config.get("enrollment_id") and config.get("output_series") != book_output_series(
+                definition["series_id"], config.get("bbo_series_id"), config.get("depth_series_id"),
+                config.get("response_feature_series_id")):
+            reasons.append("config_mismatch:output_series")
         return reasons
 
 
@@ -233,12 +281,54 @@ class ContinuousCollectorSupervisor:
             daemon=True,
         )
         self._snapshot_lock = threading.Lock()
+        self._book_deliveries = {}
         self._snapshot: dict[str, Any] = {
             "state": "starting",
             "adapter_catalog": self.registry.catalog(),
             "tasks": {},
             "errors": {},
         }
+
+    def active_book_deliveries(self):
+        """Current book tasks only. None denotes an unbound legacy definition."""
+        with self._snapshot_lock:
+            return dict(self._book_deliveries) if self._snapshot["state"] == "running" else {}
+
+    def request_book_handoff(self, release: BookDeliveryRelease, *, retained_inputs=None, cancelled=None) -> None:
+        """Queue one externally reviewed transition, never an enrollment default.
+
+        The request expires with its exact lease. Only the terminal database
+        transaction can change delivery or assign the successor.
+        """
+        if not isinstance(release, BookDeliveryRelease):
+            raise ValueError("book_delivery_release_required")
+        did = release.definition_id
+        rows = self.repository.list_stream_definitions(definition_id=did)
+        if len(rows) != 1:
+            raise ValueError("book_handoff_definition_missing")
+        definition = rows[0]
+        adapter = self.registry.resolve(definition)
+        task = self.snapshot()["tasks"].get(did)
+        if (not isinstance(adapter, CoinbaseLevel2CollectorAdapter) or self._stop.is_set()
+                or not task or task["done"] or task["control_generation"] != release.control_generation
+                or not definition["enabled"] or definition["desired_state"] != "running"
+                or not definition["lease_current"] or definition["owner_id"] != f"{self.owner_id}:{did}"
+                or definition["generation"] != release.definition_generation
+                or definition["control_generation"] != release.control_generation
+                or definition["lease_generation"] != release.lease_generation
+                or definition["series_id"] != release.series_id):
+            raise RuntimeError("book_handoff_inactive_or_stale")
+        release.successor_config(definition["config"])
+        if retained_inputs is not None:
+            config = definition["config"]
+            if release.delivery != "retained" or retained_inputs != (
+                config.get("trade_series_id"), (config.get("flow_feature_series_ids") or {}).get("1")
+            ):
+                raise ValueError("book_handoff_retained_inputs_mismatch")
+        self.repository.check_book_handoff(release, definition["config"], current_owner=definition["owner_id"])
+        if self._stop.is_set() or (cancelled is not None and cancelled()):
+            raise RuntimeError("book_handoff_cancelled")
+        adapter._request_release(release)
 
     def start(self) -> None:
         self._thread.start()
@@ -286,6 +376,7 @@ class ContinuousCollectorSupervisor:
         state: str,
         tasks: Mapping[str, _TaskState],
         errors: Mapping[str, str] | None = None,
+        definitions=None,
     ) -> None:
         payload = {
             definition_id: {
@@ -299,6 +390,14 @@ class ContinuousCollectorSupervisor:
             for definition_id, item in sorted(tasks.items())
         }
         with self._snapshot_lock:
+            # Reuse the ordinary supervisor read. Keep reviewed details out of
+            # worker heartbeat JSON, and never infer a commit from queue state.
+            self._book_deliveries = {
+                key: (definition.get("config") or {}).get("book_delivery_release")
+                for key, definition in (definitions or {}).items()
+                if key in tasks and tasks[key].adapter_id == CoinbaseLevel2CollectorAdapter.adapter_id
+                and not tasks[key].stop_event.is_set() and not payload[key]["done"]
+            }
             self._snapshot = {
                 "state": state,
                 "adapter_catalog": self.registry.catalog(),
@@ -568,7 +667,7 @@ class ContinuousCollectorSupervisor:
                     control_generation,
                 )
             self._publish_snapshot(
-                state="running", tasks=tasks, errors=task_errors
+                state="running", tasks=tasks, errors=task_errors, definitions=definitions_by_id
             )
             await asyncio.sleep(self.poll_seconds)
 

@@ -12,6 +12,8 @@ import json
 from sqlalchemy import text
 
 from market_data.book_archive import restore_book_checkpoint_parquet
+from market_data.book_segments import PREFIX, event_id
+from market_data.canonical_adapters import decode_bbo_feature_record, decode_depth_feature_record
 from market_data.canonical_storage import record_from_storage_row
 from market_data.fact_archive import FactArchiveLimits
 from market_data.order_book import BOOK_RECONSTRUCTION_VERSION, L2ProductContract
@@ -40,7 +42,7 @@ def resolve_book_source_revisions(session, *, rows, object_store, max_rows, max_
             check_budget()
         _, position = _witness(row)
         evidence = row["provenance"]["_qt_bbo_evidence" if row["fact_type"] == "market.bbo" else "_qt_depth_evidence"]
-        requests.append({"root_id": row["id"], "series_id": evidence.get("source_l2_series_id"),
+        requests.append({"root_id": row["id"], "feature_row": row, "series_id": evidence.get("source_l2_series_id"),
             "position": position, "state_hash": row["payload"]["source_state_hash"],
             "validity_interval_id": row["payload"]["validity_interval_id"],
             "product_definition_version_id": row["payload"]["product_definition_version_id"] if row["fact_type"] == "market.bbo" else None,
@@ -111,20 +113,45 @@ def resolve_book_position_revisions(session, *, requests, object_store, max_rows
         key = ":".join(str(position[name]) for name in
                        ("definition_id", "session_id", "connection_epoch", "receive_ordinal", "event_ordinal"))
         indexed[item["root_id"]] = {**item, "observation_key": key}
-    selections, count = _hot_book_position_ids(
-        session, indexed, max_rows=max_rows, check_budget=check_budget,
+    from .market_structure import _book_source_bindings, _book_source_id, _require_book_state_source
+    # Session IDs outside the reserved namespace cannot have a managed owner.
+    owners = _book_source_bindings(session, {
+        item["position"]["session_id"] for item in indexed.values()
+        if item["position"]["session_id"].startswith("mss_")
+    })
+    selections = defaultdict(list)
+    legacy = {}
+    for root, item in indexed.items():
+        if item["position"]["session_id"] in owners:
+            selections[root].append(_book_source_id(item["position"]))
+        else:
+            legacy[root] = item
+    # Charge one managed edge per root, even when positions repeat.
+    hot, count = _hot_book_position_ids(
+        session, legacy, max_rows=max_rows - len(selections), check_budget=check_budget,
         budget_error="canonical_book_source_budget_exceeded",
     )
+    count += len(selections)
+    selections.update(hot)
     reader = PostgresCanonicalFactStorageRepository(object_store_factory=lambda: object_store,
         limits=FactArchiveLimits(max_rows=max(10_000, max_rows), max_logical_bytes=max_logical_bytes,
                                 max_file_bytes=max_file_bytes))
     candidates = defaultdict(set)
-    if _cold_enabled(session):
+    if legacy and _cold_enabled(session):
         cold = reader.cold_history(session)
-        for root, item in indexed.items():
-            for identity in cold.key_candidate_ids(
+        # The caller holds the lifecycle fence for this resolution. Only an
+        # empty lookup is independent of each root's clocks and remaining budget.
+        empty_keys = set()
+        for root, item in legacy.items():
+            key = (item["series_id"], item["observation_key"])
+            if key in empty_keys:
+                continue
+            ids = cold.key_candidate_ids(
                 session, series_id=item["series_id"], key=item["observation_key"], max_candidates=max_rows - count,
-            ):
+            )
+            if not ids:
+                empty_keys.add(key)
+            for identity in ids:
                 if identity not in selections[root]:
                     candidates[root].add(identity)
                     count += 1
@@ -157,6 +184,22 @@ def resolve_book_position_revisions(session, *, requests, object_store, max_rows
         for identity in selections[request["root_id"]]:
             source = sources[identity]
             _, witness = _witness(source)
+            if position["session_id"] in owners:
+                owner, product = owners[position["session_id"]]
+                if (source["source_id"] != owner["source_id"] or source["source_identity_key"] != owner["identity_key"]
+                        or request["series_id"] != owner["series_id"]
+                        or position["provider_product_id"] != product.provider_product_id
+                        or source["payload"]["product_definition_version_id"] != product.product_definition_version_id):
+                    raise RuntimeError("canonical_book_source_scope_mismatch")
+                feature = request.get("feature_row")
+                if feature is not None:
+                    decode = decode_bbo_feature_record if feature["fact_type"] == "market.bbo" else decode_depth_feature_record
+                    _require_book_state_source(
+                        session, feature=decode(record_from_storage_row(feature)).fact,
+                        series_id=request["series_id"], position=position,
+                        validity_interval_id=request["validity_interval_id"], state_hash=request["state_hash"],
+                        managed_sources={position["session_id"]: (owner, product, sources)},
+                    )
             if (source["series_id"] != request["series_id"] or source["fact_type"] != "market.l2_book"
                     or source["observation_key"] != request["observation_key"]
                     or source["market_commit_seq"] > request["commit_seq"] or source["known_at"] > request["known_at"]
@@ -212,7 +255,7 @@ def verify_book_metadata_and_checkpoints(session, *, rows, object_store, byte_ve
     dependencies = {}
     checkpoint_contexts = []
     checkpoint_requests = {}
-    cold_candidates = {}
+    position_candidates = {}
     reader = PostgresCanonicalFactStorageRepository(object_store_factory=lambda: object_store,
         limits=FactArchiveLimits(max_rows=max(10_000, max_rows), max_logical_bytes=max_logical_bytes,
                                 max_file_bytes=max_file_bytes))
@@ -299,13 +342,21 @@ def verify_book_metadata_and_checkpoints(session, *, rows, object_store, byte_ve
                 "root_id": checkpoint["id"], "series_id": series_id, "observation_key": source_key,
                 "commit_seq": row["market_commit_seq"], "known_at": row["known_at"],
             }
+            if row["id"].startswith(PREFIX):
+                identity = event_id(checkpoint["session_id"], checkpoint["connection_epoch"],
+                                    checkpoint["receive_ordinal"], checkpoint["event_ordinal"])
+                position_candidates[checkpoint["id"]] = {identity}
+                if len(position_candidates) > max_rows:
+                    raise RuntimeError("canonical_book_checkpoint_source_budget_exceeded: reduce archive page size")
             checkpoint_contexts.append((checkpoint, opening, position, contract))
+    # A managed position has one exact candidate and no header or cold-key search.
+    legacy = {key: item for key, item in checkpoint_requests.items() if key not in position_candidates}
     source_selections, _ = _hot_book_position_ids(
-        session, checkpoint_requests, max_rows=max_rows, check_budget=check_budget,
+        session, legacy, max_rows=max_rows - len(position_candidates), check_budget=check_budget,
         budget_error="canonical_book_checkpoint_source_budget_exceeded",
     )
-    if cold is not None:
-        # Charge hot and cold edges in checkpoint order, including repeated sources.
+    if cold is not None and legacy:
+        # Charge all three kinds of edge in the original checkpoint order.
         source_count = 0
         for checkpoint_id, request in checkpoint_requests.items():
             if check_budget is not None:
@@ -314,17 +365,17 @@ def verify_book_metadata_and_checkpoints(session, *, rows, object_store, byte_ve
             source_count += len(source_ids)
             if source_count > max_rows:
                 raise RuntimeError("canonical_book_checkpoint_source_budget_exceeded: reduce archive page size")
-            candidates = set(cold.key_candidate_ids(
-                session, series_id=request["series_id"], key=request["observation_key"],
-                max_candidates=max_rows - source_count,
-            )) - set(source_ids)
-            cold_candidates[checkpoint_id] = candidates
-            source_count += len(candidates)
+            if checkpoint_id in legacy:
+                position_candidates[checkpoint_id] = set(cold.key_candidate_ids(
+                    session, series_id=request["series_id"], key=request["observation_key"],
+                    max_candidates=max_rows - source_count,
+                )) - set(source_ids)
+            source_count += len(position_candidates[checkpoint_id])
             if source_count > max_rows:
                 raise RuntimeError("canonical_book_checkpoint_source_budget_exceeded: reduce archive page size")
     sources = {row["id"]: row for row in rows}
     requested = ({identity for ids in source_selections.values() for identity in ids}
-                 | {identity for ids in cold_candidates.values() for identity in ids})
+                 | {identity for ids in position_candidates.values() for identity in ids})
     additional = read_checkpoint_dependency_rows(session, sorted(requested - sources.keys()), reader=reader,
         byte_verifier=byte_verifier, max_logical_bytes=max_logical_bytes,
         max_objects=max_objects, check_budget=check_budget,
@@ -332,7 +383,7 @@ def verify_book_metadata_and_checkpoints(session, *, rows, object_store, byte_ve
     for source in additional.values():
         record_from_storage_row(source)
     sources.update(additional)
-    for checkpoint_id, candidates in cold_candidates.items():
+    for checkpoint_id, candidates in position_candidates.items():
         request = checkpoint_requests[checkpoint_id]
         for identity in sorted(candidates):
             row = sources[identity]

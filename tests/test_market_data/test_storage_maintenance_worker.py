@@ -29,7 +29,8 @@ def runtime(monkeypatch):
     def runners(*args, **kwargs):
         assert kwargs["require_incremental"] is True
         events.append(("runners",))
-        return {}
+        repository = SimpleNamespace(retained_book_definitions=lambda: ())
+        return {"service": SimpleNamespace(market_repository=repository)}
     monkeypatch.setattr(worker.os, "geteuid", lambda: 70)
     monkeypatch.setattr(worker, "require_configured_archive_mount", lambda: None)
     monkeypatch.setattr(worker, "require_configured_working_mount", lambda: None)
@@ -45,11 +46,35 @@ def test_worker_uses_one_existing_supervisor_and_reports_its_state(runtime):
     settings, stop, events = runtime
     assert worker.run(settings=settings, stop=stop) == 0
     assert [e[0] for e in events] == ["runners", "construct", "register", "start", "heartbeat", "stop", "retire"]
+    assert events[1][1]["retained_definitions"] == ()
     registration = events[2][1]
     assert registration["worker_role"] == "market_storage_maintenance"
     assert registration["capabilities"]["collector_modes"] == []
     assert events[4][1]["context"]["storage_lifecycle"]["maintenance"]["local_recovery"]["configured"]
     assert events[-1][1]["state"] == "stopped"
+
+
+@pytest.mark.parametrize("denied", [False, True])
+def test_dedicated_worker_reads_scope_once_after_readiness_before_registration(runtime, monkeypatch, denied):
+    settings, stop, events = runtime
+
+    def scope():
+        events.append(("scope",))
+        if denied:
+            raise ValueError("market_book_retained_handoff_mismatch")
+        return ("book-a", "book-b")
+
+    service = SimpleNamespace(market_repository=SimpleNamespace(retained_book_definitions=scope))
+    monkeypatch.setattr(worker, "storage_maintenance_runners", lambda *a, **kw: {"service": service})
+    monkeypatch.setattr(worker, "wait_for_database_ready", lambda **kw: events.append(("ready",)) or True)
+    if denied:
+        with pytest.raises(ValueError, match="handoff_mismatch"):
+            worker.run(settings=settings, stop=stop)
+        assert events == [("ready",), ("scope",)]
+        return
+    assert worker.run(settings=settings, stop=stop) == 0
+    assert [e[0] for e in events] == ["ready", "scope", "construct", "register", "start", "heartbeat", "stop", "retire"]
+    assert events[2][1]["retained_definitions"] == ("book-a", "book-b")
 
 
 @pytest.mark.parametrize("failure", ["start", "heartbeat", "stop", "retire"])

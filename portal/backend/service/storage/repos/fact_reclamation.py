@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from math import isfinite
 import logging
-from time import monotonic, perf_counter
+from time import monotonic, perf_counter, sleep
 
 from sqlalchemy import text
 
@@ -40,6 +40,10 @@ _ADMITTED_FACT_TYPES = SELF_CONTAINED_FACT_TYPES | frozenset({
     "market.derivative_state",
     "market.market_response",
 })
+
+
+class ReclamationHandoffBusy(MarketStorageLifecycleBusyError):
+    """The exclusive lifecycle fence refused a prepared retirement."""
 
 
 def unproven_reclamation_fact_types(fact_types):
@@ -132,11 +136,14 @@ class FactReclamationLimits:
 class PostgresCanonicalFactReclamationRepository:
     def __init__(self, *, archive_repository, enabled: bool = False,
                  limits: FactReclamationLimits = FactReclamationLimits(),
-                 remaining_run_seconds=None, cold_stage_admission=None):
+                 remaining_run_seconds=None, cold_stage_admission=None, retry_handoff_probe=False):
         if type(enabled) is not bool:
             raise ValueError("canonical_reclaim_enabled_must_be_boolean")
         if remaining_run_seconds is not None and not callable(remaining_run_seconds):
             raise ValueError("canonical_reclaim_remaining_run_seconds_invalid")
+        if type(retry_handoff_probe) is not bool:
+            raise ValueError("canonical_reclaim_retry_handoff_probe_invalid")
+        self.retry_handoff_probe = retry_handoff_probe
         self.archive = archive_repository
         self.enabled = enabled
         self.limits = limits
@@ -292,6 +299,11 @@ class PostgresCanonicalFactReclamationRepository:
             partition = self.archive._lock(session, day, statement_timeout_ms=self.limits.statement_timeout_ms)
             self._check_selected_scope(session, partition, expected_page_count, expected_manifest_set_hash)
             cold_layout = cold_layout_active(session)
+            from .book_segment_retention import has_segments, _attached, retire_bodies
+            managed = has_segments(session, day)
+            if managed and not cold_layout:
+                raise RuntimeError("book_day_requires_cold_authority")
+            segment_oid = _attached(session, day) if managed and partition["state"] != "reclaimed" else None
             if cold_layout and session.scalar(text("""
                 SELECT EXISTS (SELECT FROM market.cold_fact_retired_days
                     WHERE storage_day=:day AND handoff_kind='initial')
@@ -394,13 +406,36 @@ class PostgresCanonicalFactReclamationRepository:
                 raise RuntimeError("canonical_archive_handoff_run_budget_exceeded")
             return min(handoff_remaining, run_remaining)
 
-        with self.archive.database.session() as session:
+        def try_fence(session):
             self._timeouts(session)
             acquired = session.execute(text(
                 "SELECT pg_try_advisory_xact_lock(hashtextextended(:name,0))"
             ), {"name": _LIFECYCLE_LOCK_NAME}).scalar_one()
+            if type(acquired) is not bool:
+                raise RuntimeError(f"canonical_reclaim_lifecycle_probe_invalid: storage_day={day}")
+            return acquired
+
+        with self.archive.database.session() as session:
+            acquired = try_fence(session)
+            if not acquired and cold_layout and self.retry_handoff_probe:
+                # Different writers can overlap both the first try and the
+                # first retry. Keep both original clocks and never queue a lock.
+                pause = 3.0
+                statement = self.limits.statement_timeout_ms / 1000
+                for _ in range(2):
+                    if remaining_count_seconds() < pause + statement:
+                        break
+                    session.rollback()
+                    logger.info("canonical_reclaim_handoff_reprobe | storage_day=%s delay=%s", day, pause)
+                    sleep(pause)
+                    if remaining_count_seconds() < statement:
+                        break
+                    acquired = try_fence(session)
+                    check_budget()
+                    if acquired or self.remaining_run_seconds is None:
+                        break
             if not acquired:
-                raise MarketStorageLifecycleBusyError(f"canonical_reclaim_lifecycle_busy: storage_day={day}; retry later")
+                raise ReclamationHandoffBusy(f"canonical_reclaim_lifecycle_busy: storage_day={day}; retry later")
             # _lock's shared acquisition is reentrant on THIS connection's
             # already-owned exclusive fence, never a second-connection wait.
             partition = self.archive._lock(session, day, statement_timeout_ms=self.limits.statement_timeout_ms)
@@ -447,6 +482,8 @@ class PostgresCanonicalFactReclamationRepository:
                 lock_header_namespace(session)
                 require_oldest_header_day(session, day)
             # Exact generated daily relation only; no CASCADE or row DELETE.
+            if cold_layout:
+                size += retire_bodies(session, day, segment_oid)
             session.execute(text(f'DROP TABLE market."{name}"'))
             if cold_layout:
                 header_size = drop_verified_header(session, name=fact_header_partition_name(day),

@@ -20,6 +20,7 @@ from ._shared import (
     text,
 )
 
+STORAGE_WORKER_PHASES = ("canonical_retention", "local_recovery", "history_movement", "retained_delivery")
 _CAPACITY_SAMPLE_LOCK_KEY = 9021067
 logger = logging.getLogger(__name__)
 
@@ -156,7 +157,7 @@ def _worker_phase_payload(rows, now):
         return value
     try:
         started = datetime.fromisoformat(phase["started_at"])
-        if phase.get("name") not in {"canonical_retention", "local_recovery", "history_movement"} or started.tzinfo is None or started > now:
+        if phase.get("name") not in STORAGE_WORKER_PHASES or started.tzinfo is None or started > now:
             return value
         value.update(worker_phase=phase["name"], worker_phase_age_seconds=(now-started).total_seconds())
     except (KeyError, ValueError, TypeError):
