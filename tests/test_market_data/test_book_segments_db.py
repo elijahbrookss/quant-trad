@@ -25,6 +25,32 @@ def _fixture(storage, tmp_path, monkeypatch):
     return f
 
 
+def test_managed_admission_checks_every_original_mapping(storage, tmp_path, monkeypatch):
+    from portal.backend.db import MarketRawArchiveManifestRecord, MarketRawArchiveRecordMappingRecord
+
+    f = _fixture(storage, tmp_path, monkeypatch)
+    original = f.manifests[0]
+    with storage.database.session() as session:
+        raw = session.execute(text("SELECT * FROM market.raw_archive_manifests WHERE id=:id"),
+                              {"id": original}).mappings().one()
+        row = session.execute(text("SELECT * FROM market.raw_archive_record_mappings WHERE manifest_id=:id"),
+                              {"id": original}).mappings().one()
+    # A valid first row must not hide a foreign-spool suffix in the same object.
+    foreign = dict(row, raw_record_id="extra", object_row_index=1, spool_segment_id="another")
+    for mappings in ([row, foreign], [], [dict(row, spool_segment_id="another")],
+                     [dict(row, session_id="another")], [dict(row, connection_epoch=row["connection_epoch"]+1)],
+                     [dict(row, receive_ordinal=row["receive_ordinal"]+1)], [dict(row, object_row_index=1)]):
+        # Roll back each synthetic placement. Never edit an acknowledged mapping.
+        with pytest.raises(RuntimeError, match="book_raw_mapping_discontinuous"), storage.database.session() as session:
+            session.execute(MarketRawArchiveManifestRecord.__table__.insert(), dict(
+                raw, id="probe", object_uri="fixture/probe", object_sha256="a"*64,
+            ))
+            for mapping in mappings:
+                session.execute(MarketRawArchiveRecordMappingRecord.__table__.insert(),
+                                dict(mapping, manifest_id="probe"))
+            segments.admit_segment(session, **dict(f.items[0], manifest_id="probe"))
+
+
 def test_committed_position_retry_continuity_and_causal_reads(storage, tmp_path, monkeypatch):
     f = _fixture(storage, tmp_path, monkeypatch)
     with pytest.raises(RuntimeError, match="noncontiguous"), storage.database.session() as session:
